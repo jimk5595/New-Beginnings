@@ -2,7 +2,6 @@
 # Authoritative Hard Gate for module construction.
 # This layer validates structured JSON blobs from personas BEFORE writing to disk.
 
-import os
 import ast
 import json
 import logging
@@ -64,7 +63,7 @@ class BuildGate:
                 from core.config import Config
                 cfg = Config()
                 self.project_root = Path(cfg.PROJECT_ROOT)
-            except Exception as e:
+            except Exception:
                 # Resolve root from this file's location: backend/schemas/build_gate.py -> root is 2 levels up
                 self.project_root = Path(__file__).resolve().parent.parent.parent
         else:
@@ -137,11 +136,14 @@ class BuildGate:
                             f"\"running\": False}}` at module scope BEFORE the first @router decorator."
                         )
 
-    def _run_validation_rules(self, app_py: str, tsx_raw: str, errors: list) -> None:
+    def _run_validation_rules(self, app_py: str, tsx_raw: str, errors: list, blob: dict = None) -> None:
         """
         Load resources/validation_rules.json and apply each check generically.
         Module-specific route names, variable names, and trigger strings live
         in that JSON file — NOT in this core gate file.
+
+        FIX 3: In split architecture, scan domain route files (*_routes.py) and view
+        files (*View.tsx) instead of only the aggregator files (app.py, index.tsx).
         """
         _vr_path = Path(__file__).resolve().parent.parent / "resources" / "validation_rules.json"
         try:
@@ -152,6 +154,17 @@ class BuildGate:
             return
 
         _flag_map = {"IGNORECASE": re.IGNORECASE, "MULTILINE": re.MULTILINE, "DOTALL": re.DOTALL}
+
+        # FIX 3: Build file lists for split architecture
+        backend_files = {"app.py": app_py}
+        frontend_files = {"index.tsx": tsx_raw}
+
+        if blob:
+            for fname in blob.keys():
+                if fname.endswith('_routes.py'):
+                    backend_files[fname] = blob[fname]
+                elif fname.endswith('View.tsx'):
+                    frontend_files[fname] = blob[fname]
 
         for _c in _vr.get("checks", []):
             if _c.get("id", "").startswith("_"):
@@ -164,97 +177,84 @@ class BuildGate:
             _msg = _c.get("error_message", "")
             _fw = _c.get("fire_when", "guard_absent")
 
+            # FIX 3: Determine which files to check based on rule target
             _rule_target = _c.get("target", "index.tsx")
-            _target_tag = " [app.py]" if _rule_target == "app.py" else ""
+            # Build list of (filename, content) pairs to check
+            if _rule_target == "app.py":
+                _files_to_check = list(backend_files.items())
+            else:
+                _files_to_check = list(frontend_files.items())
 
-            if _ctype == "body_guard":
-                _src = app_py if _rule_target == "app.py" else tsx_raw
-                _anchor = _c.get("anchor", "")
-                # Collect EVERY occurrence of the anchor — the first hit is
-                # often a comment, route-table string, or import reference
-                # rather than the actual @router handler. If we only check
-                # the window around the first hit, deterministic injections
-                # placed at the real handler site (typically the LAST
-                # occurrence) get missed and the validator loops forever.
-                _indices = []
-                _start = 0
-                while True:
-                    _i = _src.find(_anchor, _start)
-                    if _i < 0:
-                        break
-                    _indices.append(_i)
-                    _start = _i + 1
-                if not _indices:
-                    continue
-                _body_chars = _c.get("body_chars", 3000)
-                _gp = _c.get("guard_pattern")
-                _fp = _c.get("fail_pattern")
-                # Look-behind window. A route anchor (e.g. "/space/current" or the
-                # bare word "space") matches the route-path STRING, but the data it
-                # depends on is frequently fetched by helper functions defined just
-                # ABOVE the route (e.g. `async def _fetch_flux()` returning f107
-                # right before `@router.get("/space/current")`). A forward-only
-                # window never sees those helpers, producing false-positive
-                # DATA_ERRORs that NO idiomatic repair can satisfy — the validator
-                # then loops forever. For pure guard_absent mandates (where finding
-                # the guard can only REDUCE false positives) we scan a symmetric
-                # window around the anchor. Forbidden-pattern checks (guard_present
-                # / *_fail_present) stay forward-only so unrelated preceding code
-                # cannot trip them. Override per-rule via "back_chars" in the JSON.
-                _back_chars = _c.get("back_chars")
-                if _back_chars is None:
-                    _back_chars = _body_chars if (_fw == "guard_absent" and not _fp) else 0
-                # Guard satisfied if ANY window contains the guard pattern;
-                # fail-pattern fires only if EVERY window contains it.
-                _guard_found = False
-                _fail_in_all = True if _fp else False
-                for _idx in _indices:
-                    _body = _src[max(0, _idx - _back_chars): _idx + _body_chars]
-                    if _gp and re.search(_gp, _body, _flags):
+            # FIX 3: Check each file individually, report exact filename
+            for _fname, _src in _files_to_check:
+                _target_tag = f" [{_fname}]"
+
+                if _ctype == "body_guard":
+                    _anchor = _c.get("anchor", "")
+                    _indices = []
+                    _start = 0
+                    while True:
+                        _i = _src.find(_anchor, _start)
+                        if _i < 0:
+                            break
+                        _indices.append(_i)
+                        _start = _i + 1
+                    if not _indices:
+                        continue
+                    _body_chars = _c.get("body_chars", 3000)
+                    _gp = _c.get("guard_pattern")
+                    _fp = _c.get("fail_pattern")
+                    _back_chars = _c.get("back_chars")
+                    if _back_chars is None:
+                        _back_chars = _body_chars if (_fw == "guard_absent" and not _fp) else 0
+                    _guard_found = False
+                    _fail_in_all = True if _fp else False
+                    for _idx in _indices:
+                        _body = _src[max(0, _idx - _back_chars): _idx + _body_chars]
+                        if _gp and re.search(_gp, _body, _flags):
+                            _guard_found = True
+                        if _fp and not re.search(_fp, _body, _flags):
+                            _fail_in_all = False
+                    if not _gp:
                         _guard_found = True
-                    if _fp and not re.search(_fp, _body, _flags):
-                        _fail_in_all = False
-                if not _gp:
-                    _guard_found = True
-                _fail_found = _fail_in_all if _fp else False
-                if _fw == "guard_absent_and_fail_present":
-                    if not _guard_found and _fail_found:
-                        errors.append(f"{_cat}:{_target_tag} {_msg}")
-                elif _fw == "guard_absent":
-                    if not _guard_found:
-                        errors.append(f"{_cat}:{_target_tag} {_msg}")
-                elif _fw == "guard_present":
-                    if _guard_found:
-                        errors.append(f"{_cat}:{_target_tag} {_msg}")
+                    _fail_found = _fail_in_all if _fp else False
+                    if _fw == "guard_absent_and_fail_present":
+                        if not _guard_found and _fail_found:
+                            errors.append(f"{_cat}:{_target_tag} {_msg}")
+                    elif _fw == "guard_absent":
+                        if not _guard_found:
+                            errors.append(f"{_cat}:{_target_tag} {_msg}")
+                    elif _fw == "guard_present":
+                        if _guard_found:
+                            errors.append(f"{_cat}:{_target_tag} {_msg}")
 
-            elif _ctype == "presence_guard":
-                _src = app_py if _rule_target == "app.py" else tsx_raw
-                if not any(t in _src for t in _c.get("trigger_any", [])):
-                    continue
-                _gp = _c.get("guard_pattern")
-                _guard_found = bool(re.search(_gp, _src, _flags)) if _gp else True
-                if _fw == "guard_present":
-                    if _guard_found:
-                        errors.append(f"{_cat}:{_target_tag} {_msg}")
-                else:
-                    if not _guard_found:
-                        errors.append(f"{_cat}:{_target_tag} {_msg}")
+                elif _ctype == "presence_guard":
+                    if not any(t in _src for t in _c.get("trigger_any", [])):
+                        continue
+                    _gp = _c.get("guard_pattern")
+                    _guard_found = bool(re.search(_gp, _src, _flags)) if _gp else True
+                    if _fw == "guard_present":
+                        if _guard_found:
+                            errors.append(f"{_cat}:{_target_tag} {_msg}")
+                    else:
+                        if not _guard_found:
+                            errors.append(f"{_cat}:{_target_tag} {_msg}")
 
-            elif _ctype == "tsx_autoload":
-                _route = _c.get("route_substr", "")
-                if not _route or _route not in tsx_raw:
-                    continue
-                _autoload_pats = _c.get("autoload_patterns", [])
-                _handler_pats = _c.get("handler_patterns", [])
-                _autoloaded = any(
-                    bool(re.search(p, tsx_raw, _flags)) for p in _autoload_pats
-                )
-                _only_in_handler = (
-                    not _autoloaded
-                    and any(bool(re.search(p, tsx_raw, _flags)) for p in _handler_pats)
-                )
-                if _only_in_handler:
-                    errors.append(f"{_cat}:{_target_tag} {_msg}")
+                elif _ctype == "tsx_autoload":
+                    _route = _c.get("route_substr", "")
+                    if not _route or _route not in _src:
+                        continue
+                    _autoload_pats = _c.get("autoload_patterns", [])
+                    _handler_pats = _c.get("handler_patterns", [])
+                    _autoloaded = any(
+                        bool(re.search(p, _src, _flags)) for p in _autoload_pats
+                    )
+                    _only_in_handler = (
+                        not _autoloaded
+                        and any(bool(re.search(p, _src, _flags)) for p in _handler_pats)
+                    )
+                    if _only_in_handler:
+                        errors.append(f"{_cat}:{_target_tag} {_msg}")
 
     def validate_blob(self, module_name: str, blob: Dict[str, str], task_prompt: str = None) -> Tuple[bool, List[str]]:
         """
@@ -264,11 +264,16 @@ class BuildGate:
         errors = []
 
         # 1. Check for missing core files
+        # NOTE: previously this returned immediately on any MISSING_FILE, which hid
+        # every other error (syntax errors in app.py, contract violations, etc.)
+        # from the SAME validation pass. The repair pipeline would then fix the
+        # missing file, re-validate, and only THEN discover the remaining errors —
+        # a slow, expensive "stair-step" repair cycle. All downstream checks in
+        # this function use blob.get(...) with safe defaults, so it's safe to keep
+        # validating and report every error from a single pass.
         for filename in self.REQUIRED_FILES:
             if filename not in blob:
                 errors.append(f"MISSING_FILE: '{filename}'")
-        
-        if errors: return False, errors
 
         # 2. Check for empty contents
         for filename, content in blob.items():
@@ -299,14 +304,81 @@ class BuildGate:
                     errors.append(f"SKELETON: '{filename}' matched pattern `{pattern}` near: '{match.group()}'")
                     break
 
-        # 4. Backend Contract Check (app.py)
+        # 4. Backend Contract Check (app.py + domain routes for split architecture)
         app_py = blob.get("app.py", "")
         if "def register():" not in app_py:
             errors.append("CONTRACT_ERROR: app.py missing 'def register():'")
-        if "router = APIRouter()" not in app_py:
-            errors.append("CONTRACT_ERROR: app.py missing 'router = APIRouter()'")
-        if "import os" not in app_py:
-            errors.append("CONTRACT_ERROR: app.py missing 'import os' — os.getenv() will throw NameError")
+        
+        # SPLIT ARCHITECTURE: Check if app.py imports from domain route files
+        # In split architecture, app.py is a stub that imports routers from *_routes.py files
+        # Each domain route file must have its own router = APIRouter()
+        domain_route_files = [fname for fname in blob.keys() if fname.endswith('_routes.py')]
+        
+        if domain_route_files:
+            # Split architecture detected - validate each domain route file
+            for domain_file in domain_route_files:
+                domain_content = blob.get(domain_file, "")
+                if "router = APIRouter()" not in domain_content:
+                    errors.append(f"CONTRACT_ERROR: {domain_file} missing 'router = APIRouter()'")
+                if "@router.get" not in domain_content and "@router.post" not in domain_content:
+                    errors.append(f"CONTRACT_ERROR: {domain_file} has no route decorators")
+        else:
+            # Legacy monolithic architecture - app.py must have router
+            if "router = APIRouter()" not in app_py:
+                errors.append("CONTRACT_ERROR: app.py missing 'router = APIRouter()'")
+        
+        # ROBUST MISSING IMPORT DETECTION: Use AST to find all used names and check imports
+        # SPLIT ARCHITECTURE: Scan domain route files if they exist, otherwise scan app.py
+        _files_to_scan_for_imports = domain_route_files if domain_route_files else ["app.py"]
+        
+        for _scan_file in _files_to_scan_for_imports:
+            _scan_content = blob.get(_scan_file, "")
+            if not _scan_content:
+                continue
+                
+            try:
+                _tree = ast.parse(_scan_content)
+                _imported_names = set()
+                _used_names = set()
+                
+                # Collect all imported names
+                for node in ast.walk(_tree):
+                    if isinstance(node, ast.Import):
+                        for alias in node.names:
+                            _imported_names.add(alias.asname or alias.name.split('.')[0])
+                    elif isinstance(node, ast.ImportFrom):
+                        for alias in node.names:
+                            _imported_names.add(alias.asname or alias.name)
+                
+                # Collect all used names (excluding imports themselves)
+                for node in ast.walk(_tree):
+                    if isinstance(node, ast.Name):
+                        _used_names.add(node.id)
+                    elif isinstance(node, ast.Attribute):
+                        if isinstance(node.value, ast.Name):
+                            _used_names.add(node.value.id)
+                
+                # Check for common stdlib modules that are used but not imported
+                _required_stdlib = {
+                    'os': ['os.getenv', 'os.path', 'os.environ'],
+                    'json': ['json.loads', 'json.dumps', 'json.load', 'json.dump'],
+                    're': ['re.search', 're.match', 're.sub', 're.compile', 're.findall'],
+                    'ET': ['ET.fromstring', 'ET.parse', 'ET.Element'],
+                    'datetime': ['datetime.now', 'datetime.utcnow', 'datetime.fromtimestamp'],
+                    'timedelta': ['timedelta('],
+                    'math': ['math.sqrt', 'math.floor', 'math.ceil', 'math.pi'],
+                    'asyncio': ['asyncio.gather', 'asyncio.sleep', 'asyncio.create_task'],
+                }
+                
+                for _mod, _patterns in _required_stdlib.items():
+                    if _mod not in _imported_names:
+                        # Check if any pattern is used
+                        for _pat in _patterns:
+                            if _pat in _scan_content:
+                                errors.append(f"CONTRACT_ERROR: {_scan_file} uses '{_pat}' but missing 'import {_mod}' — will throw NameError at runtime")
+                                break
+            except SyntaxError:
+                pass  # Already caught by ast.parse below
         if "import * as Lucide" in blob.get("index.tsx", ""):
             errors.append("CONTRACT_ERROR: index.tsx uses forbidden 'import * as Lucide' namespace import — individual icon imports required")
         if "127.0.0.1:8001" in app_py or "localhost:8001" in app_py:
@@ -314,14 +386,25 @@ class BuildGate:
         index_html = blob.get("index.html", "")
         if "/index.html" not in index_html:
             errors.append("CONTRACT_ERROR: index.html missing return-to-dashboard link (href='/index.html') — every module MUST have a visible link back to the main dashboard")
-        tsx_content = blob.get("index.tsx", "")
-        if "import('react-dom/client')" in tsx_content or "import('react-dom')" in tsx_content:
+        _tsx_wrapper_only = blob.get("index.tsx", "")
+        _domain_view_files_for_static = [k for k in blob.keys() if k.endswith("View.tsx")]
+        tsx_content = _tsx_wrapper_only
+        for _dvf in _domain_view_files_for_static:
+            tsx_content += "\n" + blob.get(_dvf, "")
+        if "import('react-dom/client')" in _tsx_wrapper_only or "import('react-dom')" in _tsx_wrapper_only:
             errors.append("CONTRACT_ERROR: index.tsx uses forbidden dynamic ReactDOM import — MUST use static `import ReactDOM from 'react-dom/client'` as the last lines. Dynamic import causes build pipeline race conditions.")
-        try:
-            ast.parse(app_py)
-        except SyntaxError as _se:
-            _bad_line = (_se.text or "").strip()
-            errors.append(f"SYNTAX_ERROR: app.py has invalid Python syntax at line {_se.lineno}: {_se.msg} — '{_bad_line}'")
+        
+        # AST SYNTAX CHECK: Validate all Python files (app.py + domain route files)
+        _python_files_to_check = ["app.py"] + domain_route_files
+        for _py_file in _python_files_to_check:
+            _py_content = blob.get(_py_file, "")
+            if not _py_content:
+                continue
+            try:
+                ast.parse(_py_content)
+            except SyntaxError as _se:
+                _bad_line = (_se.text or "").strip()
+                errors.append(f"SYNTAX_ERROR: {_py_file} has invalid Python syntax at line {_se.lineno}: {_se.msg} — '{_bad_line}'")
 
         # AST check: detect module-level dict variables used inside @router handler functions
         # but never declared at module scope. The most common form is a caching dict like
@@ -545,69 +628,9 @@ class BuildGate:
                 "The LLM response was cut off mid-expression. The truncated component must be regenerated."
             )
 
-        _ul_in_block_comment = False
-        _ul_in_template = False
-        for _ul_num, _ul_line in enumerate(tsx_content.splitlines(), 1):
-            _ul_in_single = False
-            _ul_in_double = False
-            _ul_lqcol = -1
-            _ul_last_sig = ''
-            _ul_i = 0
-            while _ul_i < len(_ul_line):
-                _ul_ch = _ul_line[_ul_i]
-                if _ul_in_block_comment:
-                    if _ul_line[_ul_i:_ul_i + 2] == '*/':
-                        _ul_in_block_comment = False
-                        _ul_i += 2
-                    else:
-                        _ul_i += 1
-                    continue
-                if not (_ul_in_single or _ul_in_double or _ul_in_template):
-                    if _ul_line[_ul_i:_ul_i + 2] == '//':
-                        break
-                    if _ul_line[_ul_i:_ul_i + 2] == '/*':
-                        _ul_in_block_comment = True
-                        _ul_i += 2
-                        continue
-                    # Skip JS/TS regex literals so backticks/quotes inside them
-                    # (e.g. /`([^`]*)`/g) never toggle template/string state.
-                    if _ul_ch == '/' and (_ul_last_sig == '' or _ul_last_sig in _REGEX_PREV_CHARS):
-                        _ul_re_end = _scan_regex_literal_end(_ul_line, _ul_i)
-                        if _ul_re_end is not None:
-                            _ul_i = _ul_re_end
-                            _ul_last_sig = '/'
-                            continue
-                if _ul_ch == '\\' and (_ul_in_single or _ul_in_double):
-                    _ul_i += 2
-                    continue
-                if _ul_ch == '`':
-                    _ul_in_template = not _ul_in_template
-                elif not _ul_in_template:
-                    if _ul_ch == "'" and not _ul_in_double:
-                        _ul_in_single = not _ul_in_single
-                        if _ul_in_single:
-                            _ul_lqcol = _ul_i
-                    elif _ul_ch == '"' and not _ul_in_single:
-                        _ul_in_double = not _ul_in_double
-                if not _ul_ch.isspace():
-                    _ul_last_sig = _ul_ch
-                _ul_i += 1
-            if _ul_in_single or _ul_in_double:
-                _ul_jsx_text_apos = False
-                if _ul_in_single and _ul_lqcol >= 0:
-                    for _jxt_i in range(_ul_lqcol - 1, -1, -1):
-                        _jxt_ch = _ul_line[_jxt_i]
-                        if _jxt_ch == '>':
-                            _ul_jsx_text_apos = True
-                            break
-                        if _jxt_ch in ('{', '<', '(', '"', '='):
-                            break
-                if not _ul_jsx_text_apos:
-                    errors.append(
-                        f"SYNTAX_ERROR: index.tsx has an unterminated string literal at line {_ul_num}. "
-                        f"esbuild will fail with 'Unterminated string literal'. Fix the broken string by closing it with the matching quote."
-                    )
-                    break
+        # FIX 2: Removed false-positive string literal heuristic
+        # The heuristic was treating apostrophes in JSX text (e.g. "Today's", "Earth's") as unclosed strings
+        # Syntax validity is now decided ONLY by esbuild
 
         # TEMPLATE-LITERAL PARITY CHECK: count unescaped backticks outside
         # strings and comments. An odd parity means a backtick was opened but
@@ -762,22 +785,40 @@ class BuildGate:
         # The empty-dep effect fires on mount when the div is still null (inside the hidden conditional),
         # and React never re-runs it — so the map NEVER initializes. The correct pattern is a callback ref.
         # Detect: `useEffect` with `L.map(` AND empty `[]` dep array AND a `useRef` for the same identifier.
-        _map_useeffect_empty = _re_proxy.search(
-            r'useEffect\s*\(\s*\(\s*\)\s*=>\s*\{[^}]*L\.map\s*\([^)]*\)[^}]*\}\s*,\s*\[\s*\]',
+        #
+        # Previously this flagged EVERY useEffect(..., [])+L.map() pattern unconditionally —
+        # including the common, entirely valid case where the map's container div is NOT
+        # inside any conditional render branch (e.g. always-rendered layouts, or ones using
+        # a loading skeleton that still renders the map div underneath). That false-positive
+        # sent perfectly working Leaflet code into repair loops on every single build. Now we
+        # only flag it when there is actual evidence of the failure mode: the div carrying the
+        # SAME ref used by L.map(...) is wrapped in a `{cond && (` / `{cond ? (` conditional.
+        _map_useeffect_match = _re_proxy.search(
+            r'useEffect\s*\(\s*\(\s*\)\s*=>\s*\{([^}]*L\.map\s*\(\s*([\w.]+)[^}]*)\}\s*,\s*\[\s*\]',
             tsx_content,
             _re_proxy.DOTALL
         )
-        if _map_useeffect_empty:
-            errors.append(
-                "CONTRACT_ERROR: index.tsx initializes a Leaflet map inside useEffect(..., []) with empty deps. "
-                "If the map container div is inside any conditional render branch ({data && ...}, {!loading && ...}), "
-                "the map NEVER initializes because the empty-dep effect fires once on mount when the div is null, "
-                "and React won't re-run it. Use the CALLBACK REF pattern instead: "
-                "`const mapCallbackRef = React.useCallback((node) => { if (!node || mapInstanceRef.current) return; "
-                "mapInstanceRef.current = L.map(node, { scrollWheelZoom: false }); ... }, []);` "
-                "and attach it as `<div ref={mapCallbackRef} style={{height:'480px',width:'100%'}}></div>`. "
-                "The callback ref fires whenever the DOM element mounts — immune to conditional rendering."
-            )
+        if _map_useeffect_match:
+            _map_arg = _map_useeffect_match.group(2)
+            _ref_name_m = _re_proxy.match(r'(\w+)', _map_arg)
+            _ref_name = _ref_name_m.group(1) if _ref_name_m else None
+            _map_div_conditionally_wrapped = bool(_ref_name) and bool(_re_proxy.search(
+                r'\{[^{}]*(?:&&|\?)[^{}]*<[^>]*\bref\s*=\s*\{\s*' + _re_proxy.escape(_ref_name) + r'\b',
+                tsx_content,
+                _re_proxy.DOTALL
+            ))
+            if _map_div_conditionally_wrapped:
+                errors.append(
+                    "CONTRACT_ERROR: index.tsx initializes a Leaflet map inside useEffect(..., []) with empty deps, "
+                    "and the map container div (ref={" + _ref_name + "}) is wrapped in a conditional render branch "
+                    "({data && ...}, {!loading && ...}). The map NEVER initializes because the empty-dep effect "
+                    "fires once on mount when the div is still null, and React won't re-run it. Use the CALLBACK "
+                    "REF pattern instead: `const mapCallbackRef = React.useCallback((node) => { if (!node || "
+                    "mapInstanceRef.current) return; mapInstanceRef.current = L.map(node, { scrollWheelZoom: false "
+                    "}); ... }, []);` and attach it as `<div ref={mapCallbackRef} "
+                    "style={{height:'480px',width:'100%'}}></div>`. The callback ref fires whenever the DOM "
+                    "element mounts — immune to conditional rendering."
+                )
 
         # CDN Leaflet pattern check — `declare var L: any;` is a TypeScript type stub only.
         # It provides no runtime Leaflet object, so L.map() crashes with "L is not defined".
@@ -849,18 +890,15 @@ class BuildGate:
                 f"The frontend reads these names literally — vague contracts cause field-name mismatches."
             )
 
-        # HTTPException-in-except check — causes blank screens when external APIs fail.
-        # Routes MUST return safe default dicts instead of propagating 500 errors to the frontend.
-        _http_exc_in_except = _re_proxy.search(
-            r'except\s+(?:Exception|httpx\.\w+|Exception\s+as\s+\w+)[^:]*:\s*\n\s*raise\s+HTTPException',
-            app_py
-        )
-        if _http_exc_in_except:
-            errors.append(
-                "CONTRACT_ERROR: app.py raises HTTPException inside an except block that catches external API failures. "
-                "This propagates HTTP 500 to the frontend which causes React components to crash (blank screens). "
-                "Instead, catch the exception and return a safe default dict with the same shape as the success response."
-            )
+        # NOTE: a previous rule here unconditionally flagged ANY `except ...: raise HTTPException`
+        # as a CONTRACT_ERROR ("routes MUST return safe default dicts instead"). That directly
+        # contradicted the BACKEND EMPTY-PAYLOAD GUARD RULE and BACKEND SWALLOWED-FAILURE GUARD
+        # RULE further below, which REQUIRE raising HTTPException(503) when all upstream sources
+        # fail — the textbook correct pattern for that is exactly `except Exception as e: raise
+        # HTTPException(503, ...)`. The two rules could never both be satisfied by the same route,
+        # causing repair cycles to oscillate between "stop raising" and "you must raise". Removed —
+        # the empty-payload and swallowed-failure rules below are the authoritative, AST-precise
+        # version of this contract and already account for the "no other upstream fallback" case.
 
         # Skeleton view detection — a view component with no useEffect/useState is unimplemented.
         # Find const XxxView = () => { ... } blocks and check each one has at least one hook.
@@ -898,12 +936,30 @@ class BuildGate:
             errors.append("MANIFEST_ERROR: module.json is invalid JSON")
 
         # 6. Content Density Check (Realistic limits for stable models)
-        if len(blob.get("index.tsx", "")) < 5000:
-            errors.append("DENSITY_ERROR: index.tsx is too short (min 5000 chars) — a full module requires complete component implementations for every view")
+        # SPLIT ARCHITECTURE: When using domain-based assembly, index.tsx is a 2KB wrapper
+        # that imports *View.tsx files. Validate density across ALL frontend files.
+        _tsx_wrapper = blob.get("index.tsx", "")
+        _domain_view_files = [k for k in blob.keys() if k.endswith("View.tsx")]
+        _all_tsx_content = _tsx_wrapper
+        for _view_file in _domain_view_files:
+            _all_tsx_content += "\n" + blob.get(_view_file, "")
+        
+        if len(_all_tsx_content) < 5000:
+            if _domain_view_files:
+                errors.append(f"DENSITY_ERROR: Combined frontend (index.tsx + {len(_domain_view_files)} domain views) is only {len(_all_tsx_content)} chars (min 5000) — domain components are missing or truncated")
+            else:
+                errors.append("DENSITY_ERROR: index.tsx is too short (min 5000 chars) — a full module requires complete component implementations for every view")
+        
         if len(blob.get("app.py", "")) < 600:
             errors.append("DENSITY_ERROR: app.py is too short (min 600 chars)")
 
         # 7. Prompt Alignment Check (Critical for preventing mocks)
+        # META-BUG FIX: This block was historically gated behind `if task_prompt:`,
+        # which meant the ENTIRE compliance suite (RULES.MD gate, orphan-fetch
+        # check, empty-payload guards, validation_rules.json, etc.) was silently
+        # skipped at registration time because validator.py calls validate_blob()
+        # WITHOUT task_prompt. Prompt-DEPENDENT checks (API-key / URL fidelity)
+        # remain gated below; everything else now runs unconditionally.
         if task_prompt:
             # Strip RAG/memory context — memory engine prepends lessons under a header ending
             # with "USER_PROMPT:" or "CURRENT_USER_INPUT:". Only check what the USER actually
@@ -919,7 +975,7 @@ class BuildGate:
             # Avoids false positives from ordinary long words like "environmentalMonitoring"
             key_assignment_pattern = r'(?:[A-Z0-9_]{3,}_(?:KEY|TOKEN|SECRET|ID|API|URL)\s*[=:]|api[_\s]?key\s*[=:])'
             has_explicit_keys = bool(re.search(key_assignment_pattern, user_facing_prompt, re.IGNORECASE))
-            
+
             actual_key_pattern = r'[A-Za-z0-9]{32,}'
             prompt_keys = re.findall(actual_key_pattern, user_facing_prompt) if has_explicit_keys else []
 
@@ -973,6 +1029,13 @@ class BuildGate:
                             f"found in app.py or .env (minimum required: {min_required})."
                         )
 
+        # ── PROMPT-INDEPENDENT COMPLIANCE SUITE ─────────────────────────────
+        # Everything below MUST run even when task_prompt is None (registration-
+        # time validation). Previously all of this was nested under `if task_prompt:`,
+        # so the entire RULES.MD gate, orphan-fetch completeness, empty-payload
+        # guards, validation_rules.json, and every other structural/data contract
+        # check was silently disabled at registration.
+        if True:
             # 7. UI Operational Check
             _original_tsx = blob.get("index.tsx", "")
             index_tsx = _original_tsx.lower()
@@ -1136,6 +1199,70 @@ class BuildGate:
                     f"can show a 'Live data temporarily unavailable' banner instead of all-zero cards."
                 )
 
+            # 6b. BACKEND SWALLOWED-FAILURE GUARD RULE — a route handler that wraps
+            # every upstream fetch in `except: pass` (bare swallow) and never raises
+            # HTTPException returns HTTP 200 with an all-empty payload whenever the
+            # upstream APIs fail (bad key, timeout, dead URL). The page then renders
+            # "no data" while EVERY health signal stays green: esbuild passes, the
+            # bundle exists, render check sees only 200s, and the monitoring loop
+            # never fires. The literal-empty-return regex above cannot see this
+            # because the handler returns a dict whose KEYS exist but whose VALUES
+            # are all empty lists/zeros collected from the swallowed failures.
+            # AST-precise: flag @router handlers with >=2 bare-swallow except
+            # handlers and no HTTPException raise anywhere in their body.
+            try:
+                _sw_tree = ast.parse(_app_py)
+                _swallow_routes = []
+                for _sw_node in ast.walk(_sw_tree):
+                    if not isinstance(_sw_node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        continue
+                    _sw_is_route = any(
+                        isinstance(_d, ast.Call)
+                        and isinstance(_d.func, ast.Attribute)
+                        and _d.func.attr in ("get", "post", "put", "delete")
+                        and isinstance(_d.func.value, ast.Name)
+                        and _d.func.value.id == "router"
+                        for _d in _sw_node.decorator_list
+                    )
+                    if not _sw_is_route:
+                        continue
+                    _sw_raises_http = any(
+                        isinstance(_n, ast.Raise)
+                        and _n.exc is not None
+                        and (
+                            (isinstance(_n.exc, ast.Call) and getattr(_n.exc.func, "id", "") == "HTTPException")
+                            or (isinstance(_n.exc, ast.Name) and _n.exc.id == "HTTPException")
+                        )
+                        for _n in ast.walk(_sw_node)
+                    )
+                    if _sw_raises_http:
+                        continue
+                    _sw_bare = 0
+                    for _n in ast.walk(_sw_node):
+                        if isinstance(_n, ast.ExceptHandler):
+                            _b = _n.body
+                            if (len(_b) == 1 and isinstance(_b[0], ast.Pass)) or (
+                                len(_b) == 2
+                                and isinstance(_b[0], ast.Expr)
+                                and isinstance(_b[1], ast.Pass)
+                            ):
+                                _sw_bare += 1
+                    if _sw_bare >= 2:
+                        _swallow_routes.append(_sw_node.name)
+                if len(_swallow_routes) >= 2:
+                    errors.append(
+                        f"RULES_COMPLIANCE: BACKEND SWALLOWED-FAILURE GUARD RULE violated — "
+                        f"{len(_swallow_routes)} route handler(s) swallow every upstream exception "
+                        f"with bare 'except: pass' and never raise HTTPException, so any upstream "
+                        f"outage returns HTTP 200 with empty/zero data and the UI shows blank panels "
+                        f"while all status-code health checks pass: {', '.join(_swallow_routes[:8])}. "
+                        f"Each route MUST track per-source failures and raise HTTPException(503) when "
+                        f"ALL sources fail (return partial data only when at least one upstream call "
+                        f"succeeded), or log the actual exception and surface a 'degraded' flag."
+                    )
+            except SyntaxError:
+                pass  # syntax errors are reported by the dedicated SYNTAX_ERROR checks
+
             if "<input" in index_tsx:
                 # Case-insensitive check: React uses camelCase `onKeyDown` / `onKeyPress`
                 # but a raw `in` test against the original source misses those. Lowercase
@@ -1161,6 +1288,19 @@ class BuildGate:
             # Every fetch('/api/MODULE/path') in TSX must have a matching
             # @router.get/post('/path') in app.py. Missing routes cause 404.
             _frontend_fetch_paths = set()
+            # Resolve template-literal base prefixes before extracting fetches.
+            # Modules commonly define `const API_BASE = '/api/<module>'` and then
+            # call fetch(`${API_BASE}/seismic/feed`). Without substitution the URL
+            # starts with `${` and either fails the /api/ match entirely or is
+            # hard-skipped below for containing '$'/'{' — so every fetch through a
+            # base variable escaped the completeness check and orphan routes
+            # survived to runtime as silent 404s.
+            _resolved_tsx = _original_tsx
+            for _bm in _re_proxy.finditer(
+                r"""(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*['"](/api/[^'"]+)['"]""",
+                _original_tsx,
+            ):
+                _resolved_tsx = _resolved_tsx.replace("${" + _bm.group(1) + "}", _bm.group(2))
             # Extract fetch('/api/MODULE/path') URLs by searching specifically
             # for fetch( string ) call sites in the original tsx. This avoids the
             # previous approach of stripping JS regex literals first, which
@@ -1169,7 +1309,7 @@ class BuildGate:
             # causing orphan fetches to go undetected and survive as runtime 404s.
             for _fm in _re_proxy.finditer(
                 r"""fetch\s*\(\s*[`'"]([^`'"]+)[`'"]""",
-                _original_tsx,
+                _resolved_tsx,
             ):
                 _url = _fm.group(1)
                 _api_m = _re_proxy.match(r'/api/[^/]+/(.+)', _url)
@@ -1183,11 +1323,24 @@ class BuildGate:
                     _frontend_fetch_paths.add("/" + _raw)
 
             _backend_route_defs = set()
+            # Scan app.py for route decorators
             for _rm in _re_proxy.finditer(
                 r"@router[.](?:get|post|put|delete)\s*\([\'\"](/[^\'\"]+)[\'\"]",
                 _app_py
             ):
                 _backend_route_defs.add(_rm.group(1))
+
+            # SPLIT ARCHITECTURE: Also scan all *_routes.py files for route decorators
+            # In split architecture, routes are distributed across domain-specific files
+            # (e.g., weather_routes.py, seismic_routes.py) and imported into app.py
+            _domain_route_files = [fname for fname in blob.keys() if fname.endswith('_routes.py')]
+            for _route_file in _domain_route_files:
+                _route_content = blob.get(_route_file, "")
+                for _rm in _re_proxy.finditer(
+                    r"@router[.](?:get|post|put|delete)\s*\([\'\"](/[^\'\"]+)[\'\"]",
+                    _route_content
+                ):
+                    _backend_route_defs.add(_rm.group(1))
 
             _orphan_fetches = sorted(
                 p for p in _frontend_fetch_paths if p not in _backend_route_defs
@@ -1196,7 +1349,7 @@ class BuildGate:
                 _orphan_list = ", ".join(_orphan_fetches[:6])
                 errors.append(
                     f"CONTRACT_ERROR: index.tsx fetches {len(_orphan_fetches)} route(s) with no "
-                    f"matching @router.get/post in app.py: {_orphan_list}. "
+                    f"matching @router.get/post in app.py or *_routes.py: {_orphan_list}. "
                     f"Every frontend fetch(/api/MODULE/path) MUST have a backend route. "
                     f"Missing routes return 404 and cause silent API failures in the UI."
                 )
@@ -1668,7 +1821,6 @@ class BuildGate:
             _return_kw_re = _re_proxy.compile(r'\breturn\b')
             _masked_tsx = _mask_code_for_scan(_tsx_raw)
             _masked_lines = _masked_tsx.split('\n')
-            _orig_lines = _tsx_raw.split('\n')
             _early_return_violations = []
             for _hm in _comp_decl_re.finditer(_masked_tsx):
                 _hbody_start = _hm.end()

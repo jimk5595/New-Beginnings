@@ -46,8 +46,14 @@ def _fn_to_openai_tool(fn) -> dict:
 
 _DEFAULT_API_BASE = "https://ws-ghu2x5pzia8itwe4.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1"
 _DEFAULT_MAX_TOKENS = int(os.getenv("QWEN_MAX_TOKENS", "16384"))
+# qwen4-max supports up to 131072 output tokens in non-thinking mode (262144 in thinking mode).
+# This is the real model ceiling — callers may request up to this amount via max_tokens.
+# Previously this file clamped EVERY call down to _DEFAULT_MAX_TOKENS (16384) regardless of
+# what the caller asked for, silently truncating large file generations (index.tsx, app.py, etc.)
+# that explicitly requested 32768/65536 tokens.
+_HARD_MAX_TOKENS = int(os.getenv("QWEN_HARD_MAX_TOKENS", "131072"))
 
-_CONCURRENCY_LIMIT = int(os.getenv("QWEN_CONCURRENCY", "3"))
+_CONCURRENCY_LIMIT = int(os.getenv("QWEN_CONCURRENCY", "20"))
 _qwen_semaphores: dict = {}
 _qwen_semaphores_lock = threading.Lock()
 
@@ -66,14 +72,14 @@ class QwenProvider(BaseProvider):
         self.api_key = os.getenv("ALIBABA_API_KEY", "")
         self.api_base = os.getenv("ALIBABA_API_BASE", _DEFAULT_API_BASE)
         self.api_url = f"{self.api_base.rstrip('/')}/chat/completions"
-        self.default_model = default_model or os.getenv("QWEN_MAX_MODEL", "qwen3.7-max-2026-06-08")
+        self.default_model = default_model or os.getenv("QWEN_MAX_MODEL", "qwen4-max")
 
-    async def generate(self, system_prompt: str, user_prompt: str, max_tokens: int = _DEFAULT_MAX_TOKENS, model: str = None, tools: list = None) -> str:
+    async def generate(self, system_prompt: str, user_prompt: str, max_tokens: int = _DEFAULT_MAX_TOKENS, model: str = None, tools: list = None, max_tool_rounds: int = 40) -> str:
         if not self.api_key:
             raise ValueError("ALIBABA_API_KEY not set")
 
         chosen_model = (model or self.default_model).strip()
-        safe_max_tokens = max(1, min(int(max_tokens or _DEFAULT_MAX_TOKENS), _DEFAULT_MAX_TOKENS))
+        safe_max_tokens = max(1, min(int(max_tokens or _DEFAULT_MAX_TOKENS), _HARD_MAX_TOKENS))
 
         messages = []
         if system_prompt:
@@ -99,13 +105,12 @@ class QwenProvider(BaseProvider):
                 "temperature": 0.6,
                 "tools": tool_defs,
                 "tool_choice": "auto",
+                "enable_thinking": False,
             }
             loop = asyncio.get_running_loop()
-            max_tool_rounds = 12
 
             async with _get_qwen_semaphore():
                 for _round in range(max_tool_rounds):
-                    last_error = None
                     for attempt in range(max_retries):
                         try:
                             async with httpx.AsyncClient(timeout=timeout) as client:
@@ -122,7 +127,19 @@ class QwenProvider(BaseProvider):
                             msg = choice["message"]
                             tool_calls = msg.get("tool_calls") or []
                             if not tool_calls:
-                                return msg.get("content") or ""
+                                _finish_reason = choice.get("finish_reason")
+                                _content = msg.get("content") or ""
+                                if _finish_reason == "length":
+                                    logger.warning(
+                                        f"Qwen completion truncated by finish_reason='length' on tool round {_round} "
+                                        f"for model '{chosen_model}' — {len(_content)} chars returned, "
+                                        f"requested max_tokens={safe_max_tokens}. Accumulated conversation history "
+                                        f"may be consuming most of the context window, leaving less room for "
+                                        f"the completion than max_tokens requested."
+                                    )
+                                else:
+                                    logger.info(f"Qwen completion finished with finish_reason='{_finish_reason}' ({len(_content)} chars).")
+                                return _content
                             messages.append(msg)
                             for tc in tool_calls:
                                 fn_name = tc["function"]["name"]
@@ -151,49 +168,104 @@ class QwenProvider(BaseProvider):
                         except RuntimeError:
                             raise
                         except Exception as e:
-                            last_error = e
                             if attempt < max_retries - 1:
                                 wait = backoff * (2 ** attempt)
                                 logger.warning(f"Qwen tool-call error on attempt {attempt + 1}: {e}. Retrying in {wait}s...")
                                 await asyncio.sleep(wait)
                             else:
                                 raise
-                raise RuntimeError(f"Qwen tool-calling loop exceeded {max_tool_rounds} rounds for model '{chosen_model}'")
+
+                # Round budget exhausted but the model still wanted to call tools.
+                # Rather than discarding everything gathered so far, force a final
+                # no-tools completion so the model summarizes/reports on what it
+                # already found instead of the caller getting nothing at all.
+                logger.warning(f"Qwen tool-calling loop exceeded {max_tool_rounds} rounds for model '{chosen_model}' — forcing final wrap-up completion.")
+                messages.append({
+                    "role": "user",
+                    "content": "You have reached the tool-call limit for this task. Do not call any more tools. Based on everything you have gathered so far, provide your final answer/report now.",
+                })
+                wrapup_payload = {
+                    "model": chosen_model,
+                    "messages": messages,
+                    "max_tokens": safe_max_tokens,
+                    "temperature": 0.6,
+                    "enable_thinking": False,
+                }
+                for attempt in range(max_retries):
+                    try:
+                        async with httpx.AsyncClient(timeout=timeout) as client:
+                            resp = await client.post(self.api_url, json=wrapup_payload, headers=headers)
+                        if resp.status_code == 429:
+                            wait = backoff * (2 ** attempt)
+                            await asyncio.sleep(wait)
+                            continue
+                        if resp.status_code >= 400:
+                            raise RuntimeError(f"Qwen API {resp.status_code}: {resp.text[:500]}")
+                        data = resp.json()
+                        _choice = data["choices"][0]
+                        _finish_reason = _choice.get("finish_reason")
+                        _content = _choice["message"].get("content") or ""
+                        if _finish_reason == "length":
+                            logger.warning(
+                                f"Qwen wrap-up completion truncated by finish_reason='length' for model "
+                                f"'{chosen_model}' — {len(_content)} chars returned, requested "
+                                f"max_tokens={safe_max_tokens}. The {max_tool_rounds}-round tool-call history "
+                                f"accumulated in the conversation is likely consuming most of the context "
+                                f"window, leaving less completion budget than max_tokens requested."
+                            )
+                        else:
+                            logger.info(f"Qwen wrap-up completion finished with finish_reason='{_finish_reason}' ({len(_content)} chars).")
+                        return _content
+                    except RuntimeError:
+                        raise
+                    except Exception as e:
+                        if attempt < max_retries - 1:
+                            wait = backoff * (2 ** attempt)
+                            await asyncio.sleep(wait)
+                        else:
+                            raise RuntimeError(f"Qwen tool-calling loop exceeded {max_tool_rounds} rounds for model '{chosen_model}' and wrap-up completion also failed: {e}")
 
         payload = {
             "model": chosen_model,
             "messages": messages,
             "max_tokens": safe_max_tokens,
             "temperature": 0.6,
+            "enable_thinking": False,
             "stream": True,
         }
 
         async with _get_qwen_semaphore():
             for attempt in range(max_retries):
                 collected = []
+                stream_resp = None
                 try:
                     async with httpx.AsyncClient(timeout=timeout) as client:
-                        async with client.stream("POST", self.api_url, json=payload, headers=headers) as resp:
-                            if resp.status_code == 429:
+                        stream_resp = await client.send(
+                            client.build_request("POST", self.api_url, json=payload, headers=headers),
+                            stream=True
+                        )
+                        try:
+                            if stream_resp.status_code == 429:
                                 err_body = ""
                                 try:
-                                    err_body = (await resp.aread()).decode("utf-8", errors="replace")
+                                    err_body = (await stream_resp.aread()).decode("utf-8", errors="replace")
                                 except Exception:
                                     pass
                                 wait = backoff * (2 ** attempt)
                                 logger.warning(f"Qwen 429 rate limit on attempt {attempt + 1}, retrying in {wait}s...")
                                 await asyncio.sleep(wait)
                                 continue
-                            if resp.status_code >= 400:
+                            if stream_resp.status_code >= 400:
                                 err_body = ""
                                 try:
-                                    err_body = (await resp.aread()).decode("utf-8", errors="replace")
+                                    err_body = (await stream_resp.aread()).decode("utf-8", errors="replace")
                                 except Exception:
                                     pass
                                 raise RuntimeError(
-                                    f"Qwen API {resp.status_code} for model '{chosen_model}': {err_body[:500]}"
+                                    f"Qwen API {stream_resp.status_code} for model '{chosen_model}': {err_body[:500]}"
                                 )
-                            async for line in resp.aiter_lines():
+                            _stream_finish_reason = None
+                            async for line in stream_resp.aiter_lines():
                                 if not line or not line.startswith("data: "):
                                     continue
                                 data_str = line[6:]
@@ -201,15 +273,37 @@ class QwenProvider(BaseProvider):
                                     break
                                 try:
                                     chunk = json.loads(data_str)
+                                    _fr = chunk["choices"][0].get("finish_reason")
+                                    if _fr:
+                                        _stream_finish_reason = _fr
                                     delta = chunk["choices"][0]["delta"].get("content", "")
                                     if delta:
                                         collected.append(delta)
                                 except (json.JSONDecodeError, KeyError, IndexError):
                                     continue
-                    return "".join(collected)
+                        finally:
+                            await stream_resp.aclose()
+                    _stream_text = "".join(collected)
+                    if _stream_finish_reason == "length":
+                        logger.error(
+                            f"Qwen streamed completion TRUNCATED by finish_reason='length' for model "
+                            f"'{chosen_model}' — {len(_stream_text)} chars returned, requested "
+                            f"max_tokens={safe_max_tokens}. REJECTING truncated response."
+                        )
+                        raise RuntimeError(
+                            f"Response truncated at {len(_stream_text)} chars (finish_reason='length'). "
+                            f"Retry with higher max_tokens or smaller scope."
+                        )
+                    else:
+                        logger.info(f"Qwen streamed completion finished with finish_reason='{_stream_finish_reason}' ({len(_stream_text)} chars).")
+                    return _stream_text
                 except RuntimeError:
+                    if stream_resp:
+                        await stream_resp.aclose()
                     raise
                 except Exception as e:
+                    if stream_resp:
+                        await stream_resp.aclose()
                     if attempt < max_retries - 1:
                         wait = backoff * (2 ** attempt)
                         logger.warning(f"Qwen request error on attempt {attempt + 1}: {e}. Retrying in {wait}s...")

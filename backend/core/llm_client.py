@@ -1,6 +1,6 @@
-import os
 import asyncio
 import logging
+import time as _time
 from google import genai
 from google.genai import types
 from core.config import Config
@@ -119,6 +119,76 @@ def reset_client(api_version: str = None):
             if attr.startswith("_client_"):
                 delattr(get_client, attr)
 
+
+def _scrub_api_keys(text: str) -> str:
+    """Replace known API key values with ${ENV_VAR} placeholders.
+    
+    FIX 8b: Prevents API keys from being sent to LLMs. Real values stay in .env only.
+    """
+    import os
+    import re
+    
+    # Map of env var names to patterns that identify their values
+    key_patterns = {
+        'WEATHER_API_KEY': r'[a-f0-9]{31,32}',
+        'AIRNOW_API_KEY': r'[A-F0-9]{8}-[A-F0-9]{4}-[A-F0-9]{4}-[A-F0-9]{4}-[A-F0-9]{12}',
+        'NASA_API_KEY': r'[a-zA-Z0-9]{40}',
+        'NASA_FIRMS_API_KEY': r'[a-f0-9]{31,32}',
+        'OPENWEATHER_API_KEY': r'[a-f0-9]{31,32}',
+        'GEMINI_API_KEY': r'AIza[a-zA-Z0-9_-]{35}',
+        'ALIBABA_API_KEY': r'sk-[a-zA-Z0-9]{32}',
+        'DEEPSEEK_API_KEY': r'sk-[a-zA-Z0-9]{32}',
+    }
+    
+    scrubbed = text
+    for env_var, pattern in key_patterns.items():
+        # Find all matches of this pattern
+        matches = re.finditer(pattern, scrubbed)
+        # Replace from end to start to preserve positions
+        replacements = []
+        for match in matches:
+            key_value = match.group(0)
+            # Verify this is actually an API key (not just a random hex string)
+            # by checking if it appears near the env var name or in a key-like context
+            context_start = max(0, match.start() - 50)
+            context = scrubbed[context_start:match.end()]
+            if (env_var.replace('_', ' ').lower() in context.lower() or
+                'api' in context.lower() or
+                'key' in context.lower() or
+                len(key_value) >= 32):  # Long enough to be a key
+                replacements.append((match.start(), match.end(), f'${{{env_var}}}'))
+        
+        # Apply replacements in reverse order
+        for start, end, replacement in reversed(replacements):
+            scrubbed = scrubbed[:start] + replacement + scrubbed[end:]
+    
+    return scrubbed
+
+
+def _check_for_raw_keys(text: str) -> list:
+    """Check if text contains potential raw API keys. Returns list of warnings."""
+    import re
+    
+    warnings = []
+    # Patterns that look like API keys
+    suspicious_patterns = [
+        (r'AIza[a-zA-Z0-9_-]{35}', 'GEMINI_API_KEY'),
+        (r'sk-[a-zA-Z0-9]{32}', 'ALIBABA/DEEPSEEK_API_KEY'),
+        (r'[a-f0-9]{32}', 'WEATHER/NASA_FIRMS_API_KEY'),
+        (r'[A-F0-9]{8}-[A-F0-9]{4}-[A-F0-9]{4}-[A-F0-9]{4}-[A-F0-9]{12}', 'AIRNOW_API_KEY'),
+    ]
+    
+    for pattern, key_name in suspicious_patterns:
+        matches = re.finditer(pattern, text)
+        for match in matches:
+            # Check if it's already scrubbed
+            context_start = max(0, match.start() - 10)
+            context = text[context_start:match.end()]
+            if f'${{{key_name}}}' not in context:
+                warnings.append(f"Potential raw API key detected ({key_name} pattern) at position {match.start()}")
+    
+    return warnings
+
 async def call_llm_async(model_name: str, prompt: str, system_instruction: str = "", tools: list = None, max_tokens: int = 65536, persona_name: str = "Integrity Monitor", history: list = None, attachments: list = None, blocked_models: list = None, thinking_level: str = None, disable_search: bool = False) -> dict:
     """Unified LLM entry point with version-aware routing, Tier-1 caching, and Thought Signature persistence."""
     if tools is not None and not isinstance(tools, list):
@@ -131,6 +201,15 @@ async def call_llm_async(model_name: str, prompt: str, system_instruction: str =
         )
         tools = None
     current_date = datetime.now().strftime("%B %d, %Y")
+    
+    # FIX 8b: Scrub API keys from prompt and system instruction before sending to LLM
+    prompt = _scrub_api_keys(prompt)
+    system_instruction = _scrub_api_keys(system_instruction)
+    
+    # Check for remaining raw keys and log warnings
+    raw_key_warnings = _check_for_raw_keys(prompt) + _check_for_raw_keys(system_instruction)
+    if raw_key_warnings:
+        logger.warning(f"Potential raw API keys detected in LLM call: {'; '.join(raw_key_warnings[:3])}")
     
     # Tier 1: Cache-First Immutable Prefix
     full_system_instruction = f"{SYSTEM_CACHE_PREFIX}\n\nDate: {current_date}\n\n{system_instruction}"
@@ -159,8 +238,8 @@ async def call_llm_async(model_name: str, prompt: str, system_instruction: str =
 
     # Qwen fast-path — intercepts before Gemini chain for planning/building tasks
     if model_name and model_name.startswith("qwen"):
-        import time as _time
         from providers.qwen_provider import QwenProvider
+        from llm_router import _BUILD_STOPPED, _ACTIVE_LLM_TASKS
         narrate(persona_name, f"Attempting connection to {model_name} (Qwen/Alibaba)...")
         try:
             _qw = QwenProvider()
@@ -170,18 +249,32 @@ async def call_llm_async(model_name: str, prompt: str, system_instruction: str =
                 _start = _time.time()
                 while not _qw_stop.is_set():
                     await asyncio.sleep(15)
+                    if _BUILD_STOPPED:
+                        narrate(persona_name, "STOP SIGNAL RECEIVED — cancelling Qwen generation")
+                        _qw_stop.set()
+                        break
                     if not _qw_stop.is_set():
                         narrate(persona_name, f"Still generating with Qwen (Elapsed: {int(_time.time() - _start)}s)...")
 
             _qw_system = f"Date: {current_date}\n\n{system_instruction}".strip()
             _qw_hb_task = asyncio.create_task(_qw_heartbeat())
+            _ACTIVE_LLM_TASKS.append(_qw_hb_task)
+            # HARD CALL CEILING: httpx's read timeout only bounds the gap between
+            # individual stream chunks, not the total call duration — a slow/stuck
+            # generation that keeps trickling chunks can run unbounded (observed in
+            # production logs: single calls hanging 15-35+ minutes), burning wall
+            # clock time and LLM cost with no cap. Enforce an absolute ceiling here.
+            _QW_MAX_CALL_SECONDS = 600
             try:
-                _qw_text = await _qw.generate(
-                    system_prompt=_qw_system,
-                    user_prompt=prompt,
-                    max_tokens=max_tokens,
-                    model=model_name,
-                    tools=tools if tools else None,
+                _qw_text = await asyncio.wait_for(
+                    _qw.generate(
+                        system_prompt=_qw_system,
+                        user_prompt=prompt,
+                        max_tokens=max_tokens,
+                        model=model_name,
+                        tools=tools if tools else None,
+                    ),
+                    timeout=_QW_MAX_CALL_SECONDS,
                 )
             finally:
                 _qw_stop.set()
@@ -190,15 +283,25 @@ async def call_llm_async(model_name: str, prompt: str, system_instruction: str =
                     await _qw_hb_task
                 except asyncio.CancelledError:
                     pass
+                if _qw_hb_task in _ACTIVE_LLM_TASKS:
+                    _ACTIVE_LLM_TASKS.remove(_qw_hb_task)
+            if _BUILD_STOPPED:
+                narrate(persona_name, "Build stopped — aborting Qwen response")
+                return {"text": "ERROR: Build stopped by user", "thought_signature": None}
             narrate(persona_name, f"Qwen response received ({len(_qw_text)} chars).")
             return {"text": _qw_text, "thought_signature": None}
+        except asyncio.TimeoutError:
+            narrate(persona_name, f"Qwen call exceeded {_QW_MAX_CALL_SECONDS}s hard ceiling — aborting (no fallback configured).")
+            return {"text": f"ERROR: Qwen call exceeded {_QW_MAX_CALL_SECONDS}s timeout", "thought_signature": None}
+        except asyncio.CancelledError:
+            narrate(persona_name, "Qwen generation cancelled by stop signal")
+            return {"text": "ERROR: Generation cancelled", "thought_signature": None}
         except Exception as _qw_err:
             narrate(persona_name, f"Qwen failed after retries ({_qw_err}). Task aborted — no fallback configured.")
             return {"text": f"ERROR: Qwen unavailable — {_qw_err}", "thought_signature": None}
 
     # DeepSeek fast-path — intercepts before Gemini chain for targeted patch calls
     if model_name and model_name.startswith("deepseek"):
-        import time as _time
         from providers.deepseek_provider import DeepSeekProvider
         narrate(persona_name, f"Attempting connection to {model_name} (DeepSeek)...")
         try:
@@ -218,12 +321,16 @@ async def call_llm_async(model_name: str, prompt: str, system_instruction: str =
             # call (the cache wrapper is ~400 chars repeated per file gen).
             _ds_system = f"Date: {current_date}\n\n{system_instruction}".strip()
             _ds_hb_task = asyncio.create_task(_ds_heartbeat())
+            _DS_MAX_CALL_SECONDS = 600
             try:
-                _ds_text = await _ds.generate(
-                    system_prompt=_ds_system,
-                    user_prompt=prompt,
-                    max_tokens=max_tokens,
-                    model=model_name,
+                _ds_text = await asyncio.wait_for(
+                    _ds.generate(
+                        system_prompt=_ds_system,
+                        user_prompt=prompt,
+                        max_tokens=max_tokens,
+                        model=model_name,
+                    ),
+                    timeout=_DS_MAX_CALL_SECONDS,
                 )
             finally:
                 _ds_stop.set()
@@ -234,274 +341,29 @@ async def call_llm_async(model_name: str, prompt: str, system_instruction: str =
                     pass
             narrate(persona_name, f"DeepSeek response received ({len(_ds_text)} chars).")
             return {"text": _ds_text, "thought_signature": None}
+        except asyncio.TimeoutError:
+            narrate(persona_name, f"DeepSeek call exceeded {_DS_MAX_CALL_SECONDS}s hard ceiling — aborting (no fallback configured).")
+            return {"text": f"ERROR: DeepSeek call exceeded {_DS_MAX_CALL_SECONDS}s timeout", "thought_signature": None}
         except Exception as _ds_err:
             narrate(persona_name, f"DeepSeek failed ({_ds_err}). Task aborted — no fallback configured.")
             return {"text": f"ERROR: DeepSeek unavailable — {_ds_err}", "thought_signature": None}
 
-    # Proactively use the requested primary
+    # GEMINI REMOVED: Gemini API credits are permanently exhausted (every call
+    # fails with 402 RESOURCE_EXHAUSTED across all 8 configured models), so
+    # cascading through the Gemini fallback chain was pure wasted latency
+    # (~9s/turn) before eventually falling back anyway. Any caller that
+    # reaches this point with a non-Qwen/DeepSeek model name (e.g. a stray
+    # Gemini model constant) is redirected straight to the working, already
+    # paid-for Qwen cloud provider instead.
     target_model = model_name if model_name and model_name != "default" else config.DEFAULT_MODEL
-    
-    async def heartbeat_narrator(model_name: str, persona: str, stop_event: asyncio.Event):
-        """Narrates progress every 15 seconds to keep the user informed."""
-        import time
-        start_time = time.time()
-        while not stop_event.is_set():
-            await asyncio.sleep(15)
-            if not stop_event.is_set():
-                elapsed = int(time.time() - start_time)
-                narrate(persona, f"Still requesting high-fidelity response from {model_name} (Elapsed: {elapsed}s)...")
-
-    # Fallback chain — Pro tiers first, Flash variants LAST.
-    # Code-generation callers should pass blocked_models=BUILD_BLOCKED_MODELS
-    # to remove every Flash variant entirely (per user mandate: never fall
-    # back to Flash/Flash-Lite for code work — Customtools is the cap).
-    fallbacks = [
-        config.GEMINI_MODEL_31_CUSTOMTOOLS,
-        config.GEMINI_MODEL_31_PRO,
-        config.GEMINI_MODEL_25_PRO,
-        config.GEMINI_MODEL_31_FLASH_LITE,
-        config.GEMINI_MODEL_31_FLASH,
-        config.GEMINI_MODEL_30_FLASH,
-        config.GEMINI_MODEL_25_FLASH,
-    ]
-
-    # Model execution with fallbacks (unique items)
-    _blocked = set(blocked_models) if blocked_models else set()
-    models_to_try = []
-    seen = set()
-    for m in [target_model] + fallbacks:
-        if m and m not in seen and m not in _blocked:
-            models_to_try.append(m)
-            seen.add(m)
-
-    for model in models_to_try:
-        if not model: continue
-        narrate(persona_name, f"Attempting connection to {model}...")
-        
-        # Timeout: 200s for 3.1 preview models. 150s was cutting off legitimate responses
-        # during Gemini-side high-demand windows (observed 4/22/2026: 3.1 Pro routinely
-        # returning at 160–190s on congested days). 200s is the empirical sweet spot —
-        # long enough for stressed but healthy responses, short enough to fail over
-        # before burning a full domain's budget on a truly stuck request.
-        timeout_val = 200 if "3.1" in model else 180
-        max_attempts = 2
-        _minimal_budget = 0
-        
-        for attempt in range(max_attempts):
-            stop_event = asyncio.Event()
-            heartbeat_task = asyncio.create_task(heartbeat_narrator(model, persona_name, stop_event))
-            try:
-                # --- TRANSIENT NETWORK RETRY LAYER ---
-                # Handles DNS failures, connection resets, and server disconnects before failing over to fallback model.
-                last_network_error = None
-                for network_retry in range(3):
-                    try:
-                        # Optimized for Gemini 3.x & 2.5 with Thinking Config
-                        is_gemini_3 = "gemini-3" in model
-                        is_25 = "gemini-2.5" in model
-                        is_31 = "3.1" in model
-                        
-                        # Both Gemini 3.x and 2.5 require v1beta for systemInstruction and tools support.
-                        api_version = "v1beta" if (is_gemini_3 or is_25) else "v1"
-                        client = get_client(api_version)
-                        
-                        # System instruction is passed in gen_config for generate_content,
-                        # but for chats (with tools) it's often passed during chat creation.
-                        # GenAI SDK handles this, but we must ensure it's not None.
-                        gen_config = genai.types.GenerateContentConfig(
-                            system_instruction=full_system_instruction if not tools else None,
-                            max_output_tokens=max_tokens,
-                            temperature=1.0 if (is_gemini_3 or is_25) else 0.7
-                        )
-                        
-                        if (is_gemini_3 or is_25) and not tools and not disable_search:
-                            gen_config.tools = [types.Tool(google_search=types.GoogleSearch())]
-                        
-                        if is_31:
-                            if thinking_level == "none":
-                                # Attempt to disable thinking via thinking_budget=0.
-                                # Some Gemini 3.1 preview variants only operate in
-                                # thinking mode and reject budget=0 with 400
-                                # "Budget 0 is invalid. This model only works in
-                                # thinking mode." — those are handled below in the
-                                # error handler which sets _minimal_budget = 512
-                                # and retries with budget=512 on the same model.
-                                _budget = _minimal_budget
-                                try:
-                                    gen_config.thinking_config = genai.types.ThinkingConfig(
-                                        include_thoughts=False,
-                                        thinking_budget=_budget if _budget > 0 else 0,
-                                    )
-                                except TypeError:
-                                    # Older SDK without thinking_budget kwarg.
-                                    gen_config.thinking_config = genai.types.ThinkingConfig(
-                                        include_thoughts=False,
-                                        thinking_level="low",
-                                    )
-                            else:
-                                level = thinking_level if thinking_level is not None else ("medium" if "pro" in model else "minimal")
-                                gen_config.thinking_config = genai.types.ThinkingConfig(
-                                    include_thoughts=True,
-                                    thinking_level=level
-                                )
-                        
-                        loop = asyncio.get_running_loop()
-                        
-                        if tools:
-                            # For tool-enabled calls, system instruction MUST be in the config passed to create_chat
-                            chat_config = genai.types.GenerateContentConfig(
-                                system_instruction=full_system_instruction,
-                                max_output_tokens=max_tokens,
-                                temperature=1.0 if (is_gemini_3 or is_25) else 0.7,
-                                tools=tools,
-                                automatic_function_calling=genai.types.AutomaticFunctionCallingConfig(disable=False)
-                            )
-                            
-                            def sync_chat_call():
-                                chat = client.chats.create(model=model, config=chat_config, history=history_payload)
-                                if attachments:
-                                    sdk_parts = [genai.types.Part(text=prompt)]
-                                    for att in attachments:
-                                        sdk_parts += _build_sdk_parts(att)
-                                    return chat.send_message(message=sdk_parts)
-                                else:
-                                    return chat.send_message(message=prompt)
-                            
-                            response = await asyncio.wait_for(
-                                loop.run_in_executor(None, sync_chat_call),
-                                timeout=timeout_val
-                            )
-                        else:
-                            def sync_gen_call():
-                                full_contents = history_payload + [{"role": "user", "parts": current_parts}]
-                                return client.models.generate_content(
-                                    model=model,
-                                    contents=full_contents,
-                                    config=gen_config
-                                )
-                            
-                            response = await asyncio.wait_for(
-                                loop.run_in_executor(None, sync_gen_call),
-                                timeout=timeout_val
-                            )
-                        
-                        if not response:
-                            raise ValueError(f"Empty response from {model}")
-                        
-                        if hasattr(response, 'thoughts') and response.thoughts:
-                            logger.info(f"[{model}] Thoughts: {response.thoughts[:500]}...")
-                        
-                        text_content = ""
-                        thought_signature = None
-                        
-                        if response.candidates and response.candidates[0].content.parts:
-                            for part in response.candidates[0].content.parts:
-                                if hasattr(part, 'thought_signature') and part.thought_signature:
-                                    ts = part.thought_signature
-                                    if isinstance(ts, bytes):
-                                        import base64
-                                        ts = base64.b64encode(ts).decode("ascii")
-                                    thought_signature = ts
-                                
-                                if hasattr(part, 'text') and part.text and not getattr(part, 'thought', False):
-                                    text_content += part.text
-                                elif hasattr(part, 'function_call') and part.function_call:
-                                    narrate(persona_name, f"SUCCESS: {model} executed tool: {part.function_call.name}")
-                                    if tools:
-                                        text_content += f"Tool executed: {part.function_call.name}"
-                        
-                        has_function_call = any(
-                            hasattr(p, 'function_call') and p.function_call
-                            for p in (response.candidates[0].content.parts if response.candidates else [])
-                        )
-                        if not thought_signature and is_31 and has_function_call:
-                            thought_signature = "skip_thought_signature_validator"
-
-                        if text_content:
-                            return {"text": text_content, "thought_signature": thought_signature}
-                        
-                        if response.candidates and response.candidates[0].content.parts:
-                            for part in response.candidates[0].content.parts:
-                                if hasattr(part, 'function_call') and part.function_call:
-                                    raise ValueError(f"Response from {model} returned only a function_call ({part.function_call.name}) with no text content — trying next model.")
-
-                        raise ValueError(f"Response from {model} has no usable content.")
-
-                    except (asyncio.TimeoutError, Exception) as e:
-                        error_str = str(e).upper()
-                        transient_patterns = [
-                            "GETADDRINFO FAILED", "SERVER DISCONNECTED", "CONNECTION RESET",
-                            "EOF OCCURRED IN VIOLATION OF PROTOCOL", "REMOTE END CLOSED CONNECTION",
-                            "DEADLINE EXCEEDED", "INTERNAL ERROR", "SERVICE UNAVAILABLE"
-                        ]
-                        if any(p in error_str for p in transient_patterns):
-                            wait_sec = (network_retry + 1) * 2
-                            narrate(persona_name, f"NETWORK ERROR with {model}: {str(e)}. Retrying in {wait_sec}s (Attempt {network_retry + 1}/3)...")
-                            await asyncio.sleep(wait_sec)
-                            last_network_error = e
-                            continue
-                        if any(word in error_str for word in ["503", "UNAVAILABLE", "DEMAND", "429", "QUOTA", "LIMIT"]):
-                            wait_sec = (network_retry + 1) * 10
-                            narrate(persona_name, f"HIGH DEMAND on {model}: {str(e)}. Retrying in {wait_sec}s (Attempt {network_retry + 1}/3)...")
-                            await asyncio.sleep(wait_sec)
-                            last_network_error = e
-                            continue
-                        raise e
-                
-                if last_network_error:
-                    raise last_network_error
-
-            except asyncio.TimeoutError:
-                narrate(persona_name, f"TIMEOUT: {model} is caught in a thinking loop (> {timeout_val}s). Resetting connection pool and failing over...")
-                reset_client()
-                break 
-            except Exception as e:
-                error_str = str(e).upper()
-                narrate(persona_name, f"ERROR with {model}: {str(e)}")
-
-                # "Budget 0 is invalid. This model only works in thinking mode."
-                # The model requires thinking — retry this same model with a
-                # minimal non-zero budget (512) instead of pivoting away.
-                if "BUDGET 0 IS INVALID" in error_str or "ONLY WORKS IN THINKING MODE" in error_str:
-                    if attempt == 0:
-                        narrate(persona_name, f"RETRY: {model} requires thinking mode — retrying with minimal budget (2048).")
-                        _minimal_budget = 2048
-                        continue
-                    # Second attempt also failed — break and try next model.
-                    break
-
-                if "PART TYPE" in error_str or "MESSAGE MUST BE A VALID PART TYPE" in error_str:
-                    narrate(persona_name, "CRITICAL: Detected SDK Part Type mismatch. Pivoting to next model...")
-                    break
-
-                if "400" in error_str:
-                    narrate(persona_name, f"CRITICAL: 400 error from {model}. Pivoting to next model...")
-                    break
-
-                if any(word in error_str for word in ["QUOTA", "LIMIT", "429", "503", "DEMAND"]):
-                    narrate(persona_name, f"WARNING: {model} still unavailable after retries. Pivoting to fallback...")
-                    break 
-                
-                if attempt == 0:
-                    await asyncio.sleep(1)
-                    continue
-                break
-            finally:
-                stop_event.set()
-                heartbeat_task.cancel()
-                try:
-                    await heartbeat_task
-                except asyncio.CancelledError:
-                    pass
-    
-    # Final Fallback to Local Qwen
-    try:
-        narrate(persona_name, "CRITICAL: All Gemini models failed. Pivoting to Local Qwen 14B...")
-        provider = LocalQwenProvider(model_id=config.MODEL_QWEN_14B, port=8001)
-        res = await provider.generate(full_system_instruction, prompt)
-        return {"text": res, "thought_signature": None}
-    except Exception as e:
-        return {"text": f"Error: All LLM paths failed. {str(e)}", "thought_signature": None}
+    if target_model != config.DEFAULT_MODEL:
+        narrate(persona_name, f"Model '{target_model}' is no longer routable (Gemini removed) — redirecting to {config.DEFAULT_MODEL}.")
+    return await call_llm_async(
+        config.DEFAULT_MODEL, prompt, system_instruction=system_instruction, tools=tools,
+        max_tokens=max_tokens, persona_name=persona_name, history=history,
+        attachments=attachments, blocked_models=blocked_models, thinking_level=thinking_level,
+        disable_search=disable_search,
+    )
 
 def call_llm(model_name: str, prompt: str, system_instruction: str = "", persona_name: str = "Integrity Monitor", history: list = None, attachments: list = None, blocked_models: list = None, max_tokens: int = 65536) -> dict:
     """Consolidated LLM entry point (blocking wrapper).

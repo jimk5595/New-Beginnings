@@ -3,8 +3,9 @@ import logging
 import asyncio
 import os
 import time
+import re
 from pathlib import Path
-from typing import Dict, Any, List, Optional
+from typing import List, Dict, Tuple
 from persona_logger import narrate
 from core.system_status import system_monitor
 from core.integration_engine import get_registry, run_discovery_and_registration
@@ -12,6 +13,102 @@ from validator import validate_module
 from core.validation.systems import ValidationEngine
 
 logger = logging.getLogger("RepairOrchestrator")
+
+# FIX 4: Error deduplication helper
+def _deduplicate_errors(errors: List[Dict]) -> List[Dict]:
+    """
+    Deduplicate errors by normalizing error messages and grouping by (error_type, target_file).
+    Strips [ErrorBoundary] prefixes, line numbers, and stack traces for comparison.
+    """
+    if not errors:
+        return []
+
+    def _normalize_error(err: Dict) -> Tuple[str, str, str]:
+        """Returns (error_type, normalized_message, target_file) for grouping."""
+        msg = err.get('message', '')
+        # Strip [ErrorBoundary] prefix
+        msg = re.sub(r'^\[ErrorBoundary\]\s*', '', msg)
+        # Strip line/column numbers
+        msg = re.sub(r'at line \d+', '', msg)
+        msg = re.sub(r':\d+:\d+', '', msg)
+        # Strip stack traces
+        msg = re.sub(r'\s*at\s+\S+:\d+:\d+', '', msg)
+        msg = msg.strip()
+
+        error_type = err.get('type', 'unknown')
+        target_file = err.get('target_file', 'unknown')
+        return (error_type, msg[:200], target_file)  # Truncate message for grouping
+
+    seen = {}
+    deduped = []
+    for err in errors:
+        key = _normalize_error(err)
+        if key not in seen:
+            seen[key] = err
+            deduped.append(err)
+
+    return deduped
+
+
+def _extract_esbuild_error_blocks(build_out: str, max_blocks: int = 10, block_chars: int = 2000) -> List[str]:
+    """
+    esbuild's real diagnostics are multi-line: a 'X [ERROR] <message>' line, then a
+    SEPARATE 'index.tsx:LINE:COL:' location line, then a code-frame snippet. A naive
+    per-line keyword filter (the old approach here) captured only the bare message
+    line and threw away the line:col + code frame — the exact information a targeted
+    patch needs to find the right spot in a large file, which is why esbuild repairs
+    kept failing. This mirrors the proven extraction in tools/integration.py: find
+    each error marker and keep everything from the marker up to the next marker (or
+    end of output), so the message, location, and code frame travel together.
+    """
+    if not build_out:
+        return []
+    markers = []
+    for marker in ("[ERROR]", "[duplicate-object-key]"):
+        start = 0
+        while True:
+            i = build_out.find(marker, start)
+            if i == -1:
+                break
+            markers.append(i)
+            start = i + len(marker)
+    if not markers:
+        return []
+    markers = sorted(set(markers))
+    blocks = []
+    for idx, m in enumerate(markers):
+        next_m = markers[idx + 1] if idx + 1 < len(markers) else len(build_out)
+        start = max(0, m - 4)  # keep the leading glyph ("X " / "✘ ") before the marker
+        block = build_out[start:min(next_m, start + block_chars)].strip()
+        if block and block not in blocks:
+            blocks.append(block)
+        if len(blocks) >= max_blocks:
+            break
+    return blocks
+
+
+def _normalize_error_signature(error_text: str) -> str:
+    """Extract normalized error signature for retry tracking.
+    
+    MERGE-STEP HARDENING: Strips line numbers, file paths, and variable details
+    to create a stable signature for grouping identical error types.
+    """
+    import re as _re
+    
+    # Remove line numbers
+    sig = _re.sub(r'line \d+', 'line N', error_text)
+    # Remove column numbers
+    sig = _re.sub(r'column \d+', 'column N', sig)
+    # Remove file paths
+    sig = _re.sub(r'[/\\][\w./\\-]+', 'PATH', sig)
+    # Remove variable names in quotes
+    sig = _re.sub(r"'[^']*'", "'VAR'", sig)
+    sig = _re.sub(r'"[^"]*"', '"VAR"', sig)
+    # Remove numbers
+    sig = _re.sub(r'\b\d+\b', 'N', sig)
+    # Truncate to first 200 chars
+    return sig[:200].strip()
+
 
 class RepairOrchestrator:
     _instance = None
@@ -33,7 +130,122 @@ class RepairOrchestrator:
             # render check + targeted repair on each queued module.
             # Format: {module_name: {"error": str, "queued_at": float}}
             cls._instance._failed_build_queue = {}
+            # Per-module timestamps of the last deep-health render check.
+            # Sections 1-3 of the monitoring loop only catch file changes, missing
+            # bundles, and terminal build failures — a module whose routes return
+            # HTTP 200 with all-empty payloads (swallowed upstream exceptions,
+            # expired API keys, dead upstream URLs) passes every one of those
+            # checks while its pages render with no data. The deep-health sweep
+            # re-runs the full render check (including API empty-data detection)
+            # against one due module per cycle.
+            cls._instance._deep_health_last = {}
+            # Lifetime repair-attempt counter per module, independent of the
+            # sliding 5-minute throttle in _repair_attempts. Without this, a
+            # module that is fundamentally broken (can never reach HEALTHY)
+            # gets re-queued forever by the missing-bundle check and the
+            # 30-minute deep-health sweep — costing a fresh batch of LLM calls
+            # every few minutes, indefinitely, with no backstop, for as long
+            # as the server stays up. Once a module exceeds
+            # _MAX_LIFETIME_REPAIR_ATTEMPTS total cycles, it is quarantined
+            # and skipped by auto-repair until manually cleared.
+            cls._instance._repair_lifetime_attempts = {}  # name → int
+            cls._instance._quarantined_modules = set()
+            # Timestamp (time.time()) each module was quarantined at. Quarantine
+            # previously had NO expiry — a module that hit 8 lifetime repair
+            # attempts (e.g. during a bad run of LLM outputs, or while a now-fixed
+            # upstream dependency was down) stayed blacklisted from auto-repair
+            # FOREVER until someone manually called clear_quarantine(). Combined
+            # with _QUARANTINE_TTL_SECONDS below, quarantine now auto-expires so a
+            # single bad patch window doesn't permanently blacklist a module.
+            cls._instance._quarantine_timestamps = {}  # name → float
+            # Set True transiently inside _trigger_repair_routine when a render-check
+            # failure is due to tooling (Playwright missing/crashed), not a code defect,
+            # so the just-incremented lifetime-attempt counter can be reverted. Initialized
+            # here defensively in case any future code path reads it before it's first set.
+            cls._instance._last_repair_env_error = False
         return cls._instance
+
+    _MAX_LIFETIME_REPAIR_ATTEMPTS = 8
+    # How long a module stays quarantined before auto-repair is re-enabled for it
+    # automatically. Quarantine is a circuit-breaker against burning LLM calls on
+    # an unfixable module, not a permanent sentence — after this window, whatever
+    # caused the 8 failed cycles (a bad LLM output streak, a since-fixed upstream
+    # API, a since-patched sibling file) may no longer apply, so it's worth one
+    # more automatic attempt rather than requiring a human to remember to call
+    # clear_quarantine() forever.
+    _QUARANTINE_TTL_SECONDS = 24 * 60 * 60  # 24 hours
+
+    # How long a modules/<name>/.building lock is trusted as "a build/repair is
+    # genuinely still running" before it's treated as orphaned. llm_router.py
+    # writes this file's content as a raw time.time() float when a build/repair
+    # starts. Matches the failed-build-queue staleness window below (30 min).
+    _BUILD_LOCK_STALE_TTL_S = 30 * 60
+
+    def _check_build_lock(self, module_name: str) -> bool:
+        """
+        Returns True if module_name has an ACTIVE (non-stale) .building lock — a
+        build/repair is genuinely in progress and the caller should leave it alone.
+        FIX 6: Uses PID + heartbeat system. A lock is stale only if:
+        1. Heartbeat timestamp is older than 5 minutes AND
+        2. The owning PID is no longer alive
+        """
+        from core.build_lock import is_build_lock_active, read_build_lock, remove_build_lock
+        
+        lock_path = self.backend_dir / "modules" / module_name / ".building"
+        if not lock_path.exists():
+            return False
+        
+        if is_build_lock_active(str(lock_path)):
+            return True
+        
+        lock_data = read_build_lock(str(lock_path))
+        if lock_data is None:
+            return False
+        
+        heartbeat_age = time.time() - lock_data.get("heartbeat", lock_data["timestamp"])
+        
+        remove_build_lock(str(lock_path))
+        narrate(
+            "Integrity Monitor",
+            f"STALE LOCK: '{module_name}' had an orphaned .building lock "
+            f"({heartbeat_age / 60:.0f} min old) — removed, module is no longer stuck.",
+        )
+        try:
+            from memory_system.memory_core import MemoryEngine
+            MemoryEngine().log_repair_attempt(
+                module_name=module_name,
+                category="build_lock",
+                issue_text=(
+                    f"Orphaned .building lock detected and auto-cleared after "
+                    f"{heartbeat_age / 60:.0f} minutes — the build/repair that created it never "
+                    "completed cleanly (crash or an exit path with no lock cleanup)."
+                ),
+                outcome="stale_lock",
+            )
+        except Exception:
+            pass
+        return False
+
+    def clear_quarantine(self, module_name: str) -> None:
+        """Manually re-enable auto-repair for a module that was quarantined."""
+        self._quarantined_modules.discard(module_name)
+        self._repair_lifetime_attempts.pop(module_name, None)
+        self._quarantine_timestamps.pop(module_name, None)
+        narrate("System", f"Quarantine cleared for '{module_name}' — auto-repair re-enabled.")
+
+    def _is_quarantined(self, module_name: str) -> bool:
+        """Checks quarantine status, auto-expiring it after _QUARANTINE_TTL_SECONDS
+        so a module isn't blacklisted forever by one bad patch window."""
+        if module_name not in self._quarantined_modules:
+            return False
+        quarantined_at = self._quarantine_timestamps.get(module_name, 0)
+        if (time.time() - quarantined_at) >= self._QUARANTINE_TTL_SECONDS:
+            self._quarantined_modules.discard(module_name)
+            self._repair_lifetime_attempts.pop(module_name, None)
+            self._quarantine_timestamps.pop(module_name, None)
+            narrate("System", f"Quarantine for '{module_name}' auto-expired after {self._QUARANTINE_TTL_SECONDS // 3600}h — auto-repair re-enabled for one more attempt.")
+            return False
+        return True
 
     def mark_build_failed(self, module_name: str, error: str) -> None:
         """
@@ -46,6 +258,7 @@ class RepairOrchestrator:
         self._failed_build_queue[module_name] = {
             "error": error[:500],
             "queued_at": time.time(),
+            "retry_count": 0,
         }
         narrate("Integrity Monitor", f"BUILD FAILURE QUEUED for '{module_name}': {error[:120]}. Monitoring loop will attempt post-build repair.")
 
@@ -158,9 +371,8 @@ class RepairOrchestrator:
                         for f in critical_changes:
                             # Extract module name from path: .../modules/{name}/module.json
                             mod_match = os.path.basename(os.path.dirname(f))
-                            # Skip if a .building lock file exists — build is in progress
-                            _lock = self.backend_dir / "modules" / mod_match / ".building"
-                            if _lock.exists():
+                            # Skip if a .building lock is active — build is in progress
+                            if self._check_build_lock(mod_match):
                                 continue
                             if mod_match in registry or os.path.exists(f):
                                 ready_to_sync.append(f)
@@ -170,6 +382,7 @@ class RepairOrchestrator:
                             await asyncio.sleep(2)
                             narrate("Integrity Monitor", f"Detected critical file changes in {len(ready_to_sync)} modules. Re-syncing platform...")
                             run_discovery_and_registration()
+                            self._ensure_live_mount("*")
                             if hasattr(self, 'on_refresh_callback') and self.on_refresh_callback:
                                 await self.on_refresh_callback()
                     
@@ -182,8 +395,7 @@ class RepairOrchestrator:
                         built_js = self.backend_dir / "static" / "built" / "modules" / mod_name / "index.js"
                         if not built_js.exists():
                             # Skip if build is actively in progress
-                            _build_lock = self.backend_dir / "modules" / mod_name / ".building"
-                            if _build_lock.exists():
+                            if self._check_build_lock(mod_name):
                                 continue
                             narrate("Integrity Monitor", f"MISSING BUNDLE DETECTED for '{mod_name}'. Triggering repair...")
                             system_monitor.update_mount(mod_name, success=False, log="Missing index.js (Bundle Failure)")
@@ -202,16 +414,71 @@ class RepairOrchestrator:
                         self._failed_build_queue.pop(_fbq_mod, None)
                         narrate("Integrity Monitor", f"FAILED BUILD QUEUE: Discarding stale entry for '{_fbq_mod}' ({_fbq_age/60:.0f} min old).")
                         continue
-                    _fbq_lock = self.backend_dir / "modules" / _fbq_mod / ".building"
-                    if _fbq_lock.exists():
+                    if self._check_build_lock(_fbq_mod):
                         continue
                     narrate("Integrity Monitor", f"FAILED BUILD QUEUE: Attempting post-build repair for '{_fbq_mod}' (build error: {_fbq_info.get('error','?')[:80]})...")
-                    self._failed_build_queue.pop(_fbq_mod, None)
+                    # Mount BEFORE diagnostics — otherwise every live API route check
+                    # 404s regardless of what app.py actually contains, since the
+                    # module was never attached to the running FastAPI app after its
+                    # build failed validation (see _ensure_live_mount docstring).
+                    self._ensure_live_mount(_fbq_mod)
                     _fbq_ok = await self._trigger_repair_routine(_fbq_mod, "module")
                     if _fbq_ok:
                         narrate("Integrity Monitor", f"FAILED BUILD QUEUE: Post-build repair SUCCEEDED for '{_fbq_mod}'.")
+                        # Only remove from queue after successful repair
+                        self._failed_build_queue.pop(_fbq_mod, None)
                     else:
-                        narrate("Integrity Monitor", f"FAILED BUILD QUEUE: Post-build repair FAILED for '{_fbq_mod}'. Module remains broken.")
+                        # Repair failed — check retry count and either re-queue or discard
+                        _fbq_retry_count = _fbq_info.get("retry_count", 0)
+                        if _fbq_retry_count < 2:
+                            # Re-queue with incremented retry count and updated timestamp
+                            _fbq_info["retry_count"] = _fbq_retry_count + 1
+                            _fbq_info["queued_at"] = time.time()
+                            narrate("Integrity Monitor", f"FAILED BUILD QUEUE: Post-build repair FAILED for '{_fbq_mod}' (attempt {_fbq_retry_count + 1}/3). Re-queued for retry.")
+                        else:
+                            # Exhausted retries — discard
+                            self._failed_build_queue.pop(_fbq_mod, None)
+                            narrate("Integrity Monitor", f"FAILED BUILD QUEUE: Post-build repair FAILED for '{_fbq_mod}' after 3 attempts. Module discarded.")
+
+                # 4. Periodic deep-health sweep — runtime data-quality detection.
+                # Sections 1-3 cannot see a module that builds fine and renders a
+                # page whose data routes all return HTTP 200 with empty payloads
+                # (the swallowed-exception / dead-upstream / expired-key failure
+                # class). Once per cycle, run the full render check (which now
+                # includes API empty-data detection) against ONE active module
+                # whose last deep check is older than the interval. Failures go
+                # through the standard targeted repair routine.
+                _dh_now = time.time()
+                _DEEP_HEALTH_INTERVAL_S = 1800  # 30 minutes per module
+                for _dh_mod, _dh_info in registry.items():
+                    if _dh_info.get("status") != "active":
+                        continue
+                    if self._check_build_lock(_dh_mod):
+                        continue
+                    if _dh_mod in self._failed_build_queue:
+                        continue  # already queued for repair
+                    if _dh_now - self._deep_health_last.get(_dh_mod, 0) < _DEEP_HEALTH_INTERVAL_S:
+                        continue
+                    self._deep_health_last[_dh_mod] = _dh_now
+                    narrate("Integrity Monitor", f"DEEP HEALTH: Running render/data-quality check on '{_dh_mod}'...")
+                    _dh_result = await self._run_render_check(_dh_mod)
+                    _dh_failures = _dh_result.get("functional_failures", [])
+                    # A module that FAILED TO RENDER AT ALL (root element missing, blank
+                    # page, navigation error, Playwright crash) never reaches the functional
+                    # smoke-test pass in render_check.py, so functional_failures stays empty
+                    # even though the module is completely broken. Gating only on
+                    # functional_failures silently reported these as "passed" forever,
+                    # permanently hiding dead modules from auto-repair. Treat rendered=False
+                    # as a failure too.
+                    if not _dh_result.get("rendered", False):
+                        _dh_failures = [_dh_result.get("error_summary") or "Render check failed (page did not render)"] + _dh_failures
+                    if _dh_failures:
+                        narrate("Integrity Monitor", f"DEEP HEALTH: '{_dh_mod}' has {len(_dh_failures)} functional issue(s) (first: {_dh_failures[0][:110]}). Triggering repair...")
+                        system_monitor.update_mount(_dh_mod, success=False, log=f"Deep health: {_dh_failures[0][:120]}")
+                        await self._trigger_repair_routine(_dh_mod, "module")
+                    else:
+                        narrate("Integrity Monitor", f"DEEP HEALTH: '{_dh_mod}' passed.")
+                    break  # one module per monitoring cycle
 
             except asyncio.CancelledError:
                 break
@@ -236,22 +503,574 @@ class RepairOrchestrator:
         if success:
             # Marcus validates structural outcome
             narrate("Marcus Hale", f"Confirming repaired component '{target}' mounts correctly and respects contracts...")
-            # Re-sync registry
+            # Re-sync registry, then actually attach the router to the live app
+            # (see _ensure_live_mount docstring — registry refresh alone does not mount).
             run_discovery_and_registration()
+            self._ensure_live_mount(target)
             narrate("Marcus Hale", f"Structural validation for '{target}' passed. Platform contracts intact.")
+            return True
         else:
             narrate("Marcus Hale", f"Repair for '{target}' failed. Escalating to platform builder.")
+            return False
+
+    def _ensure_live_mount(self, target: str) -> None:
+        """
+        CRITICAL: run_discovery_and_registration() only rebuilds the in-memory
+        REGISTRY dict (validates/loads module metadata) — it does NOT attach the
+        module's router to the live, already-running FastAPI app. The actual
+        mount step lives exclusively in main.py's load_modules_from_registry().
+        Without this, a module repaired here (patched app.py, lock removed,
+        status 'active' in module.json) remains permanently un-mounted on the
+        live server — every API call the frontend makes 404s forever, no matter
+        how many code patches are applied, because the route simply doesn't
+        exist in the running app.router. This caused hours-long repair loops
+        that could never succeed, since the 404s being "fixed" weren't missing
+        code — they were a missing mount. Call this after any repair/registry
+        sync so the module's routes actually become reachable.
+        """
+        try:
+            import sys as _sys
+            _main = _sys.modules.get("__main__")
+            if _main and hasattr(_main, "load_modules_from_registry"):
+                _main.load_modules_from_registry()
+        except Exception as _mount_e:
+            narrate("Integrity Monitor", f"WARNING: Failed to remount live routes for '{target}': {_mount_e}")
 
     async def _run_render_check(self, module_name: str) -> dict:
         """Run render check asynchronously in the current event loop."""
         try:
             from tools.render_check import check_module_renders
+            # check_module_renders is already async, just await it
             return await check_module_renders(module_name)
         except Exception as e:
-            return {"rendered": False, "error_summary": str(e), "console_errors": [], "functional_failures": []}
+            # Treat an exception raised while invoking the check itself (import error,
+            # crash inside check_module_renders before it could return its own result
+            # dict) as an environment/tooling failure, NOT a code defect — same
+            # reasoning as the environment_error flag inside render_check.py.
+            return {
+                "rendered": False, "error_summary": str(e), "console_errors": [],
+                "functional_failures": [], "environment_error": True,
+            }
+
+    def _check_python_syntax(self, app_py_path: Path) -> str:
+        """
+        Returns a non-empty, actionable error string (file, line, col, message, and a
+        code-frame snippet — same shape as the esbuild diagnostics below) if app.py has
+        a Python SyntaxError, else "".
+
+        Gap this closes: RUN_BUILD_SCRIPT only runs esbuild, which compiles index.tsx —
+        it never touches app.py. A module whose app.py has a Python SyntaxError (e.g.
+        "'{' was never closed") was NEVER caught by run_diagnostic()'s build_errors
+        (esbuild-only) and never mounted into the live FastAPI app (it crashes
+        load_module_entrypoint during registry discovery, so it isn't even added to
+        REGISTRY) — so the render-check path also can't see it, since there are no
+        live routes to hit. The issue was completely invisible to the post-build
+        repair loop: no todo item was ever created for it, so it could never be
+        auto-repaired, only reported as a generic unmounted/missing-bundle symptom.
+        """
+        if not app_py_path.exists():
+            return ""
+        try:
+            src = app_py_path.read_text(encoding="utf-8", errors="ignore")
+        except Exception:
+            return ""
+        try:
+            compile(src, str(app_py_path), "exec")
+            return ""
+        except SyntaxError as se:
+            line_no = se.lineno or 1
+            lines = src.splitlines()
+            start = max(0, line_no - 3)
+            end = min(len(lines), line_no + 2)
+            frame = "\n".join(
+                f"{'>>> ' if i + 1 == line_no else '    '}{i + 1}: {lines[i]}"
+                for i in range(start, end)
+            )
+            return (
+                f"PYTHON SYNTAX ERROR in app.py at line {line_no}, col {se.offset}: "
+                f"{se.msg}\n{frame}"
+            )
+        except Exception as e:
+            return f"PYTHON COMPILE ERROR in app.py: {e}"
+
+    def _save_todo(self, todo_path: Path, target: str, todo: list) -> None:
+        """Persist the repair todo list to disk after every item so it's inspectable
+        in real time (backend/modules/<module>/repair_todo.json) instead of only
+        existing transiently in logs."""
+        try:
+            todo_path.write_text(
+                json.dumps({"module": target, "updated": time.time(), "items": todo}, indent=2),
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
+
+    def _log_repair_attempt(self, module_name: str, item: dict, outcome: str) -> None:
+        """
+        Records a single repair-cycle patch attempt to memory (repair_attempts table)
+        so future repair cycles — on this run or after a restart — can see that this
+        exact module+issue was already tried and what happened, instead of blindly
+        repeating the same failed patch forever. Best-effort: a memory/DB outage must
+        never block or fail the repair cycle itself.
+        """
+        try:
+            from memory_system.memory_core import MemoryEngine
+            MemoryEngine().log_repair_attempt(
+                module_name=module_name,
+                issue_text=item.get("text", ""),
+                category=item.get("category"),
+                target_file=item.get("file"),
+                patch_summary=item.get("fix_summary") or item.get("error"),
+                outcome=outcome,
+            )
+        except Exception:
+            pass
+
+    def _get_prior_unresolved_attempts(self, module_name: str, issue_text: str) -> int:
+        """
+        Counts how many times this exact module+issue has previously been attempted
+        and NOT fixed (outcome in 'kept'/'reverted'/'no_patch'). Used to stop the
+        repair loop from re-running the same doomed LLM patch cycle indefinitely —
+        this is the core of "don't repeat mistakes it already made." Best-effort:
+        returns 0 (i.e. "try it") if memory is unavailable, since that's the
+        pre-existing behavior and must not block repair on a DB outage.
+        """
+        try:
+            from memory_system.memory_core import MemoryEngine
+            attempts = MemoryEngine().get_repair_attempts(module_name, issue_text=issue_text, limit=10)
+            return sum(1 for a in attempts if a.get("outcome") in ("kept", "reverted", "no_patch"))
+        except Exception:
+            return 0
+
+    async def _build_repair_todo(self, diagnostic: dict, target: str = "") -> list:
+        """
+        Flattens a full diagnostic report into a list of single, discrete repair
+        items — one concrete issue each — so the repair loop can fix them ONE AT A
+        TIME instead of handing the LLM one giant blob of every error at once
+        (which is what was overwhelming repairs on large/complex modules).
+        """
+
+        _fe_signals = (
+            "react", "jsx", "hook", "useeffect", "usestate", "useref",
+            "is not defined", "typeerror", "cannot read properties",
+            "recharts", "leaflet", "svg", "component", "esbuild",
+        )
+        _be_signals = (
+            "nameerror", "attributeerror", "fastapi", "route", "app.py",
+            "python", "uvicorn", "starlette", "pydantic", "422", "500",
+        )
+
+        def _target_file(text: str, default: str = "index.tsx") -> str:
+            t = (text or "").lower()
+            if any(s in t for s in _be_signals) and not any(s in t for s in _fe_signals):
+                # SPLIT ARCHITECTURE: Check if module uses domain route files
+                # If *_routes.py files exist, route errors should target those, not app.py
+                module_dir = self.backend_dir / "modules" / target
+                domain_route_files = list(module_dir.glob("*_routes.py"))
+                if domain_route_files:
+                    # Try to determine which domain file owns this route
+                    # Extract route path from error text (e.g., "Route '/weather/current'")
+                    route_match = _re.search(r"Route\s+'?/([^'/]+)", text or "")
+                    if route_match:
+                        route_prefix = route_match.group(1).lower()
+                        # Match route prefix to domain file name
+                        for domain_file in domain_route_files:
+                            domain_name = domain_file.stem.lower()  # e.g., "weather_routes" -> "weather"
+                            if route_prefix in domain_name or domain_name.replace("_routes", "") in route_prefix:
+                                return domain_file.name
+                    # Default to first domain route file if can't determine
+                    return domain_route_files[0].name
+                return "app.py"
+            return default
+
+        items = []
+        for err in diagnostic.get("python_errors", []):
+            # Python SyntaxError in app.py — see _check_python_syntax. Always app.py,
+            # never index.tsx (esbuild doesn't touch Python).
+            items.append({"category": "build_py", "file": "app.py", "text": err})
+        for err in diagnostic.get("build_errors", []):
+            # esbuild only ever compiles the frontend entry point — build errors are
+            # always in index.tsx, never app.py. Forcing this (instead of the fe/be
+            # heuristic) avoids misrouting a build error to the wrong file.
+            items.append({"category": "build", "file": "index.tsx", "text": err})
+        for err in diagnostic.get("render_errors", []):
+            items.append({"category": "render", "file": _target_file(err), "text": err})
+        for failure in diagnostic.get("functional_failures", []):
+            items.append({"category": "functional", "file": _target_file(failure), "text": failure})
+        for mf in diagnostic.get("mock_files", []):
+            items.append({
+                "category": "mock",
+                "file": mf,
+                "text": f"Remove mock/placeholder/TODO pattern from {mf} and replace with real production logic.",
+            })
+
+        api_errors = diagnostic.get("api_errors", {})
+        for status, paths in (api_errors or {}).items():
+            for p in (paths or []):
+                if status == "hang":
+                    desc = f"Route '/{p}' hangs / never completes — fix the slow or blocking call so it returns promptly."
+                elif status == "empty":
+                    desc = f"Route '/{p}' returns HTTP 200 with an empty/zero payload — fix the swallowed upstream error so real data (or a proper error) is returned."
+                elif status == "404":
+                    # A 404 means this route does NOT exist in app.py yet — there is
+                    # nothing to "fix" via find/replace. The path given here is already
+                    # normalized to the route's real path relative to the module's
+                    # router (module-name mount prefix and query string stripped) —
+                    # use it exactly as the @router decorator path, e.g. @router.get("/{p}").
+                    desc = (
+                        f"Route '/{p}' does not exist in app.py — add a NEW @router.get (or @router.post, "
+                        f"matching how the frontend calls it) handler decorated with the EXACT path '/{p}' "
+                        f"(this is already the correct relative path for this module's router — do NOT add "
+                        f"the module name or any query string to the decorator). The handler must call the "
+                        f"appropriate real external API and return real data, never a stub or placeholder."
+                    )
+                else:
+                    desc = f"Route '/{p}' returns HTTP {status} — fix the handler so it returns a successful response."
+                # Store the exact path + status alongside the text so verification can
+                # check the SAME api_* list the diagnostic used, instead of falling back
+                # to a generic substring match against console/functional errors (which
+                # never contain structured API status info and always looked "fixed").
+                
+                # SPLIT ARCHITECTURE: Determine which file owns this route
+                # Check if module uses domain route files, and match route path to domain
+                _target_py_file = "app.py"
+                module_dir = self.backend_dir / "modules" / target
+                domain_route_files = list(module_dir.glob("*_routes.py"))
+                if domain_route_files:
+                    # Try to match route path to domain file name
+                    route_prefix = p.split('/')[0].lower() if '/' in p else p.lower()
+                    for domain_file in domain_route_files:
+                        domain_name = domain_file.stem.lower().replace("_routes", "")
+                        if route_prefix in domain_name or domain_name in route_prefix:
+                            _target_py_file = domain_file.name
+                            break
+                    # Default to first domain file if no match
+                    if _target_py_file == "app.py":
+                        _target_py_file = domain_route_files[0].name
+                
+                items.append({"category": "api", "file": _target_py_file, "text": desc, "api_path": p, "api_status": status})
+
+        for i, item in enumerate(items):
+            item["id"] = i + 1
+            item["status"] = "pending"
+            item["error"] = None
+        return items
+
+    async def _run_sequential_repair_cycle(self, target: str) -> bool:
+        """
+        The platform's repair strategy for a module, in four explicit, observable steps:
+          1. Full diagnostics — build, render, AND every button/link/function tested
+             (via run_diagnostic, which already runs the full functional smoke suite).
+          2. Flatten every finding into a logged todo list (written to disk for
+             visibility at backend/modules/<module>/repair_todo.json).
+          3. Fix ONE issue at a time with a MINIMAL patch (never a whole-file rewrite),
+             rebuild, and verify THAT specific issue is actually gone before moving on
+             to the next one. A patch that breaks the build is reverted immediately.
+          4. Re-run full diagnostics at the end and report before/after.
+        """
+        from tools.repair import RUN_SINGLE_ISSUE_PATCH, MOCK_PATTERNS
+        from core.toolset import RUN_BUILD_SCRIPT
+        import re as _re
+
+        module_dir = self.backend_dir / "modules" / target
+        todo_path = module_dir / "repair_todo.json"
+        loop = asyncio.get_running_loop()
+
+        # A module can reach the repair pipeline with its router never mounted onto
+        # the live FastAPI app (only the successful-build path in tools/integration.py
+        # performs that mount). Without this, every render/API check below will 404
+        # forever, regardless of how many patches are applied to app.py's source.
+        self._ensure_live_mount(target)
+
+        # ── STEP 1: Full diagnostics ─────────────────────────────────────────
+        narrate("Dr. Mira Kessler", f"STEP 1/4 — Running full diagnostics for '{target}' (build, render, every button/link/function)...")
+        diagnostic_before = await self.run_diagnostic(target)
+        if diagnostic_before.get("overall_health") == "HEALTHY":
+            narrate("Dr. Mira Kessler", f"'{target}' is already healthy — no repair needed.")
+            return True
+        if diagnostic_before.get("environment_error"):
+            # The render check couldn't run (Playwright/browser tooling issue), not a
+            # code defect. Running the repair loop here would feed the LLM fabricated
+            # "issues" and burn repair attempts (and quarantine lifetime) on code that
+            # was never actually broken. Skip the repair cycle entirely and flag this
+            # attempt so the caller does NOT count it toward lifetime quarantine.
+            self._last_repair_env_error = True
+            narrate("System", f"Skipping repair for '{target}' — diagnostic reported an environment/tooling error, not a code defect: {diagnostic_before.get('summary')}")
+            return False
+
+        # ── STEP 2: Build + log the todo list ───────────────────────────────
+        todo = await self._build_repair_todo(diagnostic_before, target)
+        # FIX 4: Deduplicate errors before processing
+        todo = _deduplicate_errors(todo)
+        narrate("System", f"STEP 2/4 — Logged {len(todo)} issue(s) to repair for '{target}':")
+        for item in todo:
+            narrate("System", f"  [{item['id']}] ({item['category']}/{item['file']}) {item['text'][:150]}")
+        self._save_todo(todo_path, target, todo)
+
+        if not todo:
+            narrate("System", f"No discrete issues could be extracted from diagnostics for '{target}' despite non-healthy status: {diagnostic_before.get('summary')}")
+            return False
+
+        # ── STEP 3: Fix ONE issue at a time, verify, then move on ───────────
+        MAX_ITEMS_PER_CYCLE = 15
+        working_set = todo[:MAX_ITEMS_PER_CYCLE]
+        fixed_count = 0
+        
+        # MERGE-STEP HARDENING: Per-(target_file, normalized_error_signature) retry cap
+        # Tracks attempts per (file, error_signature) to prevent infinite loops on unfixable errors
+        if not hasattr(self, '_repair_signature_attempts'):
+            self._repair_signature_attempts = {}
+        
+        for idx, item in enumerate(working_set, start=1):
+            narrate("Alex Rivera", f"STEP 3/4 — Repairing issue {idx}/{len(working_set)}: [{item['category']}] {item['text'][:120]}")
+
+            # Normalize error signature for retry tracking
+            _error_sig = _normalize_error_signature(item["text"])
+            _retry_key = (item["file"], _error_sig)
+            _retry_count = self._repair_signature_attempts.get(_retry_key, 0)
+            
+            if _retry_count >= 3:
+                narrate("Dr. Mira Kessler", f"  Issue {idx} BLOCKED — ({item['file']}, {_error_sig}) has already failed 3 repair attempts. Marking as unfixable.")
+                item["status"] = "failed"
+                item["error"] = f"Blocked: ({item['file']}, {_error_sig}) exceeded 3 repair attempts"
+                self._save_todo(todo_path, target, todo)
+                continue
+            
+            # Increment retry count for this signature
+            self._repair_signature_attempts[_retry_key] = _retry_count + 1
+
+            # SELF-LEARNING CHECK: look up whether this exact module+issue has already
+            # been attempted and failed repeatedly. Previously the repair cycle had no
+            # memory of its own past attempts at all, so a module with a persistently
+            # unfixable issue would have the identical LLM patch re-attempted forever,
+            # burning an LLM call every cycle with zero chance of a different outcome.
+            _prior_unresolved = self._get_prior_unresolved_attempts(target, item["text"])
+            if _prior_unresolved >= 3:
+                item["status"] = "failed"
+                item["error"] = (
+                    f"Skipped — this exact issue has already failed {_prior_unresolved} prior "
+                    "repair attempts (see memory: repair_attempts). Needs human review instead "
+                    "of another automated patch cycle."
+                )
+                narrate("Dr. Mira Kessler", f"  Issue {idx} SKIPPED — {_prior_unresolved} prior failed attempts logged in memory, not retrying blindly.")
+                self._save_todo(todo_path, target, todo)
+                continue
+
+            file_path = module_dir / item["file"]
+            pre_patch_content = None
+            if file_path.exists():
+                try:
+                    pre_patch_content = file_path.read_text(encoding="utf-8", errors="ignore")
+                except Exception:
+                    pre_patch_content = None
+
+            # FIX 4: Intercept "X is not defined" errors for React hooks and apply import normalization directly
+            if pre_patch_content and _re.search(r'(useState|useEffect|useRef|useMemo|useCallback|useReducer|useContext|useLayoutEffect|useId|useTransition|React)\s+is not defined', item["text"]):
+                # This is a missing import error - apply import normalization directly without LLM
+                from llm_router import _normalize_imports
+                try:
+                    normalized_content = _normalize_imports(pre_patch_content, is_layout=False)
+                    if normalized_content != pre_patch_content:
+                        file_path.write_text(normalized_content, encoding="utf-8")
+                        narrate("Dr. Mira Kessler", f"  Issue {idx} FIXED via import normalization (0 LLM calls)")
+                        item["status"] = "fixed"
+                        item["error"] = None
+                        fixed_count += 1
+                        continue
+                except Exception as _norm_err:
+                    narrate("Dr. Mira Kessler", f"  Issue {idx} import normalization failed: {_norm_err} — falling through to LLM repair")
+
+            patch_result = await loop.run_in_executor(
+                None,
+                lambda _item=item: RUN_SINGLE_ISSUE_PATCH(target, _item["file"], _item["text"], str(module_dir)),
+            )
+            
+            # PATCH GUARD: Prevent patches that strip *View imports or inject stubs
+            if patch_result.get("applied") and item["file"] == "index.tsx":
+                try:
+                    post_content = file_path.read_text(encoding="utf-8", errors="ignore")
+                    _view_imports_post = _re.findall(r'import\s+\w+View\s+from\s+[\'"]\./\w+View[\'"]', post_content)
+                    _view_imports_pre = _re.findall(r'import\s+\w+View\s+from\s+[\'"]\./\w+View[\'"]', pre_patch_content) if pre_patch_content else []
+                    _stub_patterns = [
+                        r'view\s+is\s+loading\s+or\s+unavailable',
+                        r'placeholder\s+view',
+                        r'stub\s+component',
+                        r'awaiting\s+implementation',
+                    ]
+                    _has_stubs = any(_re.search(p, post_content, _re.IGNORECASE) for p in _stub_patterns)
+                    
+                    # Only reject if the patch REMOVED existing View imports or added stubs
+                    _stripped_views = len(_view_imports_pre) > len(_view_imports_post)
+                    if _stripped_views or _has_stubs:
+                        narrate("Dr. Mira Kessler", f"  PATCH GUARD: Rejecting patch — would strip *View imports or inject stubs (pre={len(_view_imports_pre)}, post={len(_view_imports_post)}, stubs={_has_stubs})")
+                        if pre_patch_content:
+                            file_path.write_text(pre_patch_content, encoding="utf-8")
+                        patch_result["applied"] = False
+                        patch_result["rejected"] = ["PATCH GUARD: Would destroy scaffolded architecture"]
+                except Exception as _guard_e:
+                    narrate("Dr. Mira Kessler", f"  PATCH GUARD: Error during guard check: {_guard_e}")
+            
+            if not patch_result.get("applied"):
+                item["status"] = "failed"
+                item["error"] = patch_result.get("error") or "; ".join(patch_result.get("rejected", [])) or "no patch applied"
+                narrate("Alex Rivera", f"  Issue {idx} NOT patched: {item['error'][:150]}")
+                self._save_todo(todo_path, target, todo)
+                self._log_repair_attempt(target, item, outcome="no_patch")
+                continue
+
+            if item["category"] == "mock":
+                # Deterministic verification — no browser needed, just re-scan for the pattern.
+                try:
+                    new_content = file_path.read_text(encoding="utf-8", errors="ignore")
+                    still_present = any(_re.search(p, new_content, _re.IGNORECASE) for p in MOCK_PATTERNS)
+                except Exception:
+                    still_present = True
+                item["status"] = "failed" if still_present else "fixed"
+                if item["status"] == "fixed":
+                    fixed_count += 1
+                    item["fix_summary"] = (patch_result.get("patch_text") or "")[:800]
+                narrate("Dr. Mira Kessler", f"  Verify issue {idx}: {'FIXED' if item['status'] == 'fixed' else 'STILL FAILING'}")
+                self._save_todo(todo_path, target, todo)
+                self._log_repair_attempt(target, item, outcome="fixed" if item["status"] == "fixed" else "kept")
+                continue
+
+            if item["category"] == "build_py":
+                # Deterministic verification — re-run the exact Python compile() check
+                # that found this issue. No esbuild rebuild or render check needed (and
+                # a render check would be meaningless anyway: a module with a Python
+                # SyntaxError was never mounted, so every route still 404s even after
+                # the syntax is fixed, until the next full discovery/mount cycle).
+                still_present = bool(self._check_python_syntax(file_path))
+                item["status"] = "failed" if still_present else "fixed"
+                if item["status"] == "fixed":
+                    fixed_count += 1
+                    item["fix_summary"] = (patch_result.get("patch_text") or "")[:800]
+                narrate("Dr. Mira Kessler", f"  Verify issue {idx}: {'FIXED' if item['status'] == 'fixed' else 'STILL FAILING'}")
+                self._save_todo(todo_path, target, todo)
+                self._log_repair_attempt(target, item, outcome="fixed" if item["status"] == "fixed" else "kept")
+                continue
+
+            # Rebuild to make sure the patch didn't break compilation.
+            # Only "esbuild FAILED" (the exact marker build.py prints on a real compile
+            # failure) counts as broken. The previous bare `"FAILED" in build_output`
+            # fallback matched the substring "FAILED" ANYWHERE in the combined
+            # stdout/stderr — including inside unrelated narration text, prior issue
+            # descriptions, or warning messages — so it frequently reverted perfectly
+            # good patches because some unrelated line happened to contain "FAILED".
+            build_output = await loop.run_in_executor(None, lambda: RUN_BUILD_SCRIPT(module_name=target))
+            build_broke = "esbuild FAILED" in build_output and item["category"] != "build"
+            if build_broke and pre_patch_content is not None:
+                try:
+                    file_path.write_text(pre_patch_content, encoding="utf-8")
+                    await loop.run_in_executor(None, lambda: RUN_BUILD_SCRIPT(module_name=target))
+                    narrate("Alex Rivera", f"  Issue {idx} patch REVERTED — it broke the build.")
+                except Exception:
+                    pass
+                item["status"] = "failed"
+                item["error"] = "patch broke the build; reverted"
+                self._save_todo(todo_path, target, todo)
+                self._log_repair_attempt(target, item, outcome="reverted")
+                continue
+
+            # Verify THIS specific issue is actually gone before moving to the next one.
+            if item["category"] == "build":
+                # Build-category issues are verified purely by whether esbuild now
+                # succeeds — matching text snippets against unrelated render-check
+                # output is meaningless for a compile error.
+                issue_still_present = "esbuild FAILED" in build_output
+            elif item["category"] == "api" and item.get("api_path"):
+                # API-category issues were previously verified with the same generic
+                # 60-char substring match against console_errors/functional_failures —
+                # but those lists never contain structured "path returned status X"
+                # data (that lives in api_404s/api_500s/api_422s/api_hang/api_empty),
+                # so this check ALWAYS evaluated to "not present" and every API fix was
+                # reported as FIXED whether or not the route actually started working.
+                # Check the exact same status-keyed list the diagnostic itself uses.
+                verify_result = await self._run_render_check(target)
+                _api_key_map = {
+                    "404": "api_404s", "500": "api_500s", "422": "api_422s",
+                    "hang": "api_pending", "empty": "api_empty",
+                }
+                _api_list_key = _api_key_map.get(item["api_status"])
+                if _api_list_key:
+                    _current_api_paths = verify_result.get(_api_list_key, []) or []
+                    issue_still_present = item["api_path"] in _current_api_paths
+                else:
+                    issue_still_present = True
+            else:
+                verify_result = await self._run_render_check(target)
+                # Previously this matched a flat 60-char prefix of item["text"] against
+                # a single pooled list of console_errors + functional_failures. Two
+                # distinct, unrelated issues routinely share the same opening clause
+                # (e.g. "TypeError: Cannot read properties of undefined (reading ..."
+                # for two different components, or "API EMPTY DATA: N/M data route(s)
+                # returned..." where only the counts differ) — a 60-char prefix match
+                # against the pooled list treated either as evidence the OTHER issue
+                # was still present, or wrongly marked a still-broken issue "fixed"
+                # because some unrelated error happened to share that prefix.
+                # Fix: (1) only compare against the SAME diagnostic list the issue's
+                # category was built from (render -> console_errors, functional ->
+                # functional_failures) instead of a pooled list, and (2) normalize
+                # runs of digits to a single placeholder before comparing, so two
+                # occurrences of the identical issue that differ only by a changing
+                # count (e.g. "3/10" vs "2/10") still match, while a materially
+                # different error text does not.
+                if item["category"] == "render":
+                    _candidates = verify_result.get("console_errors", []) or []
+                    if verify_result.get("error_summary"):
+                        _candidates = _candidates + [verify_result["error_summary"]]
+                elif item["category"] == "functional":
+                    _candidates = verify_result.get("functional_failures", []) or []
+                else:
+                    _candidates = (
+                        (verify_result.get("console_errors", []) or [])
+                        + (verify_result.get("functional_failures", []) or [])
+                        + ([verify_result["error_summary"]] if verify_result.get("error_summary") else [])
+                    )
+
+                def _normalize(s: str) -> str:
+                    return _re.sub(r"\d+", "#", (s or "").strip().lower())
+
+                _issue_norm = _normalize(item["text"])[:200]
+                issue_still_present = bool(_issue_norm) and any(
+                    _issue_norm in _normalize(c) or _normalize(c)[:200] == _issue_norm
+                    for c in _candidates
+                )
+
+            item["status"] = "failed" if issue_still_present else "fixed"
+            if item["status"] == "fixed":
+                fixed_count += 1
+                # Capture the ACTUAL patch content on success. Previously only the
+                # failure path set item["error"] with a description of what went
+                # wrong — a successful fix recorded nothing about what the fix WAS,
+                # so memory could tell future repairs/builds THAT this issue was
+                # fixed before but never HOW, making the self-learning record
+                # useless as guidance for the next occurrence of the same issue.
+                item["fix_summary"] = (patch_result.get("patch_text") or "")[:800]
+            narrate(
+                "Dr. Mira Kessler",
+                f"  Verify issue {idx}: {'FIXED' if item['status'] == 'fixed' else 'STILL FAILING — kept patch (did not break anything), moving on'}",
+            )
+            self._save_todo(todo_path, target, todo)
+            self._log_repair_attempt(target, item, outcome="fixed" if item["status"] == "fixed" else "kept")
+
+        # ── STEP 4: Final full diagnostics ──────────────────────────────────
+        narrate("Dr. Mira Kessler", f"STEP 4/4 — Re-running full diagnostics for '{target}' after repair cycle...")
+        run_discovery_and_registration()
+        diagnostic_after = await self.run_diagnostic(target)
+        narrate(
+            "System",
+            f"Repair cycle for '{target}' complete: {fixed_count}/{len(working_set)} issue(s) verified fixed. "
+            f"BEFORE: {diagnostic_before.get('summary')} | AFTER: {diagnostic_after.get('summary')}",
+        )
+        return diagnostic_after.get("overall_health") == "HEALTHY"
 
     async def _trigger_repair_routine(self, target: str, category: str) -> bool:
         """Automated repair routine. Runs render check first to get actual errors, then repairs with targeted LLM context, then verifies the fix."""
+        if self._is_quarantined(target):
+            narrate("System", f"Skipping repair for '{target}' — quarantined after {self._MAX_LIFETIME_REPAIR_ATTEMPTS} failed lifetime repair cycles. Call clear_quarantine() to re-enable, or wait for auto-expiry ({self._QUARANTINE_TTL_SECONDS // 3600}h).")
+            return False
+
         now = time.time()
         attempts = self._repair_attempts.get(target, [0, 0])
         if attempts[1] >= 3 and (now - attempts[0]) < 300:
@@ -267,121 +1086,22 @@ class RepairOrchestrator:
 
         try:
             if category == "module":
-                from tools.repair import RUN_REPAIR_TASK, MOCK_PATTERNS, RUN_TARGETED_REPAIR_TASK
-                from tools.project_map import ProjectMap
-                from core.toolset import RUN_BUILD_SCRIPT
-                import re as _re
-
-                loop = asyncio.get_running_loop()
-                module_dir = self.backend_dir / "modules" / target
-                tsx_path = module_dir / "index.tsx"
-
-                # ── STEP 0: Run render check to get actual runtime errors ──────────────────
-                narrate("Dr. Mira Kessler", f"Running render check diagnostic on '{target}' to identify actual runtime errors...")
-                render_result = await self._run_render_check(target)
-                render_errors = render_result.get("console_errors", [])
-                render_error_summary = render_result.get("error_summary", "")
-                render_func_failures = render_result.get("functional_failures", [])
-                render_passed = render_result.get("rendered", False) and not render_func_failures
-
-                if render_passed:
-                    narrate("Dr. Mira Kessler", f"Render check PASSED for '{target}' — no runtime errors detected. Skipping LLM repair.")
-                    run_discovery_and_registration()
-                    return True
-
-                # Build error context from render check
-                all_render_errors = render_errors + ([render_error_summary] if render_error_summary else []) + render_func_failures
-                error_context = "\n".join(all_render_errors[:15]) if all_render_errors else "Unknown render failure"
-                narrate("Dr. Mira Kessler", f"Render check FAILED for '{target}': {error_context[:200]}")
-
-                # ── STEP 1: Scan for mock/broken patterns ─────────────────────────────────
-                broken_files = []
-                _SKIP_DIRS = {"node_modules", "venv", ".git", "__pycache__", "dist", "build"}
-                if module_dir.exists():
-                    for root, dirs, files in os.walk(module_dir):
-                        dirs[:] = [d for d in dirs if d not in _SKIP_DIRS]
-                        for file in files:
-                            if file.endswith((".py", ".ts", ".tsx", ".html")):
-                                fp = Path(root) / file
-                                try:
-                                    content = fp.read_text(encoding="utf-8", errors="ignore")
-                                    for pattern in MOCK_PATTERNS:
-                                        if _re.search(pattern, content, _re.IGNORECASE):
-                                            broken_files.append(str(fp.name))
-                                            break
-                                except Exception:
-                                    pass
-
-                    if tsx_path.exists() and str(tsx_path.name) not in broken_files:
-                        try:
-                            tsx_content = tsx_path.read_text(encoding="utf-8", errors="ignore")
-                            _o = tsx_content.count('{')
-                            _c = tsx_content.count('}')
-                            _net = _o - _c
-                            if abs(_net) > 5:
-                                broken_files.append(f"index.tsx (brace imbalance: {_net:+d})")
-                        except Exception:
-                            pass
-
-                # ── STEP 2: Direct deterministic fixes (unterminated strings, duplicate handlers) ──
-                _tsx_direct_fixed = False
-                if tsx_path.exists():
-                    try:
-                        _tsx_dok = tsx_path.read_text(encoding="utf-8", errors="ignore")
-                        _gen_onclick_re = _re.compile(
-                            r"onClick=\{\(e\) => e\.currentTarget\.classList\.toggle\('active'\)\}(?=onClick=\{)"
-                        )
-                        if _gen_onclick_re.search(_tsx_dok):
-                            _fixed_dok = _gen_onclick_re.sub('', _tsx_dok)
-                            tsx_path.write_text(_fixed_dok, encoding='utf-8')
-                            _tsx_direct_fixed = True
-                            narrate("Alex Rivera", "DIRECT FIX: Removed duplicate generic onClick handler.")
-                    except Exception as _dce:
-                        narrate("Alex Rivera", f"Direct fix failed: {_dce}")
-
-                # ── STEP 3: LLM-targeted repair with render check errors as context ────────
-                narrate("Alex Rivera", f"Dispatching targeted repair for '{target}' with render errors as context...")
-                repair_task = (
-                    f"Fix runtime errors in module '{target}'. "
-                    f"ACTUAL ERRORS FROM BROWSER:\n{error_context}\n\n"
-                    f"Also fix any mock/placeholder code. Files with issues: {', '.join(broken_files) if broken_files else 'index.tsx (render failure)'}."
-                )
-                project_map = ProjectMap()
-                repair_result = await loop.run_in_executor(
-                    None,
-                    lambda: RUN_TARGETED_REPAIR_TASK(
-                        task_text=repair_task,
-                        module_name=target,
-                        error_context=error_context,
-                        project_map=project_map,
-                        module_dir=str(module_dir),
-                    )
-                )
-                narrate("Alex Rivera", f"Repair result: {repair_result}")
-
-                # ── STEP 4: Rebuild ───────────────────────────────────────────────────────
-                narrate("Integrity Monitor", f"Rebuilding bundle for '{target}'...")
-                build_output = await loop.run_in_executor(None, lambda: RUN_BUILD_SCRIPT(module_name=target))
-                if "FAILED" in build_output or "ERROR" in build_output:
-                    narrate("Integrity Monitor", f"Rebuild failed for '{target}': {build_output[:300]}")
-                else:
-                    narrate("Integrity Monitor", f"Rebuild succeeded for '{target}'.")
-
-                # ── STEP 5: Re-run render check to verify fix ─────────────────────────────
-                narrate("Dr. Mira Kessler", f"Verifying fix with post-repair render check on '{target}'...")
-                verify_result = await self._run_render_check(target)
-                verify_passed = verify_result.get("rendered", False) and not verify_result.get("functional_failures", [])
-                if verify_passed:
-                    narrate("Dr. Mira Kessler", f"POST-REPAIR RENDER CHECK PASSED for '{target}' — fix verified.")
-                else:
-                    verify_errors = verify_result.get("console_errors", []) + verify_result.get("functional_failures", [])
-                    narrate("Dr. Mira Kessler", f"POST-REPAIR RENDER CHECK FAILED for '{target}': {'; '.join(verify_errors[:5])}")
-
-                # ── STEP 6: Re-sync registry and validate ─────────────────────────────────
-                run_discovery_and_registration()
-                is_valid = validate_module(target)
-                narrate("System", f"Repair status for '{target}': {'SUCCESS' if is_valid else 'FAILED'}")
-                return is_valid
+                self._last_repair_env_error = False
+                lifetime = self._repair_lifetime_attempts.get(target, 0) + 1
+                self._repair_lifetime_attempts[target] = lifetime
+                result = await self._run_sequential_repair_cycle(target)
+                if result:
+                    self._repair_lifetime_attempts.pop(target, None)
+                elif self._last_repair_env_error:
+                    # Pure tooling/environment failure, not a real failed repair attempt
+                    # — do NOT count it toward lifetime quarantine (otherwise a broken
+                    # Playwright install would eventually quarantine every module).
+                    self._repair_lifetime_attempts[target] = lifetime - 1
+                elif lifetime >= self._MAX_LIFETIME_REPAIR_ATTEMPTS:
+                    self._quarantined_modules.add(target)
+                    self._quarantine_timestamps[target] = time.time()
+                    narrate("System", f"QUARANTINE: '{target}' has failed {lifetime} repair cycles over its lifetime — auto-repair disabled for {self._QUARANTINE_TTL_SECONDS // 3600}h (or until clear_quarantine('{target}') is called manually) to stop burning LLM calls on an unfixable module.")
+                return result
 
             elif category == "platform":
                 narrate("System", f"ESCALATION: Platform-level failure in '{target}'. Triggering full sync...")
@@ -410,6 +1130,7 @@ class RepairOrchestrator:
             "module": module_name,
             "timestamp": time.time(),
             "build_errors": [],
+            "python_errors": [],
             "render_errors": [],
             "functional_failures": [],
             "api_errors": {},
@@ -417,6 +1138,7 @@ class RepairOrchestrator:
             "source_sizes": {},
             "overall_health": "UNKNOWN",
             "summary": "",
+            "environment_error": False,
         }
 
         if not module_dir.exists():
@@ -429,21 +1151,39 @@ class RepairOrchestrator:
             if fp.exists():
                 report["source_sizes"][f] = fp.stat().st_size
 
+        # Python SyntaxError in app.py is invisible to esbuild (TSX-only) and to the
+        # render check (routes never mount if app.py can't even be imported) — check
+        # it directly so it becomes a real, actionable repair-todo item instead of a
+        # dead end. See _check_python_syntax docstring for the full failure chain.
+        _py_err = self._check_python_syntax(module_dir / "app.py")
+        if _py_err:
+            report["python_errors"] = [_py_err]
+
         loop = asyncio.get_running_loop()
         build_out = await loop.run_in_executor(None, lambda: RUN_BUILD_SCRIPT(module_name=module_name))
-        for line in build_out.splitlines():
-            if any(k in line.lower() for k in ("error", "failed", "cannot find", "expected")):
-                report["build_errors"].append(line.strip())
+        report["build_errors"] = _extract_esbuild_error_blocks(build_out)
+        if not report["build_errors"] and ("esbuild FAILED" in build_out or "BUILD FAILED" in build_out):
+            # No recognizable [ERROR]/[duplicate-object-key] marker found, but the
+            # build pipeline reported failure (e.g. "Unexpected end of file" has no
+            # marker) — fall back to the tail, where esbuild emits the real failure.
+            report["build_errors"] = [build_out.strip()[-2000:]]
         report["build_errors"] = report["build_errors"][:20]
 
         render_result = await self._run_render_check(module_name)
+        report["environment_error"] = render_result.get("environment_error", False)
         report["render_errors"] = render_result.get("console_errors", [])[:20]
         report["functional_failures"] = render_result.get("functional_failures", [])
         report["api_errors"] = {
             "404": render_result.get("api_404s", []),
             "500": render_result.get("api_500s", []),
             "422": render_result.get("api_422s", []),
-            "hang": render_result.get("api_hang", []),
+            # NOTE: render_check.py stores hanging/never-completed routes under
+            # "api_pending" (set at render_check.py's _pending block), not "api_hang" —
+            # that key was never produced, so this always read [] and every downstream
+            # consumer (the "hang" repair-todo branch, verification, and _score below)
+            # was dead code against real hang detections.
+            "hang": render_result.get("api_pending", []),
+            "empty": render_result.get("api_empty", []),
         }
         if render_result.get("error_summary"):
             report["render_errors"].insert(0, render_result["error_summary"])
@@ -463,18 +1203,42 @@ class RepairOrchestrator:
                     except Exception:
                         pass
 
+        # Previously api_errors (404/500/422/hang/empty) were collected and shown in the
+        # human-readable summary below, but NEVER counted toward total_issues — a module
+        # whose every data route 500s/404s/hangs/returns-empty could still be reported
+        # "HEALTHY" as long as the page itself rendered and compiled, hiding the exact
+        # class of failure ("0.0 / no data everywhere") that is the most common symptom
+        # users actually see. Count every api_errors entry across all status buckets.
+        _api_error_count = sum(len(v) for v in report["api_errors"].values())
+        # When the render check itself failed to run (environment_error), the
+        # "rendered=False" penalty and the error_summary-as-a-render-error entry
+        # are tooling noise, not evidence the module's code is broken — counting
+        # them here previously caused a healthy module to be scored "ISSUES" and
+        # sent through a full LLM repair cycle to patch code that was never at
+        # fault. Exclude the render-derived counts from total_issues in that case;
+        # build/mock-file issues (independent of the render check) still count.
+        _render_penalty = 0 if report["environment_error"] else (
+            len(report["render_errors"]) + len(report["functional_failures"]) +
+            _api_error_count + (0 if render_result.get("rendered") else 1)
+        )
         total_issues = (
             len(report["build_errors"]) +
-            len(report["render_errors"]) +
-            len(report["functional_failures"]) +
+            len(report["python_errors"]) +
             len(report["mock_files"]) +
-            (0 if render_result.get("rendered") else 1)
+            _render_penalty
         )
-        report["overall_health"] = "HEALTHY" if total_issues == 0 else f"ISSUES: {total_issues} problem(s)"
+        if report["environment_error"]:
+            report["overall_health"] = "ENVIRONMENT_ERROR"
+        else:
+            report["overall_health"] = "HEALTHY" if total_issues == 0 else f"ISSUES: {total_issues} problem(s)"
 
         parts = []
-        if not render_result.get("rendered"):
+        if report["environment_error"]:
+            parts.append(f"Render check could not run (environment/tooling issue, not a code defect): {render_result.get('error_summary', 'unknown')}")
+        elif not render_result.get("rendered"):
             parts.append(f"Module fails to render: {render_result.get('error_summary', 'blank page')}")
+        if report["python_errors"]:
+            parts.append(f"{len(report['python_errors'])} Python syntax error(s): {report['python_errors'][0]}")
         if report["build_errors"]:
             parts.append(f"{len(report['build_errors'])} build error(s): {report['build_errors'][0]}")
         if report["render_errors"]:
@@ -483,6 +1247,16 @@ class RepairOrchestrator:
             parts.append(f"{len(report['functional_failures'])} functional failure(s): {report['functional_failures'][0]}")
         if report["mock_files"]:
             parts.append(f"Mock/placeholder code in: {', '.join(report['mock_files'])}")
+        if report["api_errors"].get("404"):
+            parts.append(f"{len(report['api_errors']['404'])} route(s) returning 404: {', '.join(report['api_errors']['404'][:5])}")
+        if report["api_errors"].get("500"):
+            parts.append(f"{len(report['api_errors']['500'])} route(s) returning 500: {', '.join(report['api_errors']['500'][:5])}")
+        if report["api_errors"].get("422"):
+            parts.append(f"{len(report['api_errors']['422'])} route(s) returning 422: {', '.join(report['api_errors']['422'][:5])}")
+        if report["api_errors"].get("hang"):
+            parts.append(f"{len(report['api_errors']['hang'])} route(s) hanging/timing out: {', '.join(report['api_errors']['hang'][:5])}")
+        if report["api_errors"].get("empty"):
+            parts.append(f"{len(report['api_errors']['empty'])} data route(s) return HTTP 200 with empty payloads: {', '.join(report['api_errors']['empty'][:5])}")
         report["summary"] = " | ".join(parts) if parts else "Module appears healthy."
 
         narrate("Dr. Mira Kessler", f"Diagnostic for '{module_name}': {report['summary']}")
@@ -510,7 +1284,7 @@ class RepairOrchestrator:
             s -= len(r.get("console_errors", []))
             s -= len(r.get("functional_failures", [])) * 2
             s -= len(r.get("api_500s", [])) * 3
-            s -= len(r.get("api_hang", [])) * 5
+            s -= len(r.get("api_pending", [])) * 5
             s -= len(r.get("api_422s", []))
             return s
 

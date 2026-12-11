@@ -67,33 +67,45 @@ class DeepSeekProvider(BaseProvider):
         # Tokens arrive continuously so this never fires during active generation.
         # Total generation time is unlimited as long as chunks keep arriving.
         timeout = httpx.Timeout(connect=30.0, read=180.0, write=30.0, pool=30.0)
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            async with client.stream("POST", self.api_url, json=payload, headers=headers) as resp:
-                # If the API rejects the request before streaming begins
-                # (auth error, bad model, max_tokens out of range, etc.),
-                # raise_for_status would raise an HTTPStatusError whose
-                # body is a closed stream — surface the actual server
-                # message so callers can log the real failure reason.
-                if resp.status_code >= 400:
-                    err_body = ""
-                    try:
-                        err_body = (await resp.aread()).decode("utf-8", errors="replace")
-                    except Exception:
-                        pass
-                    raise RuntimeError(
-                        f"DeepSeek API {resp.status_code} for model '{chosen_model}': {err_body[:500]}"
-                    )
-                async for line in resp.aiter_lines():
-                    if not line or not line.startswith("data: "):
-                        continue
-                    data_str = line[6:]
-                    if data_str == "[DONE]":
-                        break
-                    try:
-                        chunk = json.loads(data_str)
-                        delta = chunk["choices"][0]["delta"].get("content", "")
-                        if delta:
-                            collected.append(delta)
-                    except (json.JSONDecodeError, KeyError, IndexError):
-                        continue
+        stream_resp = None
+        try:
+            async with httpx.AsyncClient(timeout=timeout) as client:
+                stream_resp = await client.send(
+                    client.build_request("POST", self.api_url, json=payload, headers=headers),
+                    stream=True
+                )
+                try:
+                    # If the API rejects the request before streaming begins
+                    # (auth error, bad model, max_tokens out of range, etc.),
+                    # raise_for_status would raise an HTTPStatusError whose
+                    # body is a closed stream — surface the actual server
+                    # message so callers can log the real failure reason.
+                    if stream_resp.status_code >= 400:
+                        err_body = ""
+                        try:
+                            err_body = (await stream_resp.aread()).decode("utf-8", errors="replace")
+                        except Exception:
+                            pass
+                        raise RuntimeError(
+                            f"DeepSeek API {stream_resp.status_code} for model '{chosen_model}': {err_body[:500]}"
+                        )
+                    async for line in stream_resp.aiter_lines():
+                        if not line or not line.startswith("data: "):
+                            continue
+                        data_str = line[6:]
+                        if data_str == "[DONE]":
+                            break
+                        try:
+                            chunk = json.loads(data_str)
+                            delta = chunk["choices"][0]["delta"].get("content", "")
+                            if delta:
+                                collected.append(delta)
+                        except (json.JSONDecodeError, KeyError, IndexError):
+                            continue
+                finally:
+                    await stream_resp.aclose()
+        except Exception:
+            if stream_resp:
+                await stream_resp.aclose()
+            raise
         return "".join(collected)
