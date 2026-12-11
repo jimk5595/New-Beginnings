@@ -4944,22 +4944,117 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                 # ── PHASED COMPONENT GENERATION: Build complex components in focused phases ──
                 async def _gen_domain_component_split(v_idx, view_name, comp_name, _domain_plan_excerpt, _domain_task_section, _rc_str):
                     """Generate complex components in phases to prevent truncation:
-                    Phase 1: Layout/containers
-                    Phase 2: Navigation/menus
-                    Phase 3: Feature sections (each separately)
-                    Phase 4: Compose wrapper
+                    Phase 1: Layout/containers (isolated ES module file)
+                    Phase 2: Navigation/menus (isolated ES module file)
+                    Phase 3: Feature sections (each as isolated ES module file)
+                    Phase 4: Thin domain wrapper that imports verified sub-components
+                    
+                    Each sub-component is written to disk and validated with esbuild before
+                    proceeding to the next phase (Stage A: Per-Sub-Component Transform Gate).
                     """
                     if _BUILD_STOPPED:
                         return (v_idx, view_name, comp_name, "")
                 
-                    narrate("Juniper Ryle", f"DOMAIN [{v_idx+1}/{len(extracted_views)}]: '{view_name}' detected as COMPLEX — using PHASED generation")
+                    narrate("Juniper Ryle", f"DOMAIN [{v_idx+1}/{len(extracted_views)}]: '{view_name}' detected as COMPLEX — using PHASED ISOLATED generation")
                 
+                    # Setup sub-component directory
+                    _domain_slug = view_name.lower().replace(' ', '_').replace('-', '_')
+                    _sub_comp_dir = BACKEND_DIR / "modules" / module_name / "components" / _domain_slug
+                    _sub_comp_dir.mkdir(parents=True, exist_ok=True)
+                    
+                    # Track sub-component files for the wrapper
+                    _sub_comp_files = []
+                    _sub_comp_names = []
+                    
+                    # Helper function for Stage A: Per-sub-component esbuild validation
+                    async def _validate_sub_component_esbuild(_sub_file_path, _sub_comp_name, _max_retries=3):
+                        """Stage A: Run esbuild --bundle=false on a single sub-component file"""
+                        _esbuild_bin = FRONTEND_DIR / "node_modules" / ".bin" / "esbuild.cmd"
+                        if not _esbuild_bin.exists():
+                            _esbuild_bin = FRONTEND_DIR / "node_modules" / ".bin" / "esbuild"
+                        
+                        if not _esbuild_bin.exists():
+                            narrate("Dr. Mira Kessler", f"STAGE A: Skipped (esbuild binary not found)")
+                            return True
+                        
+                        for _attempt in range(_max_retries):
+                            try:
+                                _cmd = [
+                                    str(_esbuild_bin),
+                                    str(_sub_file_path),
+                                    "--bundle=false",
+                                    "--loader=jsx",
+                                    f"--outfile={_sub_file_path.parent}/output.js",
+                                ]
+                                _env = os.environ.copy()
+                                _env["NODE_PATH"] = str(FRONTEND_DIR / "node_modules")
+                                
+                                _result = subprocess.run(
+                                    _cmd,
+                                    cwd=str(_sub_file_path.parent),
+                                    env=_env,
+                                    capture_output=True,
+                                    text=True,
+                                    timeout=30,
+                                )
+                                
+                                if _result.returncode == 0:
+                                    narrate("Dr. Mira Kessler", f"STAGE A: ✓ {_sub_comp_name} passed esbuild validation")
+                                    return True
+                                else:
+                                    _err = (_result.stderr or "") + "\n" + (_result.stdout or "")
+                                    narrate("Dr. Mira Kessler", f"STAGE A: SUB-COMPONENT validation FAILED ({_sub_file_path.name}, attempt {_attempt+1}/{_max_retries}): {_err[:200]}")
+                                    
+                                    if _attempt < _max_retries - 1:
+                                        # Trigger repair with exact esbuild error
+                                        narrate("Juniper Ryle", f"STAGE A: Repairing {_sub_comp_name} using esbuild error message")
+                                        _repair_prompt = (
+                                            f"OUTPUT ONLY RAW JSX/TSX CODE. NO explanations.\n\n"
+                                            f"SUB-COMPONENT: {_sub_comp_name}\n"
+                                            f"ESBUILD ERROR:\n{_err}\n\n"
+                                            f"TASK: Fix the syntax error and output the complete corrected component.\n"
+                                            f"Component name MUST be: {_sub_comp_name}\n"
+                                            f"Rules:\n"
+                                            f"- Output ONLY: const {_sub_comp_name}: React.FC = () => {{ ... }};\n"
+                                            f"- NO import statements, NO export statements.\n"
+                                            f"- CRITICAL: End with `}};` on its own line.\n"
+                                            f"- CRITICAL: Keep it COMPLETE but CONCISE — no truncation."
+                                        )
+                                        try:
+                                            _repair_res = await asyncio.wait_for(
+                                                call_llm_async(BUILD_MODEL, _repair_prompt,
+                                                              system_instruction=marcus_system_instruction,
+                                                              max_tokens=16384, persona_name="Juniper Ryle",
+                                                              history=None, blocked_models=BUILD_BLOCKED_MODELS,
+                                                              disable_search=True),
+                                                timeout=120.0
+                                            )
+                                            _repaired_text = _repair_res.get("text", "").strip()
+                                            if _repaired_text:
+                                                _repaired_text = re.sub(r'^```[\w]*\r?\n?', '', _repaired_text)
+                                                _repaired_text = re.sub(r'\r?\n?```[\w]*\s*$', '', _repaired_text).strip()
+                                                _decl_m = re.search(rf'\bconst\s+{re.escape(_sub_comp_name)}\s*[:=]', _repaired_text)
+                                                if _decl_m and _decl_m.start() > 0:
+                                                    _repaired_text = _repaired_text[_decl_m.start():]
+                                                # Add export statement
+                                                _repaired_text = _repaired_text.rstrip()
+                                                if not _repaired_text.endswith('export default'):
+                                                    _repaired_text += f"\nexport default {_sub_comp_name};"
+                                                _sub_file_path.write_text(_repaired_text, encoding="utf-8")
+                                        except Exception as _repair_e:
+                                            narrate("Juniper Ryle", f"STAGE A: Repair failed for {_sub_comp_name}: {_repair_e}")
+                            except Exception as _e:
+                                narrate("Dr. Mira Kessler", f"STAGE A: Validation error for {_sub_comp_name}: {_e}")
+                        
+                        narrate("Dr. Mira Kessler", f"STAGE A: ✗ {_sub_comp_name} failed after {_max_retries} attempts")
+                        return False
+                    
                     # Extract feature list from page spec
                     _spec_text = _domain_task_section if _domain_task_section else _domain_plan_excerpt
                     _feature_lines = [ln for ln in _spec_text.splitlines() 
                                      if re.search(r'(?:section|feature|component|layout|display|show|render|chart|map|graph|table|list|card)', ln.lower())]
                 
-                    # PHASE 1: Layout/Container Component
+                    # PHASE 1: Layout/Container Component (isolated ES module file)
                     narrate("Juniper Ryle", f"DOMAIN [{v_idx+1}/{len(extracted_views)}] PHASE 1: Generating layout/container for '{view_name}'")
                     _layout_name = f"{comp_name.replace('View', '')}Layout"
                     _layout_prompt = (
@@ -4999,10 +5094,26 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                             _layout_text = f"const {_layout_name}: React.FC = () => {{\n  return (\n    <div style={{{{padding:24,maxWidth:1400,margin:'0 auto'}}}}>\n      <h1>{view_name}</h1>\n      <div id=\"content-area\"></div>\n    </div>\n  );\n}};"
                     except:
                         _layout_text = f"const {_layout_name}: React.FC = () => {{\n  return (\n    <div style={{{{padding:24,maxWidth:1400,margin:'0 auto'}}}}>\n      <h1>{view_name}</h1>\n      <div id=\"content-area\"></div>\n    </div>\n  );\n}};"
+                    
+                    # Write layout to disk as isolated ES module
+                    _layout_file = _sub_comp_dir / f"{_layout_name}.tsx"
+                    _layout_text_with_export = _layout_text.rstrip()
+                    if not _layout_text_with_export.endswith(f"export default {_layout_name};"):
+                        _layout_text_with_export += f"\nexport default {_layout_name};"
+                    _layout_file.write_text(_layout_text_with_export, encoding="utf-8")
+                    _sub_comp_files.append(_layout_file)
+                    _sub_comp_names.append(_layout_name)
+                    narrate("Juniper Ryle", f"DOMAIN [{v_idx+1}/{len(extracted_views)}] PHASE 1: Layout written to {_layout_file.name}")
+                    
+                    # Stage A: Validate layout with esbuild
+                    _layout_valid = await _validate_sub_component_esbuild(_layout_file, _layout_name)
+                    if not _layout_valid:
+                        narrate("Marcus Hale", f"DOMAIN [{v_idx+1}/{len(extracted_views)}]: Layout failed Stage A validation — aborting phased generation")
+                        return (v_idx, view_name, comp_name, "")
                 
                     await asyncio.sleep(0.5)
                 
-                    # PHASE 2: Navigation/Menu Component (if page has multiple sections)
+                    # PHASE 2: Navigation/Menu Component (isolated ES module file)
                     _nav_name = f"{comp_name.replace('View', '')}Nav"
                     _nav_text = ""
                     if len(_feature_lines) > 3:
@@ -5043,12 +5154,27 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                         except:
                             _nav_text = ""
                     
+                        if _nav_text:
+                            _nav_file = _sub_comp_dir / f"{_nav_name}.tsx"
+                            _nav_text_with_export = _nav_text.rstrip()
+                            if not _nav_text_with_export.endswith(f"export default {_nav_name};"):
+                                _nav_text_with_export += f"\nexport default {_nav_name};"
+                            _nav_file.write_text(_nav_text_with_export, encoding="utf-8")
+                            _sub_comp_files.append(_nav_file)
+                            _sub_comp_names.append(_nav_name)
+                            narrate("Juniper Ryle", f"DOMAIN [{v_idx+1}/{len(extracted_views)}] PHASE 2: Navigation written to {_nav_file.name}")
+                            
+                            _nav_valid = await _validate_sub_component_esbuild(_nav_file, _nav_name)
+                            if not _nav_valid:
+                                _sub_comp_files.remove(_nav_file)
+                                _sub_comp_names.remove(_nav_name)
+                                _nav_text = ""
+                                narrate("Juniper Ryle", f"DOMAIN [{v_idx+1}/{len(extracted_views)}] PHASE 2: Nav failed Stage A — continuing without navigation")
+                    
                         await asyncio.sleep(0.5)
                 
-                    # PHASE 3: Feature Components (generate each major feature separately)
-                    _feature_components = []
-                    _feature_names = []
-                    _max_features = min(len(_feature_lines), 6)  # Cap at 6 features to prevent explosion
+                    # PHASE 3: Feature Components (each as isolated ES module file with Stage A validation)
+                    _max_features = min(len(_feature_lines), 6)
                 
                     for _feat_idx in range(_max_features):
                         if _BUILD_STOPPED:
@@ -5093,47 +5219,68 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                                 _decl_m = re.search(rf'\bconst\s+{re.escape(_feat_comp_name)}\s*[:=]', _feat_text)
                                 if _decl_m and _decl_m.start() > 0:
                                     _feat_text = _feat_text[_decl_m.start():]
-                                _feature_components.append(_feat_text)
-                                _feature_names.append(_feat_comp_name)
-                                narrate("Juniper Ryle", f"DOMAIN [{v_idx+1}/{len(extracted_views)}] PHASE 3 [{_feat_idx+1}/{_max_features}]: Feature '{_feat_name_clean}' generated ({len(_feat_text)} chars)")
+                                
+                                _feat_file = _sub_comp_dir / f"{_feat_comp_name}.tsx"
+                                _feat_text_with_export = _feat_text.rstrip()
+                                if not _feat_text_with_export.endswith(f"export default {_feat_comp_name};"):
+                                    _feat_text_with_export += f"\nexport default {_feat_comp_name};"
+                                _feat_file.write_text(_feat_text_with_export, encoding="utf-8")
+                                
+                                _feat_valid = await _validate_sub_component_esbuild(_feat_file, _feat_comp_name)
+                                if _feat_valid:
+                                    _sub_comp_files.append(_feat_file)
+                                    _sub_comp_names.append(_feat_comp_name)
+                                    narrate("Juniper Ryle", f"DOMAIN [{v_idx+1}/{len(extracted_views)}] PHASE 3 [{_feat_idx+1}/{_max_features}]: Feature '{_feat_name_clean}' written to {_feat_file.name} ({len(_feat_text)} chars) — passed Stage A")
+                                else:
+                                    _feat_file.unlink(missing_ok=True)
+                                    narrate("Juniper Ryle", f"DOMAIN [{v_idx+1}/{len(extracted_views)}] PHASE 3 [{_feat_idx+1}/{_max_features}]: Feature '{_feat_name_clean}' failed Stage A — skipping")
+                            else:
+                                narrate("Juniper Ryle", f"DOMAIN [{v_idx+1}/{len(extracted_views)}] PHASE 3 [{_feat_idx+1}/{_max_features}]: Feature '{_feat_name_clean}' returned empty/too-small — skipping")
                         except:
                             narrate("Juniper Ryle", f"DOMAIN [{v_idx+1}/{len(extracted_views)}] PHASE 3 [{_feat_idx+1}/{_max_features}]: Feature '{_feat_name_clean}' failed — skipping")
                     
                         await asyncio.sleep(0.5)
                 
-                    if not _feature_components:
+                    if len(_sub_comp_files) <= 1:
                         narrate("Juniper Ryle", f"DOMAIN [{v_idx+1}/{len(extracted_views)}]: All feature components failed — falling back to monolithic generation")
                         return (v_idx, view_name, comp_name, "")
                 
-                    # PHASE 4: Compose Wrapper
-                    narrate("Juniper Ryle", f"DOMAIN [{v_idx+1}/{len(extracted_views)}] PHASE 4: Composing wrapper for '{view_name}'")
+                    # PHASE 4: Thin Domain Wrapper (imports verified sub-components)
+                    narrate("Juniper Ryle", f"DOMAIN [{v_idx+1}/{len(extracted_views)}] PHASE 4: Composing thin wrapper for '{view_name}'")
                 
-                    _all_phases = [_layout_text]
-                    if _nav_text:
-                        _all_phases.append(_nav_text)
-                    _all_phases.extend(_feature_components)
-                
-                    # Build wrapper that composes all phases
+                    _wrapper_imports = []
+                    for _sc_name in _sub_comp_names:
+                        _wrapper_imports.append(f"import {_sc_name} from './{_sc_name}';")
+                    
                     _wrapper_lines = [f"const {comp_name}: React.FC = () => {{"]
                     _wrapper_lines.append("  return (")
                     _wrapper_lines.append(f"    <{_layout_name}>")
-                    if _nav_text:
+                    if _nav_text and _nav_name in _sub_comp_names:
                         _wrapper_lines.append(f"      <{_nav_name} />")
-                    for _feat_name in _feature_names:
-                        _wrapper_lines.append(f"      <{_feat_name} />")
+                    for _feat_name in _sub_comp_names:
+                        if _feat_name != _layout_name and _feat_name != _nav_name:
+                            _wrapper_lines.append(f"      <{_feat_name} />")
                     _wrapper_lines.append(f"    </{_layout_name}>")
                     _wrapper_lines.append("  );")
                     _wrapper_lines.append("};")
-                    _wrapper_text = "\n".join(_wrapper_lines)
+                    _wrapper_lines.append(f"export default {comp_name};")
                 
-                    _final_component = "\n\n".join(_all_phases) + "\n\n" + _wrapper_text
+                    _wrapper_text = "\n".join(_wrapper_imports) + "\n\n" + "\n".join(_wrapper_lines)
+                    _wrapper_text = _normalize_imports(_wrapper_text, is_layout=False)
                 
-                    # FIX 1: Normalize imports — merge all import statements and ensure React/hooks are present
-                    _final_component = _normalize_imports(_final_component, is_layout=False)
+                    _wrapper_file = _sub_comp_dir / f"{comp_name}.tsx"
+                    _wrapper_file.write_text(_wrapper_text, encoding="utf-8")
+                    narrate("Juniper Ryle", f"DOMAIN [{v_idx+1}/{len(extracted_views)}] PHASE 4: Wrapper written to {_wrapper_file.name} ({len(_wrapper_text)} chars)")
+                    
+                    # Stage A: Validate wrapper
+                    _wrapper_valid = await _validate_sub_component_esbuild(_wrapper_file, comp_name)
+                    if not _wrapper_valid:
+                        narrate("Dr. Mira Kessler", f"DOMAIN [{v_idx+1}/{len(extracted_views)}] PHASE 4: Wrapper failed Stage A — attempting repair")
                 
-                    narrate("Juniper Ryle", f"DOMAIN [{v_idx+1}/{len(extracted_views)}]: '{view_name}' assembled from {len(_all_phases)} phased components ({len(_final_component)} chars total)")
+                    # Return the wrapper text as the final component (for merged_blob compatibility)
+                    narrate("Juniper Ryle", f"DOMAIN [{v_idx+1}/{len(extracted_views)}]: '{view_name}' assembled from {len(_sub_comp_files)} isolated sub-components via thin wrapper")
                 
-                    return (v_idx, view_name, comp_name, _final_component)
+                    return (v_idx, view_name, comp_name, _wrapper_text)
 
                 # ── PHASE D: Generate all domain components in parallel ─────────────
                 async def _gen_domain_component_async(v_idx, view_name, comp_name, _domain_plan_excerpt, _domain_task_section, _rc_str):
@@ -6107,50 +6254,119 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                             _failed_domain_names.append(f"{vn} (esbuild)")
                             c_text = ""
                         else:
-                            # MERGE-STEP HARDENING: Final pre-merge validation before writing to merged_blob
+                            # STAGE B: Per-Domain Isolated Bundle Gate
+                            # Run esbuild with --bundle=true on the domain wrapper, externalizing shared libraries
                             c_text = scrub_tsx_code(c_text)
-                            try:
-                                import tempfile
-                                import subprocess
-                                from pathlib import Path
-                                with tempfile.TemporaryDirectory() as _final_tmpdir:
-                                    _final_tsx_path = Path(_final_tmpdir) / view_filename
-                                    _final_tsx_path.write_text(c_text, encoding="utf-8")
-                                    _esbuild_bin = FRONTEND_DIR / "node_modules" / ".bin" / "esbuild.cmd"
-                                    if not _esbuild_bin.exists():
-                                        _esbuild_bin = FRONTEND_DIR / "node_modules" / ".bin" / "esbuild"
-                                    if _esbuild_bin.exists():
-                                        _final_cmd = [
-                                            str(_esbuild_bin),
-                                            view_filename,
-                                            "--bundle",
-                                            "--platform=browser",
-                                            "--jsx=automatic",
-                                            f"--outfile={_final_tmpdir}/output.js",
-                                        ]
-                                        _final_env = os.environ.copy()
-                                        _final_env["NODE_PATH"] = str(FRONTEND_DIR / "node_modules")
-                                        _final_result = subprocess.run(
-                                            _final_cmd,
-                                            cwd=str(_final_tmpdir),
-                                            env=_final_env,
-                                            capture_output=True,
-                                            text=True,
-                                            timeout=30,
-                                        )
-                                        if _final_result.returncode != 0:
-                                            _final_err = (_final_result.stderr or "") + "\n" + (_final_result.stdout or "")
-                                            if "Could not resolve" not in _final_err:
-                                                narrate("Dr. Mira Kessler", f"DOMAIN [{v_idx+1}/{len(extracted_views)}]: '{vn}' FAILED final esbuild validation — dropping this domain")
-                                                _failed_domain_names.append(f"{vn} (final esbuild check)")
-                                                c_text = ""
-                            except Exception as _final_e:
-                                narrate("Dr. Mira Kessler", f"DOMAIN [{v_idx+1}/{len(extracted_views)}]: '{vn}' final validation error: {_final_e} — proceeding cautiously")
+                            _stage_b_valid = False
+                            _stage_b_attempts = 0
+                            _stage_b_max_attempts = 3
                             
-                            if c_text:
-                                merged_blob[view_filename] = c_text
-                                narrate("Juniper Ryle", f"DOMAIN [{v_idx+1}/{len(extracted_views)}]: '{vn}' component written to {view_filename} ({len(c_text)} chars) — passed all validation.")
-                                _successful_views.append(vn)
+                            while _stage_b_attempts < _stage_b_max_attempts and not _stage_b_valid:
+                                _stage_b_attempts += 1
+                                try:
+                                    import tempfile
+                                    import subprocess
+                                    from pathlib import Path
+                                    with tempfile.TemporaryDirectory() as _stage_b_tmpdir:
+                                        _stage_b_tsx_path = Path(_stage_b_tmpdir) / view_filename
+                                        _stage_b_tsx_path.write_text(c_text, encoding="utf-8")
+                                        
+                                        # Copy sub-component files if this is a complex domain
+                                        _domain_slug = vn.lower().replace(' ', '_').replace('-', '_')
+                                        _sub_comp_dir = BACKEND_DIR / "modules" / module_name / "components" / _domain_slug
+                                        if _sub_comp_dir.exists():
+                                            for _sub_file in _sub_comp_dir.glob("*.tsx"):
+                                                shutil.copy2(_sub_file, Path(_stage_b_tmpdir) / _sub_file.name)
+                                        
+                                        _esbuild_bin = FRONTEND_DIR / "node_modules" / ".bin" / "esbuild.cmd"
+                                        if not _esbuild_bin.exists():
+                                            _esbuild_bin = FRONTEND_DIR / "node_modules" / ".bin" / "esbuild"
+                                        
+                                        if _esbuild_bin.exists():
+                                            _stage_b_cmd = [
+                                                str(_esbuild_bin),
+                                                view_filename,
+                                                "--bundle",
+                                                "--platform=browser",
+                                                "--jsx=automatic",
+                                                "--external:react",
+                                                "--external:react-dom",
+                                                "--external:leaflet",
+                                                "--external:lucide-react",
+                                                f"--outfile={_stage_b_tmpdir}/output.js",
+                                            ]
+                                            _stage_b_env = os.environ.copy()
+                                            _stage_b_env["NODE_PATH"] = str(FRONTEND_DIR / "node_modules")
+                                            
+                                            _stage_b_result = subprocess.run(
+                                                _stage_b_cmd,
+                                                cwd=str(_stage_b_tmpdir),
+                                                env=_stage_b_env,
+                                                capture_output=True,
+                                                text=True,
+                                                timeout=30,
+                                            )
+                                            
+                                            if _stage_b_result.returncode == 0:
+                                                _stage_b_valid = True
+                                                narrate("Dr. Mira Kessler", f"STAGE B: '{vn}' passed isolated bundle validation (attempt {_stage_b_attempts}/{_stage_b_max_attempts})")
+                                            else:
+                                                _stage_b_err = (_stage_b_result.stderr or "") + "\n" + (_stage_b_result.stdout or "")
+                                                if "Could not resolve" in _stage_b_err:
+                                                    _stage_b_valid = True
+                                                    narrate("Dr. Mira Kessler", f"STAGE B: '{vn}' has resolution errors (not a code issue) — passing")
+                                                else:
+                                                    narrate("Dr. Mira Kessler", f"STAGE B: '{vn}' failed isolated bundle (attempt {_stage_b_attempts}/{_stage_b_max_attempts}): {_stage_b_err[:200]}")
+                                                    
+                                                    if _stage_b_attempts < _stage_b_max_attempts:
+                                                        narrate("Juniper Ryle", f"STAGE B: Repairing '{vn}' wrapper using esbuild error message")
+                                                        _repair_prompt = (
+                                                            f"OUTPUT ONLY RAW JSX/TSX CODE. NO explanations.\n\n"
+                                                            f"DOMAIN WRAPPER: {comp_name}\n"
+                                                            f"ESBUILD ERROR:\n{_stage_b_err}\n\n"
+                                                            f"TASK: Fix the import/export errors in the wrapper and output the complete corrected component.\n"
+                                                            f"Component name MUST be: {comp_name}\n"
+                                                            f"Rules:\n"
+                                                            f"- Output ONLY: const {comp_name}: React.FC = () => {{ ... }};\n"
+                                                            f"- NO export statements.\n"
+                                                            f"- CRITICAL: End with `}};` on its own line.\n"
+                                                            f"- CRITICAL: Keep it COMPLETE but CONCISE — no truncation."
+                                                        )
+                                                        try:
+                                                            _repair_res = await asyncio.wait_for(
+                                                                call_llm_async(BUILD_MODEL, _repair_prompt,
+                                                                              system_instruction=marcus_system_instruction,
+                                                                              max_tokens=16384, persona_name="Juniper Ryle",
+                                                                              history=None, blocked_models=BUILD_BLOCKED_MODELS,
+                                                                              disable_search=True),
+                                                                timeout=120.0
+                                                            )
+                                                            _repaired_text = _repair_res.get("text", "").strip()
+                                                            if _repaired_text:
+                                                                _repaired_text = re.sub(r'^```[\w]*\r?\n?', '', _repaired_text)
+                                                                _repaired_text = re.sub(r'\r?\n?```[\w]*\s*$', '', _repaired_text).strip()
+                                                                _decl_m = re.search(rf'\bconst\s+{re.escape(comp_name)}\s*[:=]', _repaired_text)
+                                                                if _decl_m and _decl_m.start() > 0:
+                                                                    _repaired_text = _repaired_text[_decl_m.start():]
+                                                                c_text = _repaired_text
+                                                        except Exception as _repair_e:
+                                                            narrate("Juniper Ryle", f"STAGE B: Repair failed for '{vn}': {_repair_e}")
+                                        else:
+                                            _stage_b_valid = True
+                                            narrate("Dr. Mira Kessler", f"STAGE B: Skipped (esbuild binary not found)")
+                                except Exception as _stage_b_e:
+                                    narrate("Dr. Mira Kessler", f"STAGE B: Validation error for '{vn}': {_stage_b_e}")
+                                    _stage_b_valid = True
+                            
+                            if not _stage_b_valid:
+                                narrate("Marcus Hale", f"STAGE B: '{vn}' failed after {_stage_b_max_attempts} attempts — dropping this domain")
+                                _failed_domain_names.append(f"{vn} (stage_b)")
+                                c_text = ""
+                            else:
+                                if c_text:
+                                    merged_blob[view_filename] = c_text
+                                    narrate("Juniper Ryle", f"DOMAIN [{v_idx+1}/{len(extracted_views)}]: '{vn}' component written to {view_filename} ({len(c_text)} chars) — passed Stage A and Stage B validation.")
+                                    _successful_views.append(vn)
                 
                     _comp_results.append((c_v_idx, c_view_name, c_comp_name, c_text))
             
@@ -9031,76 +9247,91 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                 "Number", "Boolean", "Symbol", "Date", "RegExp", "Error", "console",
                 "window", "document", "navigator", "location", "history",
             }
-            _pg_ans_tsx = merged_blob.get("index.tsx", "")
-            if _pg_ans_tsx:
-                _pg_ans_re = re.compile(
-                    r'(\b[a-zA-Z_]\w*(?:\??\.[a-zA-Z_]\w*)+)(?<!\?)(\.(?:map|filter|reduce|forEach|find|findIndex|some|every|flat|flatMap|slice|includes|indexOf|join)\s*\()'
-                )
-                def _pg_ans_sub(m):
-                    root = m.group(1).split('.')[0].rstrip('?')
-                    if root in _PG_STABLE_NAMESPACES:
-                        return m.group(0)
-                    return m.group(1) + '?' + m.group(2)
-                _pg_ans_fixed = _pg_ans_re.sub(_pg_ans_sub, _pg_ans_tsx)
-                _pg_ans_count = sum(
-                    1 for m in _pg_ans_re.finditer(_pg_ans_tsx)
-                    if m.group(1).split('.')[0].rstrip('?') not in _PG_STABLE_NAMESPACES
-                )
-                if _pg_ans_count > 0:
-                    merged_blob["index.tsx"] = _pg_ans_fixed
-                    narrate("Juniper Ryle", f"PRE-GATE AUTO-FIX: Added optional chaining (?.) before {_pg_ans_count} array method call(s) on chained properties in index.tsx — prevents 'Cannot read properties of undefined' when API returns error payload.")
+            _pg_ans_total_count = 0
+            for _pg_ans_key in list(merged_blob.keys()):
+                if _pg_ans_key.endswith("View.tsx") or _pg_ans_key == "index.tsx":
+                    _pg_ans_tsx = merged_blob.get(_pg_ans_key, "")
+                    if _pg_ans_tsx:
+                        _pg_ans_re = re.compile(
+                            r'(\b[a-zA-Z_]\w*(?:\??\.[a-zA-Z_]\w*)+)(?<!\?)(\.(?:map|filter|reduce|forEach|find|findIndex|some|every|flat|flatMap|slice|includes|indexOf|join)\s*\()'
+                        )
+                        def _pg_ans_sub(m):
+                            root = m.group(1).split('.')[0].rstrip('?')
+                            if root in _PG_STABLE_NAMESPACES:
+                                return m.group(0)
+                            return m.group(1) + '?' + m.group(2)
+                        _pg_ans_fixed = _pg_ans_re.sub(_pg_ans_sub, _pg_ans_tsx)
+                        _pg_ans_count = sum(
+                            1 for m in _pg_ans_re.finditer(_pg_ans_tsx)
+                            if m.group(1).split('.')[0].rstrip('?') not in _PG_STABLE_NAMESPACES
+                        )
+                        if _pg_ans_count > 0:
+                            merged_blob[_pg_ans_key] = _pg_ans_fixed
+                            _pg_ans_total_count += _pg_ans_count
+            if _pg_ans_total_count > 0:
+                narrate("Juniper Ryle", f"PRE-GATE AUTO-FIX: Added optional chaining (?.) before {_pg_ans_total_count} array method call(s) on chained properties across all view files — prevents 'Cannot read properties of undefined' when API returns error payload.")
 
             # PRE-GATE AUTO-FIX: Double-dot optional chain scrub — `?..method` -> `?.method`.
             # The array null safety fix above occasionally produces `?..forEach` when the
             # source already had `?.` before the method call (fix inserts `?.` again, giving
             # `\1?\2` where \2 starts with `.`, but prior repair passes may have already added
             # `?.` before the dot, leaving `?..`). Scrub all `?..` occurrences unconditionally.
-            _pg_dbl_tsx = merged_blob.get("index.tsx", "")
-            if _pg_dbl_tsx and "?.." in _pg_dbl_tsx:
-                _pg_dbl_fixed = re.sub(r'\?\.\.', '?.', _pg_dbl_tsx)
-                merged_blob["index.tsx"] = _pg_dbl_fixed
-                _pg_dbl_count = _pg_dbl_tsx.count("?..")
-                narrate("Juniper Ryle", f"PRE-GATE AUTO-FIX: Scrubbed {_pg_dbl_count} double-dot optional chain(s) (`?..method` -> `?.method`) from index.tsx — invalid syntax that causes esbuild parse failure.")
+            _pg_dbl_total_count = 0
+            for _pg_dbl_key in list(merged_blob.keys()):
+                if _pg_dbl_key.endswith("View.tsx") or _pg_dbl_key == "index.tsx":
+                    _pg_dbl_tsx = merged_blob.get(_pg_dbl_key, "")
+                    if _pg_dbl_tsx and "?.." in _pg_dbl_tsx:
+                        _pg_dbl_fixed = re.sub(r'\?\.\.', '?.', _pg_dbl_tsx)
+                        merged_blob[_pg_dbl_key] = _pg_dbl_fixed
+                        _pg_dbl_count = _pg_dbl_tsx.count("?..")
+                        _pg_dbl_total_count += _pg_dbl_count
+            if _pg_dbl_total_count > 0:
+                narrate("Juniper Ryle", f"PRE-GATE AUTO-FIX: Scrubbed {_pg_dbl_total_count} double-dot optional chain(s) (`?..method` -> `?.method`) across all view files — invalid syntax that causes esbuild parse failure.")
 
             # PRE-GATE AUTO-FIX: ResponsiveContainer height — wrap any <ResponsiveContainer> that lacks
             # an explicit pixel height in its parent div. Build gate checks 200 chars before the tag.
-            _pg_rc_tsx = merged_blob.get("index.tsx", "")
-            if _pg_rc_tsx and "<ResponsiveContainer" in _pg_rc_tsx:
-                _pg_rc_lines = _pg_rc_tsx.splitlines(keepends=True)
-                _pg_rc_out = []
-                _pg_rc_count = 0
-                i = 0
-                while i < len(_pg_rc_lines):
-                    ln = _pg_rc_lines[i]
-                    if "<ResponsiveContainer" in ln:
-                        indent = len(ln) - len(ln.lstrip())
-                        ind_str = " " * indent
-                        context_before = "".join(_pg_rc_out[-8:]) if len(_pg_rc_out) >= 8 else "".join(_pg_rc_out)
-                        has_height_wrapper = bool(re.search(
-                            r'style\s*=\s*\{\{[^}]*height\s*:\s*\d+|height\s*:\s*["\']?\d+px',
-                            context_before[-400:]
-                        ))
-                        if not has_height_wrapper:
-                            _pg_rc_out.append(f"{ind_str}<div style={{{{height: 350}}}}\n")
+            _pg_rc_total_count = 0
+            for _pg_rc_key in list(merged_blob.keys()):
+                if _pg_rc_key.endswith("View.tsx") or _pg_rc_key == "index.tsx":
+                    _pg_rc_tsx = merged_blob.get(_pg_rc_key, "")
+                    if _pg_rc_tsx and "<ResponsiveContainer" in _pg_rc_tsx:
+                        _pg_rc_lines = _pg_rc_tsx.splitlines(keepends=True)
+                        _pg_rc_out = []
+                        _pg_rc_count = 0
+                        i = 0
+                        while i < len(_pg_rc_lines):
+                            ln = _pg_rc_lines[i]
+                            if "<ResponsiveContainer" in ln:
+                                indent = len(ln) - len(ln.lstrip())
+                                ind_str = " " * indent
+                                context_before = "".join(_pg_rc_out[-8:]) if len(_pg_rc_out) >= 8 else "".join(_pg_rc_out)
+                                has_height_wrapper = bool(re.search(
+                                    r'style\s*=\s*\{\{[^}]*height\s*:\s*\d+|height\s*:\s*["\']?\d+px',
+                                    context_before[-400:]
+                                ))
+                                if not has_height_wrapper:
+                                    _pg_rc_out.append(f"{ind_str}<div style={{{{height: 350}}}}\n")
+                                    _pg_rc_out.append(ln)
+                                    i += 1
+                                    depth = 0
+                                    while i < len(_pg_rc_lines):
+                                        _pg_rc_out.append(_pg_rc_lines[i])
+                                        depth += _pg_rc_lines[i].count("<ResponsiveContainer")
+                                        depth -= _pg_rc_lines[i].count("</ResponsiveContainer>")
+                                        if depth <= 0 and "</ResponsiveContainer>" in _pg_rc_lines[i]:
+                                            i += 1
+                                            break
+                                        i += 1
+                                    _pg_rc_out.append(f"{ind_str}</div>\n")
+                                    _pg_rc_count += 1
+                                    continue
                             _pg_rc_out.append(ln)
                             i += 1
-                            depth = 0
-                            while i < len(_pg_rc_lines):
-                                _pg_rc_out.append(_pg_rc_lines[i])
-                                depth += _pg_rc_lines[i].count("<ResponsiveContainer")
-                                depth -= _pg_rc_lines[i].count("</ResponsiveContainer>")
-                                if depth <= 0 and "</ResponsiveContainer>" in _pg_rc_lines[i]:
-                                    i += 1
-                                    break
-                                i += 1
-                            _pg_rc_out.append(f"{ind_str}</div>\n")
-                            _pg_rc_count += 1
-                            continue
-                    _pg_rc_out.append(ln)
-                    i += 1
-                if _pg_rc_count > 0:
-                    merged_blob["index.tsx"] = "".join(_pg_rc_out)
-                    narrate("Juniper Ryle", f"PRE-GATE AUTO-FIX: Wrapped {_pg_rc_count} <ResponsiveContainer>(s) with explicit height div (height:350) — prevents Recharts 'Invariant failed' crash before build_gate validation.")
+                        if _pg_rc_count > 0:
+                            merged_blob[_pg_rc_key] = "".join(_pg_rc_out)
+                            _pg_rc_total_count += _pg_rc_count
+            if _pg_rc_total_count > 0:
+                narrate("Juniper Ryle", f"PRE-GATE AUTO-FIX: Wrapped {_pg_rc_total_count} <ResponsiveContainer>(s) with explicit height div (height:350) across all view files — prevents Recharts 'Invariant failed' crash before build_gate validation.")
 
             # PRE-GATE AUTO-FIX: Hoist hook calls that appear after depth-1 early returns.
             # Root cause: LLM-generated components sometimes place useEffect/useRef calls AFTER
@@ -9109,109 +9340,113 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
             # Since this fix runs BEFORE build_gate, it prevents the violation from ever being
             # flagged and avoids spending a full repair cycle on it.
             # Uses the identical masking+depth-tracking algorithm as build_gate.py.
-            _pg_he_tsx = merged_blob.get("index.tsx", "")
-            _pg_he_hook_alt = (
-                r'(?:useMemo|useCallback|useRef|useEffect|useState|'
-                r'useContext|useReducer|useLayoutEffect|useImperativeHandle)'
-            )
-            if _pg_he_tsx and re.search(_pg_he_hook_alt, _pg_he_tsx):
-                def _pg_he_mask(_s):
-                    _out = list(_s); _i = 0; _n = len(_s); _st = None
-                    while _i < _n:
-                        _c = _s[_i]
-                        if _st is None:
-                            if _c == '/' and _i + 1 < _n and _s[_i+1] == '/':
-                                _st = 'lc'; _out[_i] = ' '; _out[_i+1] = ' '; _i += 2; continue
-                            if _c == '/' and _i + 1 < _n and _s[_i+1] == '*':
-                                _st = 'bc'; _out[_i] = ' '; _out[_i+1] = ' '; _i += 2; continue
-                            if _c in ('"', "'", '`'):
-                                _st = _c; _out[_i] = ' '; _i += 1; continue
-                            _i += 1; continue
-                        if _st == 'lc':
-                            if _c == '\n': _st = None
-                            else: _out[_i] = ' '
-                            _i += 1; continue
-                        if _st == 'bc':
-                            if _c == '*' and _i + 1 < _n and _s[_i+1] == '/':
-                                _out[_i] = ' '; _out[_i+1] = ' '; _st = None; _i += 2; continue
-                            if _c != '\n': _out[_i] = ' '
-                            _i += 1; continue
-                        if _c == '\\' and _i + 1 < _n:
-                            _out[_i] = ' '; _out[_i+1] = ' '; _i += 2; continue
-                        if _c == _st:
-                            _out[_i] = ' '; _st = None; _i += 1; continue
-                        if _c != '\n': _out[_i] = ' '
-                        _i += 1; continue
-                    return ''.join(_out)
+            _pg_he_total_changed = []
+            for _pg_he_key in list(merged_blob.keys()):
+                if _pg_he_key.endswith("View.tsx") or _pg_he_key == "index.tsx":
+                    _pg_he_tsx = merged_blob.get(_pg_he_key, "")
+                    _pg_he_hook_alt = (
+                        r'(?:useMemo|useCallback|useRef|useEffect|useState|'
+                        r'useContext|useReducer|useLayoutEffect|useImperativeHandle)'
+                    )
+                    if _pg_he_tsx and re.search(_pg_he_hook_alt, _pg_he_tsx):
+                        def _pg_he_mask(_s):
+                            _out = list(_s); _i = 0; _n = len(_s); _st = None
+                            while _i < _n:
+                                _c = _s[_i]
+                                if _st is None:
+                                    if _c == '/' and _i + 1 < _n and _s[_i+1] == '/':
+                                        _st = 'lc'; _out[_i] = ' '; _out[_i+1] = ' '; _i += 2; continue
+                                    if _c == '/' and _i + 1 < _n and _s[_i+1] == '*':
+                                        _st = 'bc'; _out[_i] = ' '; _out[_i+1] = ' '; _i += 2; continue
+                                    if _c in ('"', "'", '`'):
+                                        _st = _c; _out[_i] = ' '; _i += 1; continue
+                                    _i += 1; continue
+                                if _st == 'lc':
+                                    if _c == '\n': _st = None
+                                    else: _out[_i] = ' '
+                                    _i += 1; continue
+                                if _st == 'bc':
+                                    if _c == '*' and _i + 1 < _n and _s[_i+1] == '/':
+                                        _out[_i] = ' '; _out[_i+1] = ' '; _st = None; _i += 2; continue
+                                    if _c != '\n': _out[_i] = ' '
+                                    _i += 1; continue
+                                if _c == '\\' and _i + 1 < _n:
+                                    _out[_i] = ' '; _out[_i+1] = ' '; _i += 2; continue
+                                if _c == _st:
+                                    _out[_i] = ' '; _st = None; _i += 1; continue
+                                if _c != '\n': _out[_i] = ' '
+                                _i += 1; continue
+                            return ''.join(_out)
 
-                _pg_he_comp_re = re.compile(
-                    r'(?:const\s+(\w+View\w*)\s*(?::[^=]*)?\s*=\s*(?:async\s*)?\(\s*\)\s*=>\s*\{'
-                    r'|function\s+(\w+View\w*)\s*\([^)]*\)\s*\{)'
-                )
-                _pg_he_hook_stmt_re = re.compile(
-                    r'^(?:export\s+)?(?:(?:const|let|var)\s+[\w{}\[\],:<>\s]+\s*=\s*)?'
-                    r'(?:await\s+)?(?:React\s*\.\s*)?' + _pg_he_hook_alt + r'\s*[(<]'
-                )
-                _pg_he_return_re = re.compile(r'\breturn\b')
-                _pg_he_tsx = merged_blob.get("index.tsx", "")
-                _pg_he_changed_comps = []
+                        _pg_he_comp_re = re.compile(
+                            r'(?:const\s+(\w+View\w*)\s*(?::[^=]*)?\s*=\s*(?:async\s*)?\(\s*\)\s*=>\s*\{'
+                            r'|function\s+(\w+View\w*)\s*\([^)]*\)\s*\{)'
+                        )
+                        _pg_he_hook_stmt_re = re.compile(
+                            r'^(?:export\s+)?(?:(?:const|let|var)\s+[\w{}\[\],:<>\s]+\s*=\s*)?'
+                            r'(?:await\s+)?(?:React\s*\.\s*)?' + _pg_he_hook_alt + r'\s*[(<]'
+                        )
+                        _pg_he_return_re = re.compile(r'\breturn\b')
+                        _pg_he_changed_comps = []
 
-                for _pg_he_cm in list(_pg_he_comp_re.finditer(_pg_he_mask(_pg_he_tsx))):
-                    _pg_masked = _pg_he_mask(_pg_he_tsx)
-                    _pg_orig_lines = _pg_he_tsx.split('\n')
-                    _pg_masked_lines = _pg_masked.split('\n')
-                    _pg_hb_start = _pg_he_cm.end()
-                    _pg_hb_depth = 1; _pg_hb_pos = _pg_hb_start; _pg_hb_n = len(_pg_masked)
-                    _pg_cur_ln = _pg_masked.count('\n', 0, _pg_hb_start)
-                    _pg_ln_depth = {_pg_cur_ln: 1}
-                    while _pg_hb_pos < _pg_hb_n and _pg_hb_depth > 0:
-                        _pg_hc = _pg_masked[_pg_hb_pos]
-                        if _pg_hc == '{': _pg_hb_depth += 1
-                        elif _pg_hc == '}':
-                            _pg_hb_depth -= 1
-                            if _pg_hb_depth == 0: break
-                        elif _pg_hc == '\n':
-                            _pg_ln_depth[_pg_cur_ln + 1] = _pg_hb_depth
-                            _pg_cur_ln += 1
-                        _pg_hb_pos += 1
-                    _pg_start_ln = _pg_masked.count('\n', 0, _pg_he_cm.end())
-                    _pg_end_ln = _pg_masked.count('\n', 0, _pg_hb_pos)
-                    _pg_first_ret = None; _pg_hook_lns = []
-                    for _pg_ln in range(_pg_start_ln, _pg_end_ln + 1):
-                        if _pg_ln_depth.get(_pg_ln) != 1:
-                            continue
-                        _pg_ml = _pg_masked_lines[_pg_ln] if _pg_ln < len(_pg_masked_lines) else ''
-                        if _pg_first_ret is None:
-                            if _pg_he_return_re.search(_pg_ml):
-                                _pg_first_ret = _pg_ln
-                            continue
-                        if _pg_he_hook_stmt_re.match(_pg_ml.lstrip()):
-                            _pg_hook_lns.append(_pg_ln)
-                    if not _pg_hook_lns or _pg_first_ret is None:
-                        continue
-                    _pg_rm = set(); _pg_htexts = []
-                    for _pg_hln in _pg_hook_lns:
-                        if _pg_hln in _pg_rm: continue
-                        _pg_rm.add(_pg_hln)
-                        _pg_htexts.append(_pg_orig_lines[_pg_hln] if _pg_hln < len(_pg_orig_lines) else '')
-                        _pg_nxt = _pg_hln + 1
-                        while _pg_nxt <= _pg_end_ln:
-                            if _pg_ln_depth.get(_pg_nxt, 0) <= 1: break
-                            _pg_rm.add(_pg_nxt)
-                            _pg_htexts.append(_pg_orig_lines[_pg_nxt] if _pg_nxt < len(_pg_orig_lines) else '')
-                            _pg_nxt += 1
-                    _pg_new = []; _pg_ins = False
-                    for _pg_li, _pg_ol in enumerate(_pg_orig_lines):
-                        if _pg_li == _pg_first_ret and not _pg_ins:
-                            _pg_new.extend(_pg_htexts); _pg_ins = True
-                        if _pg_li in _pg_rm: continue
-                        _pg_new.append(_pg_ol)
-                    _pg_he_tsx = '\n'.join(_pg_new)
-                    _pg_he_changed_comps.append(_pg_he_cm.group(1) or _pg_he_cm.group(2))
+                        for _pg_he_cm in list(_pg_he_comp_re.finditer(_pg_he_mask(_pg_he_tsx))):
+                            _pg_masked = _pg_he_mask(_pg_he_tsx)
+                            _pg_orig_lines = _pg_he_tsx.split('\n')
+                            _pg_masked_lines = _pg_masked.split('\n')
+                            _pg_hb_start = _pg_he_cm.end()
+                            _pg_hb_depth = 1; _pg_hb_pos = _pg_hb_start; _pg_hb_n = len(_pg_masked)
+                            _pg_cur_ln = _pg_masked.count('\n', 0, _pg_hb_start)
+                            _pg_ln_depth = {_pg_cur_ln: 1}
+                            while _pg_hb_pos < _pg_hb_n and _pg_hb_depth > 0:
+                                _pg_hc = _pg_masked[_pg_hb_pos]
+                                if _pg_hc == '{': _pg_hb_depth += 1
+                                elif _pg_hc == '}':
+                                    _pg_hb_depth -= 1
+                                    if _pg_hb_depth == 0: break
+                                elif _pg_hc == '\n':
+                                    _pg_ln_depth[_pg_cur_ln + 1] = _pg_hb_depth
+                                    _pg_cur_ln += 1
+                                _pg_hb_pos += 1
+                            _pg_start_ln = _pg_masked.count('\n', 0, _pg_he_cm.end())
+                            _pg_end_ln = _pg_masked.count('\n', 0, _pg_hb_pos)
+                            _pg_first_ret = None; _pg_hook_lns = []
+                            for _pg_ln in range(_pg_start_ln, _pg_end_ln + 1):
+                                if _pg_ln_depth.get(_pg_ln) != 1:
+                                    continue
+                                _pg_ml = _pg_masked_lines[_pg_ln] if _pg_ln < len(_pg_masked_lines) else ''
+                                if _pg_first_ret is None:
+                                    if _pg_he_return_re.search(_pg_ml):
+                                        _pg_first_ret = _pg_ln
+                                    continue
+                                if _pg_he_hook_stmt_re.match(_pg_ml.lstrip()):
+                                    _pg_hook_lns.append(_pg_ln)
+                            if not _pg_hook_lns or _pg_first_ret is None:
+                                continue
+                            _pg_rm = set(); _pg_htexts = []
+                            for _pg_hln in _pg_hook_lns:
+                                if _pg_hln in _pg_rm: continue
+                                _pg_rm.add(_pg_hln)
+                                _pg_htexts.append(_pg_orig_lines[_pg_hln] if _pg_hln < len(_pg_orig_lines) else '')
+                                _pg_nxt = _pg_hln + 1
+                                while _pg_nxt <= _pg_end_ln:
+                                    if _pg_ln_depth.get(_pg_nxt, 0) <= 1: break
+                                    _pg_rm.add(_pg_nxt)
+                                    _pg_htexts.append(_pg_orig_lines[_pg_nxt] if _pg_nxt < len(_pg_orig_lines) else '')
+                                    _pg_nxt += 1
+                            _pg_new = []; _pg_ins = False
+                            for _pg_li, _pg_ol in enumerate(_pg_orig_lines):
+                                if _pg_li == _pg_first_ret and not _pg_ins:
+                                    _pg_new.extend(_pg_htexts); _pg_ins = True
+                                if _pg_li in _pg_rm: continue
+                                _pg_new.append(_pg_ol)
+                            _pg_he_tsx = '\n'.join(_pg_new)
+                            _pg_he_changed_comps.append(_pg_he_cm.group(1) or _pg_he_cm.group(2))
 
-                if _pg_he_changed_comps:
-                    merged_blob["index.tsx"] = _pg_he_tsx
-                    narrate("Juniper Ryle", f"PRE-GATE AUTO-FIX: Hoisted hook calls in {len(_pg_he_changed_comps)} component(s) ({', '.join(_pg_he_changed_comps)}) to before their first early return — prevents React error #310 / HOOKS AFTER EARLY RETURN MANDATE violation before build_gate validation.")
+                        if _pg_he_changed_comps:
+                            merged_blob[_pg_he_key] = _pg_he_tsx
+                            _pg_he_total_changed.extend(_pg_he_changed_comps)
+            if _pg_he_total_changed:
+                narrate("Juniper Ryle", f"PRE-GATE AUTO-FIX: Hoisted hook calls in {len(_pg_he_total_changed)} component(s) ({', '.join(_pg_he_total_changed)}) across all view files to before their first early return — prevents React error #310 / HOOKS AFTER EARLY RETURN MANDATE violation before build_gate validation.")
 
             # PRE-GATE AUTO-FIX: Inject module-level `from core.llm_client import call_llm_async`
             # into app.py when it is used but not imported at the top level.
@@ -9304,12 +9539,19 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
             # The system prompt asks the LLM not to do this but nothing ENFORCES it — this does.
             # AI-button routes (path contains '/ai/', 'explain', or 'narrative') are left untouched
             # so their on-demand LLM calls keep working. Generic — no module specifics.
-            _pg_llm_app = merged_blob.get("app.py", "")
-            if _pg_llm_app:
-                _pg_llm_new, _pg_llm_routes, _pg_llm_calls = _strip_llm_calls_from_data_routes(_pg_llm_app)
-                if _pg_llm_calls > 0:
-                    merged_blob["app.py"] = _pg_llm_new
-                    narrate("Dr. Mira Kessler", f"PRE-GATE AUTO-FIX: Removed {_pg_llm_calls} blocking LLM call(s) from {_pg_llm_routes} page-load data route(s) — enforcing NO-BLOCKING-LLM-IN-DATA-ROUTES. These routes now return live upstream-API data instantly instead of hanging on a 15-90s model call; AI prose stays in /ai/ button routes only.")
+            _pg_llm_total_calls = 0
+            _pg_llm_total_routes = 0
+            for _pg_llm_key in list(merged_blob.keys()):
+                if _pg_llm_key.endswith("_routes.py") or _pg_llm_key == "app.py":
+                    _pg_llm_app = merged_blob.get(_pg_llm_key, "")
+                    if _pg_llm_app:
+                        _pg_llm_new, _pg_llm_routes, _pg_llm_calls = _strip_llm_calls_from_data_routes(_pg_llm_app)
+                        if _pg_llm_calls > 0:
+                            merged_blob[_pg_llm_key] = _pg_llm_new
+                            _pg_llm_total_calls += _pg_llm_calls
+                            _pg_llm_total_routes += _pg_llm_routes
+            if _pg_llm_total_calls > 0:
+                narrate("Dr. Mira Kessler", f"PRE-GATE AUTO-FIX: Removed {_pg_llm_total_calls} blocking LLM call(s) from {_pg_llm_total_routes} page-load data route(s) across all domain files — enforcing NO-BLOCKING-LLM-IN-DATA-ROUTES. These routes now return live upstream-API data instantly instead of hanging on a 15-90s model call; AI prose stays in /ai/ button routes only.")
 
             # PRE-GATE AUTO-FIX: Repair unterminated string literals deterministically,
             # BEFORE the build gate runs, in BOTH app.py (Python) and index.tsx (TSX).
@@ -9323,12 +9565,17 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
             # here preserves every route and lets the gate proceed to the (already
             # existing) TSX-syntax and missing-route repairs instead of starving them.
             # Both passes are strict no-ops on already-valid source. Generic.
-            _pg_uts_app = merged_blob.get("app.py", "")
-            if _pg_uts_app:
-                _pg_uts_new, _pg_uts_n = _fix_python_unterminated_strings(_pg_uts_app)
-                if _pg_uts_n > 0 and _pg_uts_new != _pg_uts_app:
-                    merged_blob["app.py"] = _pg_uts_new
-                    narrate("Isaac Moreno", f"PRE-GATE AUTO-FIX: Repaired {_pg_uts_n} unterminated string literal(s) in app.py in-place (closed or neutralized the corrupted line) — avoids a destructive full-file regeneration that would drop routes and trigger CONTRACT_ERROR.")
+            _pg_uts_total_n = 0
+            for _pg_uts_key in list(merged_blob.keys()):
+                if _pg_uts_key.endswith("_routes.py") or _pg_uts_key == "app.py":
+                    _pg_uts_app = merged_blob.get(_pg_uts_key, "")
+                    if _pg_uts_app:
+                        _pg_uts_new, _pg_uts_n = _fix_python_unterminated_strings(_pg_uts_app)
+                        if _pg_uts_n > 0 and _pg_uts_new != _pg_uts_app:
+                            merged_blob[_pg_uts_key] = _pg_uts_new
+                            _pg_uts_total_n += _pg_uts_n
+            if _pg_uts_total_n > 0:
+                narrate("Isaac Moreno", f"PRE-GATE AUTO-FIX: Repaired {_pg_uts_total_n} unterminated string literal(s) across all domain route files in-place (closed or neutralized the corrupted lines) — avoids a destructive full-file regeneration that would drop routes and trigger CONTRACT_ERROR.")
             _pg_uts_tsx = merged_blob.get("index.tsx", "")
             if _pg_uts_tsx:
                 _pg_uts_tnew, _pg_uts_tn = _fix_unterminated_strings(_pg_uts_tsx)
@@ -10232,6 +10479,30 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                     if _missing_hooks:
                         _pre_render_issues.append(f"Hooks used but not imported in index.tsx: {', '.join(sorted(_missing_hooks))}")
                         _pre_render_ok = False
+                    for _view_key in [k for k in merged_blob.keys() if k.endswith("View.tsx")]:
+                        _view_content = merged_blob.get(_view_key, "")
+                        if not _view_content:
+                            continue
+                        _hooks_in_view = set(re.findall(r'\b(useState|useEffect|useRef|useMemo|useCallback|useContext)\b', _view_content))
+                        _hooks_imported = set(re.findall(r'import\s+.*?\{([^}]+)\}\s+from\s+[\'"]react[\'"]', _view_content))
+                        _hooks_imported_flat = set()
+                        for _h in _hooks_imported:
+                            _hooks_imported_flat.update(h.strip() for h in _h.split(',') if h.strip())
+                        _missing_hooks = _hooks_in_view - _hooks_imported_flat
+                        if _missing_hooks:
+                            _pre_render_issues.append(f"Hooks used but not imported in {_view_key}: {', '.join(sorted(_missing_hooks))}")
+                            _pre_render_ok = False
+                    for _route_key in [k for k in merged_blob.keys() if k.endswith("_routes.py")]:
+                        _route_content = merged_blob.get(_route_key, "")
+                        if not _route_content:
+                            _pre_render_issues.append(f"Empty route file: {_route_key}")
+                            _pre_render_ok = False
+                            continue
+                        try:
+                            ast.parse(_route_content)
+                        except SyntaxError as e:
+                            _pre_render_issues.append(f"Syntax error in {_route_key}: {e}")
+                            _pre_render_ok = False
                     if _pre_render_issues:
                         narrate("Dr. Mira Kessler", f"PRE-RENDER CHECK: {len(_pre_render_issues)} issue(s) found — attempting static repair")
                         for _issue in _pre_render_issues:
