@@ -4,14 +4,11 @@ import logging
 import uvicorn
 import time
 import threading # Added for serialization
-from typing import List, Optional, Dict
+from typing import List, Optional
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
-from transformers import AutoModelForCausalLM, AutoTokenizer, pipeline
+from transformers import AutoModelForCausalLM, AutoTokenizer
 import whisper
-from PIL import Image
-import io
-import base64
 from core.config import Config
 
 # Configure Logging

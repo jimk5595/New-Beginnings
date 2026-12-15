@@ -1,9 +1,7 @@
 import os
 import re
 import logging
-import json
 import asyncio
-import importlib
 from dotenv import load_dotenv
 
 try:
@@ -16,7 +14,7 @@ except ImportError:
 # --- LOAD ENVIRONMENT VARIABLES FIRST ---
 load_dotenv()
 
-from fastapi import FastAPI, APIRouter
+from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.routing import Mount
 from fastapi.staticfiles import StaticFiles
@@ -271,3 +269,8 @@ async def get_dashboard():
 persona_manager.load_personas()
 run_discovery_and_registration()
 load_modules_from_registry()
+
+# --- START SERVER ---
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(app, host="127.0.0.1", port=8000, log_level="info")

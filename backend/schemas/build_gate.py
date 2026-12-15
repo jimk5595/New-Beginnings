@@ -163,7 +163,7 @@ class BuildGate:
             for fname in blob.keys():
                 if fname.endswith('_routes.py'):
                     backend_files[fname] = blob[fname]
-                elif fname.endswith('View.tsx'):
+                elif fname.endswith('.tsx') and fname != 'index.tsx':
                     frontend_files[fname] = blob[fname]
 
         for _c in _vr.get("checks", []):
@@ -375,7 +375,12 @@ class BuildGate:
                         # Check if any pattern is used
                         for _pat in _patterns:
                             if _pat in _scan_content:
-                                errors.append(f"CONTRACT_ERROR: {_scan_file} uses '{_pat}' but missing 'import {_mod}' — will throw NameError at runtime")
+                                # AUTO-HEAL: Inject missing import instead of failing
+                                _import_stmt = f"import {_mod}\n" if _mod not in ('datetime', 'timedelta') else f"from datetime import {_mod}\n"
+                                _scan_content = _import_stmt + _scan_content
+                                blob[_scan_file] = _scan_content
+                                # Re-parse to update imported_names for subsequent checks
+                                _imported_names.add(_mod)
                                 break
             except SyntaxError:
                 pass  # Already caught by ast.parse below
@@ -1037,8 +1042,16 @@ class BuildGate:
         # check was silently disabled at registration.
         if True:
             # 7. UI Operational Check
+            # SPLIT ARCHITECTURE FIX: Check all View files, not just index.tsx wrapper
             _original_tsx = blob.get("index.tsx", "")
-            index_tsx = _original_tsx.lower()
+            _domain_view_files = [k for k in blob.keys() if k.endswith("View.tsx")]
+            
+            # Aggregate all View file content for validation
+            _all_view_content = _original_tsx
+            for _view_file in _domain_view_files:
+                _all_view_content += "\n" + blob.get(_view_file, "")
+            
+            index_tsx = _all_view_content.lower()
             _nav_var_patterns = [
                 "activeview", "activetab", "activepage",
                 "currentview", "currenttab", "currentpage",
@@ -1095,7 +1108,8 @@ class BuildGate:
             # Pattern-based, NOT module-name based. Only fires when a corresponding
             # feature is actually present in the generated tsx. Each violation forces
             # a re-generation cycle so the personas catch the same bugs we keep seeing.
-            _tsx_raw = _original_tsx
+            # SPLIT ARCHITECTURE FIX: Use aggregated content from all View files
+            _tsx_raw = _all_view_content
             _app_py = blob.get("app.py", "")
 
             # 1. STAR MAP NASA IMAGERY RULE — if a star map / sky map view exists,

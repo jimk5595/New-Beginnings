@@ -1,6 +1,5 @@
 import os
 import re
-import asyncio
 from pathlib import Path
 from tools.project_map import ProjectMap
 from persona_logger import narrate
@@ -41,8 +40,16 @@ def RUN_REPAIR_TASK(task_text: str, project_map: ProjectMap = None, module_dir: 
                         continue
                     target_files.append(f)
     
-    # 2. SCAN FOR MOCKS — scoped to module_dir only to prevent cross-module contamination
-    if "mock" in task_text.lower() or "real" in task_text.lower() or "fix" in task_text.lower():
+    # 2. SCAN FOR MOCKS — scoped to module_dir only to prevent cross-module contamination.
+    # NOTE: "fix" was previously in this trigger list, but virtually EVERY repair task
+    # text contains the word "fix" (this function exists to fix things), so it fired a
+    # full directory walk + mock-pattern scan on every single repair call regardless of
+    # whether mocks/placeholders were actually the issue — contradicting the "minimal
+    # targeted fix" instruction given to the repair LLM below and wasting repair cycles
+    # scanning unrelated files. Only trigger the mock scan when the task text explicitly
+    # signals mock/placeholder/stub de-mocking intent.
+    _lower_task = task_text.lower()
+    if any(kw in _lower_task for kw in ("mock", "placeholder", "stub", "skeleton", "real data", "sample data")):
         narrate("Mira Kessler", "Scanning for mock patterns and placeholders...")
         if module_dir:
             scan_dir = Path(module_dir)
@@ -85,12 +92,7 @@ def RUN_REPAIR_TASK(task_text: str, project_map: ProjectMap = None, module_dir: 
     # patches that are the exact opposite of what targeted repair needs.
     _rcfg = _RepairConfig()
     _repair_model = _rcfg.MODEL_QWEN_PLUS
-    _repair_blocked = [
-        _rcfg.GEMINI_MODEL_31_FLASH_LITE,
-        _rcfg.GEMINI_MODEL_31_FLASH,
-        _rcfg.GEMINI_MODEL_30_FLASH,
-        _rcfg.GEMINI_MODEL_25_FLASH,
-    ]
+    _repair_blocked = []
 
     repair_system = (
         "You are Alex Rivera, a specialist debugger. "
@@ -139,6 +141,7 @@ def RUN_REPAIR_TASK(task_text: str, project_map: ProjectMap = None, module_dir: 
             if fixed_content and len(fixed_content) >= _min_size:
                 with open(abs_path, "w", encoding="utf-8") as f:
                     f.write(fixed_content)
+                    f.write("\n")
                 narrate("Alex Rivera", f"SUCCESS: {rel_path} repaired ({len(fixed_content)} chars).")
                 repaired.append(rel_path)
             else:
@@ -224,12 +227,7 @@ def RUN_TARGETED_REPAIR_TASK(task_text: str, module_name: str, error_context: st
 
     _rcfg = _RepairConfig()
     _repair_model = _rcfg.MODEL_QWEN_PLUS
-    _repair_blocked = [
-        _rcfg.GEMINI_MODEL_31_FLASH_LITE,
-        _rcfg.GEMINI_MODEL_31_FLASH,
-        _rcfg.GEMINI_MODEL_30_FLASH,
-        _rcfg.GEMINI_MODEL_25_FLASH,
-    ]
+    _repair_blocked = []
 
     repair_system = (
         "You are Alex Rivera, a specialist debugger with deep expertise in React, TypeScript, and Python. "
@@ -248,6 +246,14 @@ def RUN_TARGETED_REPAIR_TASK(task_text: str, module_name: str, error_context: st
         "nearest enclosing component function.\n"
         "- For 'X.toLowerCase is not a function': wrap with String(X ?? '') before calling the method.\n"
         "- For geolocation errors: replace setError(...) callbacks with silent Lebanon KS fallback (lat=39.8283, lon=-98.5795).\n"
+        "- For 'API EMPTY DATA' errors (app.py): the listed routes return HTTP 200 but every payload field is empty/zero/null. "
+        "ROOT CAUSE is almost always that upstream fetch calls are wrapped in bare `except Exception: pass` blocks, so bad "
+        "API keys, wrong URLs, and timeouts are silently swallowed. FIX PATTERN: (1) in each listed route, log the real "
+        "exception inside every except block (use print or logging — NEVER a bare pass); (2) verify every os.getenv('KEY') "
+        "name exactly matches a key present in the module's .env file, and fix any mismatch; (3) verify the upstream URL "
+        "paths are correct for the API provider; (4) track per-source success and raise HTTPException(status_code=503, "
+        "detail=...) when ALL upstream sources failed, returning partial data only when at least one source succeeded. "
+        "Keep all working fetch logic and response field names EXACTLY as-is — the frontend depends on them.\n"
         "- Return ONLY the complete raw file content with the targeted fix applied. No markdown, no preamble, no explanation."
     )
 
@@ -310,6 +316,7 @@ def RUN_TARGETED_REPAIR_TASK(task_text: str, module_name: str, error_context: st
             if fixed_content and len(fixed_content) >= _min_size:
                 with open(abs_path, "w", encoding="utf-8") as f:
                     f.write(fixed_content)
+                    f.write("\n")
                 narrate("Alex Rivera", f"TARGETED REPAIR SUCCESS: {rel_path} fixed ({len(fixed_content)} chars).")
                 repaired.append(rel_path)
             else:
@@ -326,3 +333,164 @@ def RUN_TARGETED_REPAIR_TASK(task_text: str, module_name: str, error_context: st
     if failed:
         summary += f" Failed: {', '.join(failed)}."
     return summary
+
+
+_PATCH_BLOCK_RE = re.compile(r'===PATCH===\s*\nFIND:\n(.*?)\nREPLACE:\n(.*?)\n===END===', re.DOTALL)
+
+
+def apply_find_replace_patches(content: str, patch_text: str) -> tuple:
+    """
+    Parses one or more '===PATCH===\\nFIND:\\n...\\nREPLACE:\\n...\\n===END===' blocks
+    out of patch_text and applies each FIND->REPLACE as a single, surgical substring
+    replacement against content. Unlike a full-file rewrite, this can only ever touch
+    the exact text the LLM named — it is structurally incapable of rearranging or
+    deleting unrelated code.
+
+    A patch is REJECTED (not applied) if its FIND text is missing or appears more than
+    once (ambiguous — we never guess which occurrence was meant).
+
+    Returns (new_content, applied_count, rejected_reasons).
+    """
+    patches = _PATCH_BLOCK_RE.findall(patch_text or "")
+    applied = 0
+    rejected = []
+    for find, replace in patches:
+        find = find.strip("\n")
+        replace = replace.strip("\n")
+        if not find or find == replace:
+            rejected.append("empty or no-op FIND")
+            continue
+        occurrences = content.count(find)
+        if occurrences == 0:
+            rejected.append(f"FIND not found in file: {find[:80]!r}")
+            continue
+        if occurrences > 1:
+            rejected.append(f"FIND is ambiguous ({occurrences} matches): {find[:80]!r}")
+            continue
+        content = content.replace(find, replace, 1)
+        applied += 1
+    return content, applied, rejected
+
+
+def RUN_SINGLE_ISSUE_PATCH(module_name: str, rel_path: str, issue_text: str, module_dir: str) -> dict:
+    """
+    Fixes EXACTLY ONE diagnosed issue in ONE file using a minimal FIND/REPLACE patch —
+    never a full-file rewrite. This is the building block for the sequential,
+    one-issue-at-a-time repair cycle: large modules were overwhelming the old
+    whole-file-rewrite repair path (RUN_TARGETED_REPAIR_TASK), which re-sent and
+    re-generated the entire file for every single error, risking collateral damage
+    and runaway token/complexity growth on big files.
+
+    Returns: {"applied": bool, "patches_applied": int, "rejected": [str], "error": str|None, "patch_text": str}
+    "patch_text" carries the raw FIND/REPLACE patch content actually applied — this is
+    the only record of WHAT the fix was. Previously callers only logged the pre-existing
+    issue description on success (never the fix itself), so the self-learning memory
+    could record THAT something was fixed but never HOW, making past fixes useless as
+    guidance for future repairs of the same recurring issue.
+    """
+    abs_path = (Path(module_dir) / rel_path).resolve()
+    if not abs_path.exists():
+        return {"applied": False, "patches_applied": 0, "rejected": [], "error": f"File not found: {rel_path}", "patch_text": ""}
+
+    try:
+        original = abs_path.read_text(encoding="utf-8", errors="ignore")
+    except Exception as e:
+        return {"applied": False, "patches_applied": 0, "rejected": [], "error": str(e), "patch_text": ""}
+
+    from core.llm_client import call_llm
+    from core.config import Config as _RepairConfig
+
+    _rcfg = _RepairConfig()
+    _repair_model = _rcfg.MODEL_QWEN_PLUS
+    _repair_blocked = []
+
+    system_instruction = (
+        "You are Alex Rivera, a specialist debugger fixing ONE specific issue in a file. "
+        "You do NOT rewrite the file. You produce the SMALLEST POSSIBLE patch(es) that fix "
+        "exactly the one issue described — nothing else.\n\n"
+        "Return ONLY patches in this exact format (one or more, as needed, but as few as possible):\n"
+        "===PATCH===\n"
+        "FIND:\n<exact text copied verbatim from the file — just enough to be unique, 20-300 chars>\n"
+        "REPLACE:\n<the fixed text>\n"
+        "===END===\n\n"
+        "RULES:\n"
+        "- FIND must be copied EXACTLY character-for-character from the file content given below.\n"
+        "- FIND must be unique in the file (do not pick a line that repeats elsewhere).\n"
+        "- Do NOT include unrelated surrounding code in FIND/REPLACE beyond what's needed for uniqueness.\n"
+        "- Do NOT fix, refactor, or touch anything other than the one issue described.\n"
+        "- Do NOT wrap in markdown code fences. Do NOT add explanations. Output ONLY ===PATCH=== blocks."
+    )
+    prompt = (
+        f"MODULE: {module_name}\n"
+        f"FILE: {rel_path}\n\n"
+        f"THE ONE ISSUE TO FIX:\n{issue_text}\n\n"
+        f"FILE CONTENT ({len(original)} chars):\n{original}"
+    )
+
+    narrate("Alex Rivera", f"Single-issue patch: {rel_path} — {issue_text[:100]}")
+    try:
+        result = call_llm(
+            model_name=_repair_model,
+            prompt=prompt,
+            system_instruction=system_instruction,
+            persona_name="Alex Rivera",
+            blocked_models=_repair_blocked,
+        )
+    except Exception as e:
+        return {"applied": False, "patches_applied": 0, "rejected": [], "error": str(e), "patch_text": ""}
+
+    patch_text = (result.get("text", "") or "").strip()
+    if patch_text.startswith("```"):
+        patch_text = re.sub(r'^```(?:[\w]*)?\n?', '', patch_text)
+        patch_text = re.sub(r'\n?```$', '', patch_text).strip()
+
+    if not patch_text or "===PATCH===" not in patch_text:
+        return {"applied": False, "patches_applied": 0, "rejected": [], "error": "LLM returned no patch", "patch_text": ""}
+
+    new_content, applied_count, rejected = apply_find_replace_patches(original, patch_text)
+
+    if applied_count == 0:
+        narrate("Alex Rivera", f"Single-issue patch REJECTED for {rel_path}: {'; '.join(rejected) or 'no patches matched'}")
+        return {"applied": False, "patches_applied": 0, "rejected": rejected, "error": None, "patch_text": ""}
+
+    try:
+        abs_path.write_text(new_content, encoding="utf-8")
+    except Exception as e:
+        return {"applied": False, "patches_applied": 0, "rejected": rejected, "error": str(e), "patch_text": ""}
+
+    narrate("Alex Rivera", f"Applied {applied_count} patch(es) to {rel_path} for: {issue_text[:80]}")
+    return {"applied": True, "patches_applied": applied_count, "rejected": rejected, "error": None, "patch_text": patch_text}
+
+
+def DETECT_SEQUENTIAL_API_CALLS(app_py_content: str) -> list:
+    """
+    Detects functions with 3+ sequential httpx.AsyncClient calls that should be parallelized.
+    Returns list of function names that need fixing.
+    """
+    try:
+        import ast
+        tree = ast.parse(app_py_content)
+        
+        functions_to_fix = []
+        
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                # Count sequential await client.get/post calls
+                await_calls = []
+                for child in ast.walk(node):
+                    if isinstance(child, ast.Await):
+                        if isinstance(child.value, ast.Call):
+                            if isinstance(child.value.func, ast.Attribute):
+                                if child.value.func.attr in ('get', 'post', 'put', 'delete'):
+                                    if isinstance(child.value.func.value, ast.Name):
+                                        if child.value.func.value.id == 'client':
+                                            await_calls.append(child.lineno)
+                
+                # If function has 3+ sequential API calls, flag it for repair
+                if len(await_calls) >= 3:
+                    functions_to_fix.append(node.name)
+        
+        return functions_to_fix
+        
+    except Exception:
+        return []

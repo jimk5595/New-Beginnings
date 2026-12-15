@@ -4,10 +4,6 @@
     "modules": {
         "weather_and_planetary_intelligence": {
             "name": "weather_and_planetary_intelligence",
-            "description": "Weather and Planetary Intelligence System \u2014 A premium multi-page atmospheric, oceanic, seismic, space weather, and astronomical intelligence platform. Features real-time multi-model ensemble forecasting with persona-driven AI synthesis, live atmospheric radar with nowcast projection, global hazard monitoring, deep-sky planetary mapping with NASA SkyView integration, and cross-domain precursor analysis powered by seven specialist AI personas.",
-            "path": "backend/modules/weather_and_planetary_intelligence",
-            "entrypoint": "app.py",
-            "ui_link": "index.html",
             "status": "active",
             "personas": [
                 {
@@ -45,7 +41,11 @@
                     "name": "Terra Santos",
                     "role": "Earth Systems Analyst"
                 }
-            ]
+            ],
+            "description": "Premium multi-page Weather & Planetary Intelligence System by New Beginnings Technologies LLC. Eight dedicated full-page experiences \u2014 Weather & Atmosphere, Live Atmospheric Radar, Oceanic Intelligence, Seismic & Volcanic Activity, Space Weather & Aurora, Planetary & Star Map, Global Hazard Center, and AI Forecast Lab \u2014 each a complete standalone experience rather than a cramped single page. Every domain route runs a three-stage intelligence pipeline: concurrent multi-source data acquisition (OpenWeatherMap One Call 3.0, WeatherAPI, Open-Meteo GFS/ECMWF/ICON/HRRR ensembles, Open-Meteo Marine, USGS earthquake and volcano feeds, NOAA SWPC plasma/mag/Kp/X-ray/F10.7 telemetry, NASA DONKI CME, NASA FIRMS wildfire, AirNow AQI, GDACS global hazards, NHC/JTWC tropical systems, RainViewer radar past+nowcast, ESA Gaia DR3 star catalog, NASA SkyView deep-sky imagery, NASA Exoplanet Archive TAP, live ISS tracking), followed by domain-persona LLM synthesis via call_llm_async, returning both computed numerics and authoritative narrative analysis. Cross-domain precursor detection runs all seven specialists in parallel and converges through Dr. Lena Vance for 72-hour risk outlooks with real geographic watch zones. Built with FastAPI on Python 3.12+, React + TypeScript, Leaflet geospatial maps, Recharts ensemble divergence visualization, and Lucide iconography.",
+            "path": "backend/modules/weather_and_planetary_intelligence",
+            "entrypoint": "app.py",
+            "ui_link": "index.html"
         }
     },
     "active_personas": {

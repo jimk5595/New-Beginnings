@@ -1,6 +1,6 @@
 import os
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import List, Optional
 
 import time
 
@@ -85,7 +85,6 @@ class ProjectMap:
                     self._scan_module_folder(mod_folder)
         
     def _scan_path(self, path: Path, handler):
-        import os
         for root, dirs, files in os.walk(path):
             dirs[:] = [d for d in dirs if d not in self.exclude_dirs]
             root_path = Path(root)

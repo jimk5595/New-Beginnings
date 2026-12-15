@@ -1,1 +1,1 @@
-from .system_health import run_system_health_check
+from .system_health import run_system_health_check as run_system_health_check

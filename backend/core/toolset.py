@@ -1,9 +1,7 @@
 import os
 import json
 import logging
-from pathlib import Path
 from core.config import Config
-from persona_logger import narrate
 from tools.expansion import RUN_EXPANSION_TASK
 from tools.repair import RUN_REPAIR_TASK
 from tools.integration import RUN_INTEGRATION_TASK
@@ -19,7 +17,8 @@ def tool_run_expansion(task_text: str, module_name: str = None) -> str:
 
 def tool_run_repair(repair_text: str) -> str:
     """Identifies and targets broken or mocked files for repair. Scoped to CURRENT_MODULE when set."""
-    module_name = os.environ.get("CURRENT_MODULE", "")
+    from core.task_scope import get_current_module
+    module_name = get_current_module()
     module_dir = None
     if module_name:
         try:
@@ -127,8 +126,9 @@ def RUN_BUILD_SCRIPT(module_name: str = None) -> str:
     try:
         import subprocess
         import sys
-        category = os.environ.get("CURRENT_TASK_CATEGORY", "")
-        current_module = os.environ.get("CURRENT_MODULE", "")
+        from core.task_scope import get_current_task_category, get_current_module
+        category = get_current_task_category()
+        current_module = get_current_module()
         if category in ("patch", "repair") and current_module and not module_name:
             return (
                 f"SCOPE GUARD: Full system rebuild is blocked during repair of '{current_module}'. "
@@ -391,12 +391,12 @@ def RUN_AB_TEST(module_name: str, variant_index_tsx: str) -> str:
         shutil.copy2(str(tsx_path), str(baseline_path))
 
         tsx_path.write_text(variant_index_tsx, encoding="utf-8")
-        build_out_v = RUN_BUILD_SCRIPT(module_name=module_name)
+        RUN_BUILD_SCRIPT(module_name=module_name)
         variant_render = _render_check_sync()
         variant_score = _score(variant_render)
 
         shutil.copy2(str(baseline_path), str(tsx_path))
-        build_out_b = RUN_BUILD_SCRIPT(module_name=module_name)
+        RUN_BUILD_SCRIPT(module_name=module_name)
         baseline_render = _render_check_sync()
         baseline_score = _score(baseline_render)
 

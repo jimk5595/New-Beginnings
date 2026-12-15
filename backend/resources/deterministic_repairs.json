@@ -27,20 +27,20 @@
       "error_signature": "PLASMA PARSING ROBUSTNESS",
       "target_file": "app.py",
       "type": "regex_sub",
-      "pattern": "(\\w+)\\[(\\d+)\\]\\s+is\\s+not\\s+None",
-      "replacement": "\\1[\\2] not in ('', None, '-', 'null')",
+      "pattern": "(\\w+)\\.get\\(['\"](\\w+)['\"]\\)\\s+is\\s+not\\s+None",
+      "replacement": "\\1.get('\\2') is not None and \\1.get('\\2') not in ('', '-', 'null')",
       "narrate_persona": "Isaac Moreno",
-      "narrate_template": "RULES REPAIR (deterministic): Hardened {count} row None-check(s) to also exclude empty/sentinel values."
+      "narrate_template": "RULES REPAIR (deterministic): Hardened {count} field None-check(s) to also exclude empty/sentinel values."
     },
     {
       "id": "FLOAT_EMPTY_STRING_GUARD",
       "error_signature": "PLASMA PARSING ROBUSTNESS",
       "target_file": "app.py",
       "type": "regex_sub",
-      "pattern": "float\\(\\s*(\\w+)\\[(\\d+)\\]\\s*\\)",
-      "replacement": "float(\\1[\\2]) if \\1[\\2] not in ('', None, '-', 'null') else None",
+      "pattern": "float\\(\\s*(\\w+)\\.get\\(['\"](\\w+)['\"]\\)\\s*\\)",
+      "replacement": "float(\\1.get('\\2')) if \\1.get('\\2') not in ('', None, '-', 'null') else None",
       "narrate_persona": "Isaac Moreno",
-      "narrate_template": "RULES REPAIR (deterministic): Wrapped {count} float(row[N]) call(s) with empty/sentinel guard."
+      "narrate_template": "RULES REPAIR (deterministic): Wrapped {count} float(field) call(s) with empty/sentinel guard."
     },
     {
       "id": "GEOCODING_REGION_PREFIX",
@@ -228,8 +228,9 @@
       "error_signature": "WEATHER WIND HUMIDITY MANDATE",
       "target_file": "app.py",
       "type": "regex_replace_first",
-      "pattern": "(@router\\.\\w+\\([^)]*/?weather/current[^)]*\\)[\\s\\S]{0,600}?)(data\\s*=\\s*(?:await\\s+)?(?:res|r|resp|response)\\.json\\(\\))",
-      "replacement": "\\1\\2\n    _cur = data.get('current', {})\n    wind_speed_mph = round(_cur.get('wind_speed', 0) * 2.23694, 1)\n    wind_gust_mph = round(_cur.get('wind_gust', 0) * 2.23694, 1)\n    wind_deg = _cur.get('wind_deg', 0)\n    humidity = _cur.get('humidity', 0)\n    dew_point = _cur.get('dew_point', 0)",
+      "pattern": "(@router\\.\\w+\\([^)]*/?weather/current[^)]*\\)[\\s\\S]{0,2500}?onecall[\\s\\S]{0,500}?)([ \\t]*)(\\w+)(\\s*=\\s*(?:await\\s+)?\\w+\\.json\\(\\))",
+      "replacement": "\\1\\2\\3\\4\n\\2_cur = \\3.get('current', {})\n\\2wind_speed_mph = round(_cur.get('wind_speed', 0) * 2.23694, 1)\n\\2wind_gust_mph = round(_cur.get('wind_gust', 0) * 2.23694, 1)\n\\2wind_deg = _cur.get('wind_deg', 0)\n\\2humidity = _cur.get('humidity', 0)\n\\2dew_point = _cur.get('dew_point', 0)",
+      "guard_pattern": "wind_speed_mph\\s*=\\s*round\\(_cur\\.get",
       "flags": ["DOTALL"],
       "narrate_persona": "Isaac Moreno",
       "narrate_template": "RULES REPAIR (deterministic): Injected wind_speed_mph, wind_gust_mph, wind_deg, humidity, dew_point into /weather/current route body — satisfies WEATHER WIND HUMIDITY MANDATE."
@@ -295,7 +296,7 @@
       "error_signature": "OCEAN WAVE IMPERIAL CONVERSION MANDATE",
       "target_file": "app.py",
       "type": "regex_sub",
-      "pattern": "(?<!\\* 3\\.28)(\\b\\w+\\[['\"]wave_height(?:_max)?['\"]\\])",
+      "pattern": "(?<!\\* 3\\.28)(\\b\\w+\\[['\"]wave_height(?:_max)?['\"]\\])(?!\\s*=[^=])",
       "replacement": "round(\\1 * 3.28084, 1)",
       "flags": ["IGNORECASE"],
       "narrate_persona": "Isaac Moreno",
@@ -676,8 +677,8 @@
       "error_signature": "SEISMIC USGS LIVE DATA MANDATE",
       "target_file": "app.py",
       "type": "regex_sub",
-      "pattern": "[fF]?['\"]https?://earthquake\\.usgs\\.gov/(?:fdsnws/event/1/query(?:\\?[^'\"]*)?|earthquakes/feed[^'\"]*)['\"]",
-      "replacement": "f'https://earthquake.usgs.gov/fdsnws/event/1/query?format=geojson&minmagnitude=2.5&starttime={datetime.utcfromtimestamp(datetime.utcnow().timestamp()-604800).strftime(\"%Y-%m-%d\")}&orderby=time&limit=500'",
+      "pattern": "[fF]?['\"]https?://earthquake\\.usgs\\.gov/(?:fdsnws/event/1/query\\?(?![^'\"\\n]*minmagnitude)[^'\"\\n]*|fdsnws/event/1/query(?!\\?)|earthquakes/feed[^'\"]*)['\"]",
+      "replacement": "f'https://earthquake.usgs.gov/fdsnws/event/1/query?format=geojson&minmagnitude=2.5&starttime={(datetime.utcnow()-timedelta(days=7)).strftime(\"%Y-%m-%d\")}&orderby=time&limit=500'",
       "flags": ["IGNORECASE"],
       "narrate_persona": "Isaac Moreno",
       "narrate_template": "RULES REPAIR (deterministic): Replaced {count} USGS URL(s) (including os.getenv defaults and feed-summary URLs) with fully-parametered f-string — minmagnitude=2.5, starttime, orderby=time, limit=500 now guaranteed."
@@ -1688,10 +1689,10 @@
       "error_signature": "LLM CALL ISOLATION MANDATE",
       "target_file": "app.py",
       "type": "regex_replace_first",
-      "pattern": "(from\\s+core\\.llm_client\\s+import\\s+call_llm_async[^\\n]*\\n)",
+      "pattern": "(?m)(^from\\s+core\\.llm_client\\s+import\\s+call_llm_async[^\\n]*\\n)",
       "guard_pattern": "async\\s+def\\s+_safe_call_llm\\b",
       "replacement": "\\1_raw_call_llm_async = call_llm_async\n\nasync def _safe_call_llm(*args, **kwargs):\n    \"\"\"LLM CALL ISOLATION MANDATE: wraps call_llm_async so a transient LLM failure (timeout, 503, decode error) never falls through to the outer route try/except and wipes the real upstream-API data. Returns {'text': ''} on any exception so callers' .get('text', fallback) yields their fallback string while real data still flows. NOTE: the helper body calls `_raw_call_llm_async` (a module-level alias of the original `call_llm_async`) so the global rewrite of `await call_llm_async(` → `await _safe_call_llm(` does NOT recurse into this helper.\"\"\"\n    try:\n        return await _raw_call_llm_async(*args, **kwargs)\n    except Exception:\n        return {\"text\": \"\"}\n\n",
-      "flags": ["DOTALL"],
+      "flags": ["DOTALL", "MULTILINE"],
       "narrate_persona": "Isaac Moreno",
       "narrate_template": "RULES REPAIR (deterministic): Injected `_safe_call_llm` isolation helper after `call_llm_async` import — LLM failures can no longer poison real-API responses. Per LLM CALL ISOLATION MANDATE."
     },

@@ -1,0 +1,1355 @@
+{
+  "/weather/current": {
+    "method": "GET",
+    "path": "/weather/current",
+    "function": "weather_current",
+    "params": [
+      {
+        "name": "lat",
+        "type": "float",
+        "required": true
+      },
+      {
+        "name": "lon",
+        "type": "float",
+        "required": true
+      }
+    ],
+    "response_keys": [
+      "city",
+      "state",
+      "country",
+      "lat",
+      "lon",
+      "time",
+      "date",
+      "temp",
+      "feels_like",
+      "description",
+      "condition",
+      "high",
+      "low",
+      "wind_speed_mph",
+      "wind_gust_mph",
+      "wind_deg",
+      "wind_dir",
+      "wind_compass",
+      "humidity",
+      "dew_point",
+      "pressure",
+      "pressure_trend",
+      "uvi",
+      "uv_label",
+      "visibility",
+      "aqi",
+      "aqi_category",
+      "pollen_tree",
+      "pollen_grass",
+      "pollen_ragweed",
+      "pollen_risk",
+      "precip_chance",
+      "precip_amount",
+      "sunrise",
+      "sunset",
+      "day_progress",
+      "moon_phase",
+      "moon_illumination",
+      "confidence",
+      "model_count",
+      "spread",
+      "cloud_cover",
+      "status",
+      "city",
+      "state",
+      "country",
+      "lat",
+      "lon",
+      "time",
+      "date",
+      "temp",
+      "feels_like",
+      "description",
+      "condition",
+      "high",
+      "low",
+      "wind_speed_mph",
+      "wind_gust_mph",
+      "wind_deg",
+      "wind_dir",
+      "wind_compass",
+      "humidity",
+      "dew_point",
+      "pressure",
+      "pressure_trend",
+      "uvi",
+      "uv_label",
+      "visibility",
+      "aqi",
+      "aqi_category",
+      "pollen_tree",
+      "pollen_grass",
+      "pollen_ragweed",
+      "pollen_risk",
+      "precip_chance",
+      "precip_amount",
+      "sunrise",
+      "sunset",
+      "day_progress",
+      "moon_phase",
+      "moon_illumination",
+      "confidence",
+      "model_count",
+      "spread",
+      "cloud_cover",
+      "status"
+    ]
+  },
+  "/weather/hourly": {
+    "method": "GET",
+    "path": "/weather/hourly",
+    "function": "weather_hourly",
+    "params": [
+      {
+        "name": "lat",
+        "type": "float",
+        "required": true
+      },
+      {
+        "name": "lon",
+        "type": "float",
+        "required": true
+      }
+    ],
+    "response_keys": [
+      "items",
+      "count",
+      "status",
+      "items",
+      "count",
+      "status"
+    ]
+  },
+  "/weather/daily": {
+    "method": "GET",
+    "path": "/weather/daily",
+    "function": "weather_daily",
+    "params": [
+      {
+        "name": "lat",
+        "type": "float",
+        "required": true
+      },
+      {
+        "name": "lon",
+        "type": "float",
+        "required": true
+      }
+    ],
+    "response_keys": [
+      "days",
+      "count",
+      "status",
+      "days",
+      "count",
+      "status"
+    ]
+  },
+  "/weather/radar": {
+    "method": "GET",
+    "path": "/weather/radar",
+    "function": "weather_radar",
+    "params": [],
+    "response_keys": [
+      "past_frames",
+      "nowcast_frames",
+      "past_frames",
+      "nowcast_frames"
+    ]
+  },
+  "/weather/alerts": {
+    "method": "GET",
+    "path": "/weather/alerts",
+    "function": "weather_alerts",
+    "params": [
+      {
+        "name": "lat",
+        "type": "float",
+        "required": true
+      },
+      {
+        "name": "lon",
+        "type": "float",
+        "required": true
+      }
+    ],
+    "response_keys": [
+      "alerts",
+      "count",
+      "active",
+      "status",
+      "alerts",
+      "count",
+      "active",
+      "status"
+    ]
+  },
+  "/weather/geocode": {
+    "method": "GET",
+    "path": "/weather/geocode",
+    "function": "weather_geocode",
+    "params": [
+      {
+        "name": "q",
+        "type": "str",
+        "required": true
+      }
+    ],
+    "response_keys": [
+      "results",
+      "count",
+      "status",
+      "results",
+      "count",
+      "status"
+    ]
+  },
+  "/weather/ai/explain": {
+    "method": "POST",
+    "path": "/weather/ai/explain",
+    "function": "weather_ai_explain",
+    "params": [
+      {
+        "name": "lat",
+        "type": "float",
+        "required": true
+      },
+      {
+        "name": "lon",
+        "type": "float",
+        "required": true
+      }
+    ],
+    "response_keys": [
+      "summary",
+      "persona",
+      "location",
+      "summary",
+      "persona",
+      "location",
+      "generated_at",
+      "model_count",
+      "confidence",
+      "status"
+    ]
+  },
+  "/map/layers": {
+    "method": "GET",
+    "path": "/map/layers",
+    "function": "map_layers",
+    "params": [],
+    "response_keys": [
+      "owm_api_key",
+      "radar_host",
+      "firms_available",
+      "aurora_oval_lat",
+      "layers",
+      "id",
+      "group",
+      "label",
+      "kind",
+      "url",
+      "owm_api_key",
+      "radar_host",
+      "firms_available",
+      "aurora_oval_lat",
+      "layers",
+      "status"
+    ]
+  },
+  "/weather/wind": {
+    "method": "GET",
+    "path": "/weather/wind",
+    "function": "weather_wind",
+    "params": [],
+    "response_keys": [
+      "lat",
+      "lon",
+      "speed_mph",
+      "direction_deg",
+      "temp_f",
+      "vectors",
+      "count",
+      "vectors",
+      "count"
+    ]
+  },
+  "/earth/fires": {
+    "method": "GET",
+    "path": "/earth/fires",
+    "function": "earth_fires",
+    "params": [],
+    "response_keys": [
+      "fires",
+      "count",
+      "message",
+      "fires",
+      "count",
+      "message"
+    ]
+  },
+  "/earth/surface": {
+    "method": "GET",
+    "path": "/earth/surface",
+    "function": "earth_surface",
+    "params": [],
+    "response_keys": [
+      "lat",
+      "lon",
+      "surface_temp_f",
+      "soil_moisture",
+      "soil_temp_f",
+      "snowfall_cm",
+      "cloud_cover_pct",
+      "points",
+      "count",
+      "points",
+      "count"
+    ]
+  },
+  "/ocean/current": {
+    "method": "GET",
+    "path": "/ocean/current",
+    "function": "ocean_current",
+    "params": [
+      {
+        "name": "lat",
+        "type": "float",
+        "required": false
+      },
+      {
+        "name": "lon",
+        "type": "float",
+        "required": false
+      }
+    ],
+    "response_keys": [
+      "lat",
+      "lon",
+      "sea_surface_temp",
+      "sea_surface_temp_f",
+      "wave_height",
+      "wave_height_ft",
+      "wave_period",
+      "wave_direction_deg",
+      "swell_height",
+      "swell_height_ft",
+      "swell_period",
+      "swell_direction",
+      "swell_direction_label",
+      "current_speed",
+      "current_speed_kt",
+      "current_direction",
+      "current_direction_label",
+      "current_vectors",
+      "daily_forecast",
+      "tides",
+      "owm_api_key",
+      "description",
+      "status",
+      "lat",
+      "lon",
+      "sea_surface_temp",
+      "sea_surface_temp_f",
+      "wave_height",
+      "wave_height_ft",
+      "wave_period",
+      "wave_direction_deg",
+      "swell_height",
+      "swell_height_ft",
+      "swell_period",
+      "swell_direction",
+      "swell_direction_label",
+      "current_speed",
+      "current_speed_kt",
+      "current_direction",
+      "current_direction_label",
+      "current_vectors",
+      "daily_forecast",
+      "tides",
+      "owm_api_key",
+      "description",
+      "status"
+    ]
+  },
+  "/hazards/": {
+    "method": "GET",
+    "path": "/hazards/",
+    "function": "hazards_summary",
+    "params": [],
+    "response_keys": [
+      "earthquake_count",
+      "earthquakes",
+      "storm_count",
+      "storms",
+      "wildfire_count",
+      "wildfires",
+      "flood_count",
+      "floods",
+      "failed_sources",
+      "updated",
+      "earthquake_count",
+      "earthquakes",
+      "storm_count",
+      "storms",
+      "wildfire_count",
+      "wildfires",
+      "flood_count",
+      "floods",
+      "failed_sources",
+      "updated",
+      "status"
+    ]
+  },
+  "/space/current": {
+    "method": "GET",
+    "path": "/space/current",
+    "function": "space_current",
+    "params": [],
+    "response_keys": [
+      "kp_index",
+      "severity",
+      "severity_color",
+      "solar_wind_speed",
+      "solar_wind_density",
+      "solar_wind_temp",
+      "bz_gsm",
+      "bt_total",
+      "bx_gsm",
+      "by_gsm",
+      "bz_direction",
+      "aurora_oval_lat",
+      "aurora_oval_points",
+      "visibility_zones",
+      "solar_flares_24h",
+      "flare_events",
+      "radio_flux_sfu",
+      "sunspot_number",
+      "cme_count_7d",
+      "cme_latest_speed",
+      "cme_arrivals",
+      "description",
+      "timestamp_utc",
+      "failed_sources",
+      "kp_index",
+      "severity",
+      "severity_color",
+      "solar_wind_speed",
+      "solar_wind_density",
+      "solar_wind_temp",
+      "bz_gsm",
+      "bt_total",
+      "bx_gsm",
+      "by_gsm",
+      "bz_direction",
+      "aurora_oval_lat",
+      "aurora_oval_points",
+      "visibility_zones",
+      "solar_flares_24h",
+      "X",
+      "M",
+      "C"
+    ]
+  },
+  "/space/iss": {
+    "method": "GET",
+    "path": "/space/iss",
+    "function": "space_iss",
+    "params": [],
+    "response_keys": [
+      "lat",
+      "lon",
+      "altitude_km",
+      "velocity_km_h",
+      "visibility",
+      "time_str",
+      "status",
+      "lat",
+      "lon",
+      "altitude_km",
+      "velocity_km_h",
+      "visibility",
+      "time_str",
+      "status"
+    ]
+  },
+  "/map/event_detail": {
+    "method": "GET",
+    "path": "/map/event_detail",
+    "function": "map_event_detail",
+    "params": [
+      {
+        "name": "lat",
+        "type": "float",
+        "required": true
+      },
+      {
+        "name": "lon",
+        "type": "float",
+        "required": true
+      },
+      {
+        "name": "kind",
+        "type": "str",
+        "required": false
+      }
+    ],
+    "response_keys": [
+      "lat",
+      "lon",
+      "kind",
+      "location_name",
+      "weather",
+      "ocean",
+      "summary",
+      "status",
+      "lat",
+      "lon",
+      "kind",
+      "location_name",
+      "weather",
+      "ocean",
+      "summary",
+      "status"
+    ]
+  },
+  "/map/events": {
+    "method": "GET",
+    "path": "/map/events",
+    "function": "map_events",
+    "params": [],
+    "response_keys": [
+      "csv",
+      "status",
+      "earthquakes",
+      "fires",
+      "storms",
+      "counts",
+      "earthquakes",
+      "fires",
+      "storms",
+      "status",
+      "earthquakes",
+      "fires",
+      "storms",
+      "counts",
+      "earthquakes",
+      "fires",
+      "storms",
+      "status",
+      "earthquakes",
+      "fires",
+      "storms",
+      "counts",
+      "earthquakes",
+      "fires",
+      "storms"
+    ]
+  },
+  "/map/detail/{event_type}/{event_id}": {
+    "method": "GET",
+    "path": "/map/detail/{event_type}/{event_id}",
+    "function": "map_event_detail",
+    "params": [
+      {
+        "name": "event_type",
+        "type": "str",
+        "required": true
+      },
+      {
+        "name": "event_id",
+        "type": "str",
+        "required": true
+      },
+      {
+        "name": "lat",
+        "type": "float",
+        "required": false
+      },
+      {
+        "name": "lon",
+        "type": "float",
+        "required": false
+      }
+    ],
+    "response_keys": [
+      "lat",
+      "lon",
+      "kind",
+      "location_name",
+      "weather",
+      "ocean",
+      "summary",
+      "status",
+      "lat",
+      "lon",
+      "kind",
+      "location_name",
+      "weather",
+      "ocean",
+      "summary",
+      "status"
+    ]
+  },
+  "/map/ai/explain": {
+    "method": "POST",
+    "path": "/map/ai/explain",
+    "function": "map_ai_explain",
+    "params": [],
+    "response_keys": [
+      "csv",
+      "status",
+      "narrative",
+      "persona",
+      "sources_used",
+      "failed_sources",
+      "status",
+      "narrative",
+      "persona",
+      "sources_used",
+      "failed_sources"
+    ]
+  },
+  "/ocean/climate": {
+    "method": "GET",
+    "path": "/ocean/climate",
+    "function": "ocean_climate",
+    "params": [],
+    "response_keys": [
+      "enso_state",
+      "enso_label",
+      "oni_value",
+      "oni_season",
+      "enso_impact",
+      "pdo_state",
+      "pdo_index",
+      "amo_state",
+      "amo_index",
+      "region_sst",
+      "global_impact",
+      "status",
+      "enso_state",
+      "enso_label",
+      "oni_value",
+      "oni_season",
+      "enso_impact",
+      "pdo_state",
+      "pdo_index",
+      "amo_state",
+      "amo_index",
+      "region_sst",
+      "global_impact",
+      "status"
+    ]
+  },
+  "/ocean/ai/briefing": {
+    "method": "POST",
+    "path": "/ocean/ai/briefing",
+    "function": "ocean_ai_briefing",
+    "params": [
+      {
+        "name": "lat",
+        "type": "float",
+        "required": false
+      },
+      {
+        "name": "lon",
+        "type": "float",
+        "required": false
+      }
+    ],
+    "response_keys": [
+      "briefing",
+      "persona",
+      "generated_at",
+      "status",
+      "briefing",
+      "persona",
+      "generated_at",
+      "status"
+    ]
+  },
+  "/seismic/feed": {
+    "method": "GET",
+    "path": "/seismic/feed",
+    "function": "seismic_feed",
+    "params": [],
+    "response_keys": [
+      "earthquakes",
+      "count",
+      "count_24h",
+      "magnitude_bands",
+      "most_significant",
+      "summary",
+      "status",
+      "earthquakes",
+      "count",
+      "count_24h",
+      "magnitude_bands",
+      "micro_0_2",
+      "light_2_4",
+      "moderate_4_5",
+      "strong_5_6",
+      "major_6_plus"
+    ]
+  },
+  "/volcano/feed": {
+    "method": "GET",
+    "path": "/volcano/feed",
+    "function": "volcano_feed",
+    "params": [],
+    "response_keys": [
+      "volcanoes",
+      "count",
+      "active_count",
+      "alert_counts",
+      "holocene_reference",
+      "summary",
+      "updated_utc",
+      "status",
+      "volcanoes",
+      "count",
+      "active_count",
+      "alert_counts",
+      "warning",
+      "watch",
+      "advisory",
+      "normal",
+      "unassigned"
+    ]
+  },
+  "/precursor/analysis": {
+    "method": "GET",
+    "path": "/precursor/analysis",
+    "function": "precursor_analysis",
+    "params": [],
+    "response_keys": [
+      "domain_reports"
+    ]
+  },
+  "/seismic/ai/risk_narrative": {
+    "method": "GET",
+    "path": "/seismic/ai/risk_narrative",
+    "function": "seismic_ai_risk_narrative",
+    "params": [],
+    "response_keys": [
+      "narrative",
+      "persona",
+      "model",
+      "events_7d",
+      "events_24h",
+      "active_volcanoes",
+      "generated_utc",
+      "status",
+      "narrative",
+      "persona",
+      "model",
+      "events_7d",
+      "events_24h",
+      "active_volcanoes",
+      "generated_utc",
+      "status"
+    ]
+  },
+  "/space/forecast": {
+    "method": "GET",
+    "path": "/space/forecast",
+    "function": "space_forecast",
+    "params": [],
+    "response_keys": [
+      "timeline",
+      "hourly_kp",
+      "daily_scales",
+      "forecast_text",
+      "summary",
+      "failed_sources",
+      "timeline",
+      "hourly_kp",
+      "daily_scales",
+      "forecast_text",
+      "summary",
+      "failed_sources"
+    ]
+  },
+  "/space/impacts": {
+    "method": "GET",
+    "path": "/space/impacts",
+    "function": "space_impacts",
+    "params": [],
+    "response_keys": [
+      "kp_index",
+      "g_scale",
+      "r_scale",
+      "s_scale",
+      "impacts",
+      "summary",
+      "kp_index",
+      "g_scale",
+      "r_scale",
+      "s_scale",
+      "impacts",
+      "summary",
+      "failed_sources"
+    ]
+  },
+  "/space/solar_image": {
+    "method": "GET",
+    "path": "/space/solar_image",
+    "function": "space_solar_image",
+    "params": [
+      {
+        "name": "channel",
+        "type": "str",
+        "required": false
+      }
+    ],
+    "response_keys": [
+      "image_url",
+      "channel",
+      "label",
+      "source",
+      "failed_sources",
+      "image_url",
+      "channel",
+      "label",
+      "source",
+      "failed_sources"
+    ]
+  },
+  "/space/ai/explain": {
+    "method": "POST",
+    "path": "/space/ai/explain",
+    "function": "space_ai_explain",
+    "params": [],
+    "response_keys": [
+      "analysis",
+      "persona",
+      "kp_index",
+      "aurora_oval_lat",
+      "generated_at",
+      "failed_sources",
+      "analysis",
+      "persona",
+      "kp_index",
+      "aurora_oval_lat",
+      "generated_at",
+      "failed_sources"
+    ]
+  },
+  "/astronomy/stars": {
+    "method": "GET",
+    "path": "/astronomy/stars",
+    "function": "astronomy_stars",
+    "params": [
+      {
+        "name": "limit",
+        "type": "int",
+        "required": false
+      }
+    ],
+    "response_keys": [
+      "stars",
+      "count",
+      "source",
+      "status",
+      "stars",
+      "count",
+      "source",
+      "status"
+    ]
+  },
+  "/astronomy/skyview": {
+    "method": "GET",
+    "path": "/astronomy/skyview",
+    "function": "astronomy_skyview",
+    "params": [
+      {
+        "name": "ra",
+        "type": "float",
+        "required": false
+      },
+      {
+        "name": "dec",
+        "type": "float",
+        "required": false
+      },
+      {
+        "name": "fov",
+        "type": "float",
+        "required": false
+      },
+      {
+        "name": "survey",
+        "type": "str",
+        "required": false
+      }
+    ],
+    "response_keys": [
+      "image_url",
+      "ra",
+      "dec",
+      "fov",
+      "survey",
+      "status",
+      "message",
+      "image_url",
+      "ra",
+      "dec",
+      "fov",
+      "survey",
+      "status",
+      "message"
+    ]
+  },
+  "/astronomy/planets": {
+    "method": "GET",
+    "path": "/astronomy/planets",
+    "function": "astronomy_planets",
+    "params": [
+      {
+        "name": "lat",
+        "type": "float",
+        "required": false
+      },
+      {
+        "name": "lon",
+        "type": "float",
+        "required": false
+      }
+    ],
+    "response_keys": [
+      "planets",
+      "moon",
+      "timestamp",
+      "status",
+      "planets",
+      "moon",
+      "phase",
+      "illumination_pct",
+      "age_days"
+    ]
+  },
+  "/astronomy/exoplanets": {
+    "method": "GET",
+    "path": "/astronomy/exoplanets",
+    "function": "astronomy_exoplanets",
+    "params": [
+      {
+        "name": "limit",
+        "type": "int",
+        "required": false
+      },
+      {
+        "name": "max_distance_ly",
+        "type": "float",
+        "required": false
+      },
+      {
+        "name": "max_radius",
+        "type": "float",
+        "required": false
+      }
+    ],
+    "response_keys": [
+      "items",
+      "count",
+      "status",
+      "items",
+      "count",
+      "status"
+    ]
+  },
+  "/astronomy/iss": {
+    "method": "GET",
+    "path": "/astronomy/iss",
+    "function": "astronomy_iss",
+    "params": [],
+    "response_keys": [
+      "lat",
+      "lon",
+      "altitude_km",
+      "altitude_mi",
+      "speed_kmh",
+      "speed_mph",
+      "visibility",
+      "time_str",
+      "crew",
+      "crew_count",
+      "status",
+      "lat",
+      "lon",
+      "altitude_km",
+      "altitude_mi",
+      "speed_kmh",
+      "speed_mph",
+      "visibility",
+      "time_str",
+      "crew",
+      "crew_count",
+      "status"
+    ]
+  },
+  "/astronomy/tonight": {
+    "method": "GET",
+    "path": "/astronomy/tonight",
+    "function": "astronomy_tonight",
+    "params": [
+      {
+        "name": "lat",
+        "type": "float",
+        "required": false
+      },
+      {
+        "name": "lon",
+        "type": "float",
+        "required": false
+      }
+    ],
+    "response_keys": [
+      "summary",
+      "moon",
+      "phase",
+      "illumination_pct",
+      "age_days",
+      "summary",
+      "moon",
+      "phase",
+      "illumination_pct",
+      "age_days"
+    ]
+  },
+  "/astronomy/ai/tonight_briefing": {
+    "method": "GET",
+    "path": "/astronomy/ai/tonight_briefing",
+    "function": "astronomy_ai_tonight",
+    "params": [
+      {
+        "name": "lat",
+        "type": "float",
+        "required": false
+      },
+      {
+        "name": "lon",
+        "type": "float",
+        "required": false
+      }
+    ],
+    "response_keys": [
+      "briefing",
+      "best_window",
+      "briefing",
+      "best_window",
+      "moon_phase",
+      "visible_planets",
+      "timestamp",
+      "status"
+    ]
+  },
+  "/hazards/storms": {
+    "method": "GET",
+    "path": "/hazards/storms",
+    "function": "hazards_storms",
+    "params": [],
+    "response_keys": [
+      "count",
+      "storms",
+      "failed_sources",
+      "count",
+      "storms",
+      "failed_sources",
+      "status"
+    ]
+  },
+  "/hazards/drought": {
+    "method": "GET",
+    "path": "/hazards/drought",
+    "function": "hazards_drought",
+    "params": [],
+    "response_keys": [
+      "region",
+      "lat",
+      "lon",
+      "precip_30d_mm",
+      "avg_high_c",
+      "deficit_mm",
+      "severity_pct",
+      "category",
+      "level",
+      "regions",
+      "affected_count",
+      "failed_sources",
+      "regions",
+      "affected_count",
+      "failed_sources",
+      "status"
+    ]
+  },
+  "/hazards/lightning": {
+    "method": "GET",
+    "path": "/hazards/lightning",
+    "function": "hazards_lightning",
+    "params": [],
+    "response_keys": [
+      "lat",
+      "lon",
+      "strikes_per_hr",
+      "density",
+      "condition",
+      "city",
+      "cloud_cover_pct",
+      "intensity",
+      "cells",
+      "total_strikes",
+      "tile_layer",
+      "owm_api_key",
+      "failed_sources",
+      "cells",
+      "total_strikes",
+      "tile_layer",
+      "owm_api_key",
+      "failed_sources",
+      "status"
+    ]
+  },
+  "/hazards/precursor/monitor": {
+    "method": "GET",
+    "path": "/hazards/precursor/monitor",
+    "function": "hazards_precursor_monitor",
+    "params": [],
+    "response_keys": [
+      "speed",
+      "density",
+      "status",
+      "timestamp",
+      "summary",
+      "risk_level",
+      "composite_confidence",
+      "convergence_count",
+      "pattern_count",
+      "earthquake_count",
+      "flood_count",
+      "volcano_alert_count",
+      "kp_index",
+      "solar_wind_speed",
+      "patterns",
+      "alerts",
+      "earthquakes",
+      "floods",
+      "volcanoes",
+      "failed_sources",
+      "status",
+      "timestamp",
+      "summary",
+      "risk_level",
+      "composite_confidence",
+      "convergence_count",
+      "pattern_count",
+      "earthquake_count",
+      "flood_count",
+      "volcano_alert_count",
+      "kp_index",
+      "solar_wind_speed",
+      "patterns",
+      "alerts",
+      "earthquakes",
+      "floods",
+      "volcanoes",
+      "failed_sources"
+    ]
+  },
+  "/hazards/precursor/test": {
+    "method": "GET",
+    "path": "/hazards/precursor/test",
+    "function": "hazards_precursor_test",
+    "params": [
+      {
+        "name": "lat",
+        "type": "float",
+        "required": false
+      },
+      {
+        "name": "lon",
+        "type": "float",
+        "required": false
+      },
+      {
+        "name": "radius_deg",
+        "type": "float",
+        "required": false
+      }
+    ],
+    "response_keys": [
+      "status",
+      "tested_at",
+      "lat",
+      "lon",
+      "radius_deg",
+      "verdict",
+      "matched",
+      "confidence",
+      "note",
+      "regional_count",
+      "recent_count",
+      "shallow_count",
+      "pressure_range_hpa",
+      "max_precip_chance",
+      "swarm_match",
+      "pressure_match",
+      "events",
+      "failed_sources",
+      "status",
+      "tested_at",
+      "lat",
+      "lon",
+      "radius_deg",
+      "verdict",
+      "matched",
+      "confidence",
+      "note",
+      "regional_count",
+      "recent_count",
+      "shallow_count",
+      "pressure_range_hpa",
+      "max_precip_chance",
+      "swarm_match",
+      "pressure_match",
+      "events",
+      "failed_sources"
+    ]
+  },
+  "/hazards/ai/risk_narrative": {
+    "method": "POST",
+    "path": "/hazards/ai/risk_narrative",
+    "function": "hazards_ai_risk_narrative",
+    "params": [
+      {
+        "name": "payload",
+        "type": "dict",
+        "required": false
+      }
+    ],
+    "response_keys": [
+      "status",
+      "region",
+      "lat",
+      "lon",
+      "generated_at",
+      "narrative",
+      "domain_reports",
+      "Dr. Lena Vance",
+      "Dr. Aeris Caldwell",
+      "status",
+      "region",
+      "lat",
+      "lon",
+      "generated_at",
+      "narrative",
+      "domain_reports"
+    ]
+  },
+  "/ailab/models": {
+    "method": "GET",
+    "path": "/ailab/models",
+    "function": "ailab_models",
+    "params": [
+      {
+        "name": "lat",
+        "type": "float",
+        "required": false
+      },
+      {
+        "name": "lon",
+        "type": "float",
+        "required": false
+      }
+    ],
+    "response_keys": [
+      "comparison_points",
+      "model_names",
+      "confidence_score",
+      "status",
+      "comparison_points",
+      "model_names",
+      "confidence_score",
+      "status",
+      "comparison_points",
+      "model_names",
+      "confidence_score",
+      "status"
+    ]
+  },
+  "/ailab/ai/model_trust": {
+    "method": "POST",
+    "path": "/ailab/ai/model_trust",
+    "function": "ailab_model_trust",
+    "params": [
+      {
+        "name": "lat",
+        "type": "float",
+        "required": false
+      },
+      {
+        "name": "lon",
+        "type": "float",
+        "required": false
+      }
+    ],
+    "response_keys": [
+      "analysis",
+      "confidence_score",
+      "status",
+      "analysis",
+      "confidence_score",
+      "status"
+    ]
+  },
+  "/ailab/ai/scenario": {
+    "method": "POST",
+    "path": "/ailab/ai/scenario",
+    "function": "ailab_scenario",
+    "params": [
+      {
+        "name": "lat",
+        "type": "float",
+        "required": false
+      },
+      {
+        "name": "lon",
+        "type": "float",
+        "required": false
+      },
+      {
+        "name": "temp_offset",
+        "type": "float",
+        "required": false
+      },
+      {
+        "name": "moisture_offset",
+        "type": "float",
+        "required": false
+      },
+      {
+        "name": "shear_offset",
+        "type": "float",
+        "required": false
+      }
+    ],
+    "response_keys": [
+      "analysis",
+      "baseline_hours",
+      "status",
+      "analysis",
+      "baseline_hours",
+      "status"
+    ]
+  }
+}

@@ -12,9 +12,13 @@ sys.path.append(str(Path(__file__).parent.parent))
 try:
     from config import settings
 except ImportError:
-    # Fallback or error handling
+    # Fallback for when backend/config.py can't be imported (e.g. this module is
+    # loaded standalone with a different sys.path). This used to default
+    # DATABASE_URL to a hardcoded production password committed in source —
+    # that credential has been removed. DATABASE_URL must now come from the
+    # environment; MemoryEngine() raises clearly in __init__ if it's missing.
     class MockSettings:
-        DATABASE_URL = os.getenv("DATABASE_URL", "postgresql://postgres:July242010!@localhost:5432/NewBeginnings")
+        DATABASE_URL = os.getenv("DATABASE_URL")
     settings = MockSettings()
 
 class MemoryEngine:
@@ -26,6 +30,12 @@ class MemoryEngine:
 
     def __init__(self):
         self.db_url = settings.DATABASE_URL
+        if not self.db_url:
+            raise RuntimeError(
+                "DATABASE_URL is not set. MemoryEngine requires a PostgreSQL connection "
+                "string in the environment (.env DATABASE_URL=...) — no default/hardcoded "
+                "credential is used."
+            )
         self._lock = threading.Lock()
         if not MemoryEngine._initialized:
             self._init_db()
@@ -151,6 +161,55 @@ class MemoryEngine:
                 )
             ''')
 
+            # Table 11: persona_activity — was referenced by log_persona_activity/
+            # get_persona_activity but never created, so every call raised
+            # psycopg2.errors.UndefinedTable (silently swallowed by callers in
+            # api/routes/chat.py, api/routes/eliza.py, core/orchestrator.py).
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS persona_activity (
+                    id SERIAL PRIMARY KEY,
+                    persona_name TEXT NOT NULL,
+                    persona_role TEXT,
+                    task_category TEXT,
+                    module_name TEXT,
+                    task_description TEXT,
+                    timestamp TIMESTAMPTZ NOT NULL
+                )
+            ''')
+
+            # Table 12.5: file_operations — audit log of file writes authorized by
+            # eliza_file_guard.audit_file_operation(). This category was being passed
+            # to log_experience() but had no backing table, so every audit entry was
+            # silently dropped (and the import that calls it was broken anyway — see
+            # memory_bridge.py fix).
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS file_operations (
+                    id SERIAL PRIMARY KEY,
+                    project_name TEXT,
+                    operation TEXT NOT NULL,
+                    timestamp TIMESTAMPTZ NOT NULL
+                )
+            ''')
+
+            # Table 12: repair_attempts — self-healing audit trail. The repair
+            # orchestrator (core/repair_orchestrator.py) previously ran its
+            # diagnose/patch/verify cycle without recording anything to memory,
+            # so a module could have the exact same patch attempted and fail
+            # again on every future repair cycle. This table lets repairs look
+            # up prior attempts for the same module+issue before retrying.
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS repair_attempts (
+                    id SERIAL PRIMARY KEY,
+                    module_name TEXT NOT NULL,
+                    category TEXT,
+                    issue_text TEXT NOT NULL,
+                    target_file TEXT,
+                    patch_summary TEXT,
+                    outcome TEXT NOT NULL,
+                    timestamp TIMESTAMPTZ NOT NULL
+                )
+            ''')
+
             conn.commit()
 
     @contextmanager
@@ -202,13 +261,101 @@ class MemoryEngine:
                     "INSERT INTO system_state (key, value, timestamp) VALUES (%s, %s, %s) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, timestamp = EXCLUDED.timestamp",
                     (content.get('key', ''), content.get('value', ''), timestamp)
                 )
+            elif category == 'file_operations':
+                cursor.execute(
+                    "INSERT INTO file_operations (project_name, operation, timestamp) VALUES (%s, %s, %s)",
+                    (content.get('project_name', ''), content.get('operation', ''), timestamp)
+                )
+            else:
+                # Previously this fell through silently — an unknown category was
+                # accepted, committed (a no-op), and the caller got no error at all.
+                # That's how 'file_operations' writes from eliza_file_guard.py were
+                # being discarded with zero visibility. Log it instead of hiding it.
+                import logging
+                logging.getLogger(__name__).warning(
+                    "MemoryEngine.log_experience: unknown category '%s' — entry dropped: %s",
+                    category, content
+                )
+                return
             conn.commit()
+
+    def log_repair_attempt(self, module_name: str, issue_text: str, category: str = None,
+                            target_file: str = None, patch_summary: str = None,
+                            outcome: str = "unknown"):
+        """
+        Records a single repair-cycle patch attempt (self-healing audit trail).
+        outcome should be one of: 'fixed', 'kept' (patch applied, issue unresolved),
+        'reverted' (patch broke the build/render and was rolled back), 'no_patch'.
+        """
+        timestamp = datetime.now(timezone.utc)
+        with self.get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "INSERT INTO repair_attempts (module_name, category, issue_text, target_file, "
+                "patch_summary, outcome, timestamp) VALUES (%s, %s, %s, %s, %s, %s, %s)",
+                (module_name, category, issue_text[:2000] if issue_text else '', target_file,
+                 patch_summary[:1000] if patch_summary else None, outcome, timestamp)
+            )
+            conn.commit()
+
+    def get_repair_attempts(self, module_name: str, issue_text: str = None, limit: int = 10) -> list:
+        """
+        Returns prior repair attempts for a module (optionally filtered to attempts whose
+        issue_text matches a substring of the given issue), most recent first. Used by the
+        repair orchestrator to detect "we already tried this and it didn't work" before
+        spending another LLM patch cycle on the same failure.
+        """
+        with self.get_connection() as conn:
+            cursor = conn.cursor(cursor_factory=RealDictCursor)
+            if issue_text:
+                cursor.execute(
+                    "SELECT * FROM repair_attempts WHERE module_name = %s AND issue_text ILIKE %s "
+                    "ORDER BY timestamp DESC LIMIT %s",
+                    (module_name, f"%{issue_text[:80]}%", limit)
+                )
+            else:
+                cursor.execute(
+                    "SELECT * FROM repair_attempts WHERE module_name = %s ORDER BY timestamp DESC LIMIT %s",
+                    (module_name, limit)
+                )
+            return [dict(row) for row in cursor.fetchall()]
+
+    def get_global_fixed_repairs(self, category: str = None, limit: int = 10) -> list:
+        """
+        Returns the most recent repair_attempts rows with outcome='fixed', across ALL
+        modules, optionally filtered to one category (e.g. 'build' for esbuild/syntax
+        fixes). Unlike get_repair_attempts(), this is NOT scoped to a single module_name.
+        Syntax-level mistakes (malformed imports, truncated components, unbalanced
+        template-literal parens) are generic LLM output errors, not specific to any one
+        module — so a fix that worked on module A is directly useful guidance for a
+        brand-new module B that has never been built before. Without this, a fresh
+        module build has zero access to lessons learned from every other module's
+        repair history, no matter how many times the identical esbuild failure has
+        already been diagnosed and fixed elsewhere.
+        """
+        with self.get_connection() as conn:
+            cursor = conn.cursor(cursor_factory=RealDictCursor)
+            if category:
+                cursor.execute(
+                    "SELECT * FROM repair_attempts WHERE outcome = 'fixed' AND category = %s "
+                    "AND patch_summary IS NOT NULL AND patch_summary != '' "
+                    "ORDER BY timestamp DESC LIMIT %s",
+                    (category, limit)
+                )
+            else:
+                cursor.execute(
+                    "SELECT * FROM repair_attempts WHERE outcome = 'fixed' "
+                    "AND patch_summary IS NOT NULL AND patch_summary != '' "
+                    "ORDER BY timestamp DESC LIMIT %s",
+                    (limit,)
+                )
+            return [dict(row) for row in cursor.fetchall()]
 
     def retrieve_context(self, category: str, limit: int = 5):
         """
         Returns a list of the most recent entries for the specified category.
         """
-        valid_tables = ['lessons_learned', 'build_success_stories', 'family_profiles', 'build_registry', 'system_state']
+        valid_tables = ['lessons_learned', 'build_success_stories', 'family_profiles', 'build_registry', 'system_state', 'file_operations', 'repair_attempts']
         if category not in valid_tables:
             return []
 
@@ -374,6 +521,14 @@ class MemoryEngine:
         timestamp = datetime.now(timezone.utc)
         with self.get_connection() as conn:
             cursor = conn.cursor()
+            # get_user_profile() looks up by LOWER(user_name), but the ON CONFLICT
+            # target here was the case-sensitive UNIQUE column, so "Jim" and "jim"
+            # used to create two separate rows and lookups returned whichever row
+            # fetchone() happened to find first. Match the existing row case-
+            # insensitively first, then upsert using its canonical stored name.
+            cursor.execute("SELECT user_name FROM user_profiles WHERE LOWER(user_name) = LOWER(%s)", (user_name,))
+            existing = cursor.fetchone()
+            canonical_name = existing[0] if existing else user_name
             cursor.execute('''
                 INSERT INTO user_profiles (user_name, relation, bio, personality, preferences, life_context, updated_at)
                 VALUES (%s, %s, %s, %s, %s, %s, %s)
@@ -384,7 +539,7 @@ class MemoryEngine:
                     preferences = COALESCE(EXCLUDED.preferences, user_profiles.preferences),
                     life_context = COALESCE(EXCLUDED.life_context, user_profiles.life_context),
                     updated_at = EXCLUDED.updated_at
-            ''', (user_name, relation, bio, personality, preferences, life_context, timestamp))
+            ''', (canonical_name, relation, bio, personality, preferences, life_context, timestamp))
             conn.commit()
 
     def get_user_profile(self, user_name: str) -> dict:

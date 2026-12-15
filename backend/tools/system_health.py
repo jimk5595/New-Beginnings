@@ -1,5 +1,4 @@
 from pathlib import Path
-import os
 import importlib
 
 def run_system_health_check():
@@ -20,7 +19,7 @@ def run_system_health_check():
         try:
             importlib.import_module(mod)
             results["module_imports"][mod] = "ok"
-        except Exception as e:
+        except Exception:
             # Try with backend prefix
             try:
                 importlib.import_module(f"backend.{mod}")

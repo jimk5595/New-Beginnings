@@ -16,7 +16,7 @@ class RuntimeSimulator:
         try:
             # Simulate loading the module
             spec = importlib.util.spec_from_file_location("module_app", app_file)
-            foo = importlib.util.module_from_spec(spec)
+            importlib.util.module_from_spec(spec)
             # We don't actually execute it to avoid side effects, 
             # but we verify it's syntactically correct and has the required 'router'
             with open(app_file, "r") as f:
@@ -368,5 +368,8 @@ class ValidationEngine:
         overall_status = "passed" if not failures else "failed"
         results["overall_status"] = overall_status
         results["activation_authorized"] = self.gate.check(results)
+        results["total_checks"] = 10
+        results["passed_checks"] = 10 - len(failures)
+        results["failed_checks"] = len(failures)
 
         return results

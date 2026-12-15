@@ -61,11 +61,26 @@ class TaskClassifier:
             "stop the build", "stop all", "stand down", "kill it", "kill that",
             "never mind", "nevermind", "forget it", "forget that",
         ]
-        if task_lower in _stop_exact or any(task_lower == s for s in _stop_exact):
+        if task_lower in _stop_exact:
             return "conversational"
-        # Short messages (≤6 words) whose first word is a stop verb → conversational
+        
+        # Check if message starts with or contains stop intent (more robust)
         _words = task_lower.split()
-        if len(_words) <= 6 and _words[0] in ("stop", "halt", "cancel", "abort", "pause", "nevermind"):
+        _stop_verbs = ("stop", "halt", "cancel", "abort", "pause", "nevermind", "kill")
+        
+        # Short messages (≤8 words) whose first word is a stop verb → conversational
+        if len(_words) <= 8 and _words[0] in _stop_verbs:
+            return "conversational"
+        
+        # Messages that explicitly start with stop intent (even if longer)
+        _stop_prefixes = [
+            "stop ", "halt ", "cancel ", "abort ", "pause ",
+            "please stop", "please halt", "please cancel",
+            "stop the", "halt the", "cancel the", "abort the",
+            "stop building", "stop creating", "stop generating",
+            "stop all", "stop everything", "stop now",
+        ]
+        if any(task_lower.startswith(prefix) for prefix in _stop_prefixes):
             return "conversational"
 
         # 0. CONVERSATIONAL FAST-PATH — only scan the first 300 chars so long build
@@ -137,7 +152,8 @@ class TaskClassifier:
             "analyze the system", "analyze code", "analyze files", "check the code", 
             "find the problem", "report back", "tell me why", "investigate", 
             "dont make changes", "do not make changes", "just report", "can you analyze",
-            "report on the system", "system report", "check the status"
+            "report on the system", "system report", "check the status",
+            "analyze why", "report only", "just analyze", "only report"
         ]
         if any(kw in task_lower for kw in analysis_triggers) and not any(kw in task_lower[:100] for kw in ["build a ", "build the ", "create a ", "create the ", "generate a ", "generate the "]):
             return "system"
@@ -275,7 +291,7 @@ class TaskClassifier:
             config = Config()
             prompt = f"Classify this task into one category: conversational, build, expansion, patch, repair, integration, backend, frontend, system, debugging, or executive. Use 'patch' for small targeted changes to existing modules (tweak, adjust, change X in module Y). Use 'repair' when something is broken, not working, not showing, not loading, or the user says 'fix' something that exists. TASK: {task}"
             instr = "You are a high-speed intent classifier. Return ONLY the category name in lowercase. Use 'conversational' for any chat, questions, opinions, or discussion that is not a technical action. Use 'patch' for small targeted changes to existing module files. Use 'repair' when the user reports something broken, not rendering, blank, or not working in an existing module. NEVER return 'build' for a task that is about fixing something that already exists."
-            ai_res = await call_llm_async(config.GEMINI_MODEL_31_FLASH_LITE, prompt, system_instruction=instr)
+            ai_res = await call_llm_async(config.MODEL_QWEN_PLUS, prompt, system_instruction=instr)
             ai_res = ai_res.get("text", "").strip().lower()
             if ai_res in ["conversational", "build", "expansion", "patch", "repair", "integration", "backend", "frontend", "system", "debugging", "executive"]:
                 return ai_res

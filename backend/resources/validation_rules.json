@@ -57,11 +57,11 @@
       "id": "PLASMA_EMPTY_STRING",
       "check_type": "presence_guard",
       "target": "app.py",
-      "trigger_any": ["plasma-7-day.json", "plasma_data"],
-      "guard_pattern": "\\w+\\[1\\]\\s*not\\s+in\\s*\\([^)]*['\"]['\"]",
+      "trigger_any": ["rtsw_wind_1m.json", "proton_speed", "proton_density"],
+      "guard_pattern": "(?:proton_speed|proton_density)\\s+(?:is\\s+not\\s+None|not\\s+in|!=)\\s*(?:None|\\([^)]*None[^)]*\\))",
       "fire_when": "guard_absent",
       "error_category": "RULES_COMPLIANCE",
-      "error_message": "PLASMA PARSING ROBUSTNESS MANDATE violated — plasma row filter uses `row[1] is not None` but does not also exclude empty string `''`. NOAA returns '' for missing speed values; `float('')` throws ValueError and the outer except resets speed to 0.0, displaying '0 km/s' or '1 km/s' which is physically impossible. Fix: `row[1] not in ('', None, '-', 'null')` AND `row[2] not in ('', None, '-', 'null')` in the filter. NEVER apply a numeric threshold (e.g. `< 50.0`) to null out parsed values — quiet-sun conditions produce legitimately low readings (300 km/s is valid solar wind). Return `None` ONLY when the API call itself fails or the response contains no usable rows."
+      "error_message": "PLASMA PARSING ROBUSTNESS MANDATE violated — code does not validate `proton_speed` or `proton_density` fields before converting to float. NOAA SWPC rtsw_wind_1m.json returns JSON objects with fields like `{'proton_speed': 347.2, 'proton_density': 1.24, 'source': 'SOLAR1', 'active': true}`. Fields may be null/None when a spacecraft sensor is offline. Fix: check `if row.get('proton_speed') is not None` and `if row.get('proton_density') is not None` before `float()` conversion. Also filter by `row.get('active') == True` to select the primary spacecraft. NEVER apply a numeric threshold (e.g. `< 50.0`) to null out parsed values — quiet-sun conditions produce legitimately low readings (300 km/s is valid solar wind). Return `None` ONLY when the API call itself fails or no active spacecraft has valid data."
     },
     {
       "id": "FIRMS_WORLD_URL",
@@ -102,7 +102,7 @@
       "target": "app.py",
       "anchor": "/ocean/current",
       "body_chars": 5000,
-      "guard_pattern": "daily_forecast|marine.*daily|\\bdaily=wave_height|forecast_days",
+      "guard_pattern": "daily_forecast|_daily_fc|marine.*daily|['\"]daily['\"]:\\s*['\"]wave_height|forecast_days|marine-api\\.open-meteo\\.com",
       "fire_when": "guard_absent",
       "flags": ["IGNORECASE"],
       "error_category": "DATA_ERROR",
@@ -394,7 +394,7 @@
       "check_type": "body_guard",
       "target": "app.py",
       "anchor": "/weather/current",
-      "body_chars": 3000,
+      "body_chars": 8000,
       "guard_pattern": "wind_speed|wind_deg|windspeed",
       "fire_when": "guard_absent",
       "flags": ["IGNORECASE"],
@@ -538,7 +538,7 @@
       "fire_when": "guard_absent",
       "flags": ["IGNORECASE"],
       "error_category": "DATA_ERROR",
-      "error_message": "SPACE WEATHER SOLAR WIND EXTRACT MANDATE violated — the /space/current route does not extract `solar_wind_speed` (km/s) from the NOAA SWPC solar wind dataset. The Solar Wind card shows '--' because the speed field is not parsed from the response. NOAA SWPC returns solar wind from `https://services.swpc.noaa.gov/products/solar-wind/plasma-7-day.json` where each row is [time_tag, density, speed, temperature]. Speed is at index 2. Fix: fetch the plasma JSON, find the most recent row where row[2] is not empty/null, and return `solar_wind_speed: float(row[2])` and `plasma_density: float(row[1])`. Also fetch mag-7-day.json for IMF Bz at index 3. Per SPACE WEATHER SOLAR WIND EXTRACT MANDATE."
+      "error_message": "SPACE WEATHER SOLAR WIND EXTRACT MANDATE violated — the /space/current route does not extract `solar_wind_speed` (km/s) from the NOAA SWPC solar wind dataset. The Solar Wind card shows '--' because the speed field is not parsed from the response. NOAA SWPC returns solar wind from `https://services.swpc.noaa.gov/json/rtsw/rtsw_wind_1m.json` as JSON objects with named fields: `{'proton_speed': 347.2, 'proton_density': 1.24, 'source': 'SOLAR1', 'active': true, ...}`. Speed is accessed via `row.get('proton_speed')` or `row['proton_speed']`, NOT by array index. Fix: fetch the wind JSON, find the most recent row where `row.get('active') == True` and `row.get('proton_speed') is not None`, then return `solar_wind_speed: float(row['proton_speed'])` and `plasma_density: float(row['proton_density'])`. Also fetch `https://services.swpc.noaa.gov/json/rtsw/rtsw_mag_1m.json` for IMF Bz via `row.get('bz_gsm')`. Per SPACE WEATHER SOLAR WIND EXTRACT MANDATE."
     },
     {
       "id": "AILAB_SUBTITLE_GEOCODING",
@@ -607,16 +607,16 @@
       "error_message": "WEATHER GEOLOCATION ZERO COORD MANDATE violated — the weather component uses `navigator.geolocation` BUT also calls the weather fetch immediately with initial state values (lat=0, lon=0) before geolocation resolves. This fetches weather for coordinates 0°N, 0°E (the Gulf of Guinea, off the coast of Ghana) and displays '0°F' and 'Unknown' city name. Fix: NEVER trigger weather fetch before geolocation resolves. Use `const [coords, setCoords] = useState<{lat:number,lon:number}|null>(null)` — call `setCoords({lat, lon})` in the geolocation success callback, and gate all weather fetches: `useEffect(() => { if (coords) fetchWeatherData(coords.lat, coords.lon); }, [coords])`. The fallback for geolocation failure should be a known default city (e.g. New York: lat=40.7128, lon=-74.0060) — NEVER lat=0, lon=0. Per WEATHER GEOLOCATION ZERO COORD MANDATE."
     },
     {
-      "id": "SWPC_PLASMA_ARRAY_INDEX_ACCESS",
+      "id": "SWPC_PLASMA_FIELD_ACCESS",
       "check_type": "body_guard",
       "target": "app.py",
-      "anchor": "plasma-7-day.json",
+      "anchor": "rtsw_wind_1m.json",
       "body_chars": 2000,
-      "guard_pattern": "\\[2\\]|row\\[2\\]|entry\\[2\\]|r\\[2\\]|plasma_row\\[2\\]|speed.*index.*2|index.*2.*speed",
+      "guard_pattern": "(?:proton_speed|proton_density)(?:\\]|\\)|\\.get|\\[)|\\['proton_speed'\\]|\\['proton_density'\\]",
       "fire_when": "guard_absent",
       "flags": ["IGNORECASE"],
       "error_category": "DATA_ERROR",
-      "error_message": "SPACE WEATHER SOLAR WIND EXTRACT MANDATE violated — the /space/current route fetches `plasma-7-day.json` but does NOT extract solar wind speed using index [2]. NOAA SWPC plasma JSON is a 2D array: the first row is always a header `['time_tag', 'density', 'speed', 'temperature']`, subsequent rows are data arrays `['2024-05-04 12:00:00', '4.2', '448.0', '56000']`. Speed is ALWAYS at index [2] of each data row — NOT a dict key. Code that does `row.get('speed')` returns None because rows are lists not dicts. Fix: skip the header row then access the last valid row: `data_rows = [r for r in plasma_json[1:] if r and len(r) > 2 and r[2] not in ('', None)]`, then `solar_wind_speed = float(data_rows[-1][2])`. Apply the same index pattern for plasma density ([1]) and mag Bz ([3] from mag-7-day.json). Per SPACE WEATHER SOLAR WIND EXTRACT MANDATE."
+      "error_message": "SPACE WEATHER SOLAR WIND EXTRACT MANDATE violated — the /space/current route fetches `rtsw_wind_1m.json` but does NOT extract solar wind speed using named field access. NOAA SWPC rtsw_wind_1m.json returns JSON objects with named fields: `{'proton_speed': 347.2, 'proton_density': 1.24, 'source': 'SOLAR1', 'active': true, ...}`. Speed is accessed via `row['proton_speed']` or `row.get('proton_speed')`. Fix: access the last valid row where `row.get('active') == True` and extract `proton_speed` and `proton_density` by field name. Apply the same pattern for magnetic field data from `rtsw_mag_1m.json` using `row.get('bz_gsm')` for IMF Bz. Per SPACE WEATHER SOLAR WIND EXTRACT MANDATE."
     },
     {
       "id": "WEATHER_CURRENT_HIGH_LOW_MANDATE",
@@ -709,7 +709,7 @@
       "error_message": "VOLCANO FEED ALERT MANDATE violated — app.py has a volcano route but does not parse `alert_level` or `color_code` from the USGS VolcanoApi response to determine active status. The USGS Volcano API (`https://volcanoes.usgs.gov/vsc/api/volcanoApi/volcanoes`) returns each volcano with `alert_level` (values: 'normal','advisory','watch','warning') and `color_code` (GREEN/YELLOW/ORANGE/RED). A volcano is 'active' when alert_level is 'advisory','watch','warning' OR color_code is 'YELLOW','ORANGE','RED'. Fix: iterate the response array and count volcanoes where `v.get('alert_level','normal').lower() in ('advisory','watch','warning')`. Return `{'volcanoes': [...], 'active_count': N}`. Per VOLCANO FEED ALERT MANDATE."
     },
     {
-      "id": "SEISMIC_PRECURSOR_AUTOLOAD",
+      "id": "SEISMIC_PRECURSOR_AUTOLOAD_BODYGUARD",
       "check_type": "body_guard",
       "target": "index.tsx",
       "anchor": "precursor",

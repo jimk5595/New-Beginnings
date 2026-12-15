@@ -1,6 +1,5 @@
 from fastapi import APIRouter, Body, BackgroundTasks, HTTPException
 from fastapi.responses import StreamingResponse
-import os
 import asyncio
 import json
 from core.orchestrator import unified_orchestrator
@@ -54,6 +53,9 @@ async def poll_notifications(session_id: str = "default"):
 @router.get("/stream")
 async def stream_notifications(session_id: str = "default"):
     """SSE endpoint — holds one persistent connection and pushes events when background tasks complete."""
+    # Register this session as actively listening
+    unified_orchestrator._active_sse_sessions.add(session_id)
+    
     async def event_generator():
         try:
             while True:
@@ -63,9 +65,17 @@ async def stream_notifications(session_id: str = "default"):
                         yield f"data: {json.dumps(msg)}\n\n"
                 else:
                     yield ": heartbeat\n\n"
-                await asyncio.sleep(2)
-        except asyncio.CancelledError:
-            pass
+                try:
+                    await asyncio.sleep(2)
+                except asyncio.CancelledError:
+                    return
+        except (asyncio.CancelledError, GeneratorExit):
+            return
+        except Exception:
+            return
+        finally:
+            # Unregister when connection closes
+            unified_orchestrator._active_sse_sessions.discard(session_id)
 
     return StreamingResponse(
         event_generator(),

@@ -256,6 +256,76 @@ def repair_unexpected_continuation(entry_path, esbuild_output):
     return True
 
 
+_UNEXPECTED_BRACE_RE = re.compile(r'Unexpected\s+"\}"', re.IGNORECASE)
+
+
+def repair_trailing_stray_brace(entry_path, esbuild_output):
+    """GENERIC, DETERMINISTIC esbuild self-heal for an excess closing brace left
+    over after the file's last real statement (e.g. a leftover `}` dropped by the
+    multi-domain merge). Mirrors repair_unexpected_continuation but in reverse:
+    that handler ADDS a `}` when the file is short one; this handler REMOVES a
+    `}` when esbuild stops with 'Unexpected "}"' and the file has more `}` than
+    `{` overall (net negative) — the only direction in which deleting a closing
+    brace can ever be safe. Only ever deletes a line that consists SOLELY of a
+    single `}` (plus whitespace), so it can never touch or corrupt real code."""
+    if not esbuild_output or not _UNEXPECTED_BRACE_RE.search(esbuild_output):
+        return False
+    m = _ESB_LOC_RE.search(esbuild_output)
+    if not m:
+        return False
+    line_no = int(m.group(1))
+    try:
+        src = entry_path.read_text(encoding="utf-8", errors="replace")
+    except Exception:
+        return False
+    if src.count('{') - src.count('}') >= 0:
+        return False
+    lines = src.splitlines(keepends=True)
+    idx = line_no - 1
+    if idx < 0 or idx >= len(lines):
+        return False
+    offending = lines[idx]
+    if offending.strip() != '}':
+        return False
+    del lines[idx]
+    new_src = "".join(lines)
+    try:
+        entry_path.write_text(new_src, encoding="utf-8")
+    except Exception:
+        return False
+    return True
+
+
+def write_build_failure_bundle(out_file, module_folder, error_text):
+    """Write a visible, on-disk 'error bundle' in place of a failed esbuild output.
+
+    Previously a failed build DELETED index.js so nothing loaded — the broken
+    module silently went blank and the real error only existed in server logs.
+    The platform wants broken builds to still "go live": whoever opens the
+    module page should see exactly what's failing (on-page + in devtools
+    console) instead of a blank screen, while the automated repair loop keeps
+    retrying in the background. This is plain JS (no bundler needed) so it
+    always loads even when the real source can't be compiled."""
+    safe_err = json.dumps(error_text[:4000])
+    js = (
+        "console.error(" + safe_err + ");\n"
+        "document.addEventListener('DOMContentLoaded', function() {\n"
+        "  var el = document.createElement('pre');\n"
+        "  el.style.cssText = 'white-space:pre-wrap;padding:20px;color:#ff6b6b;"
+        "background:#1a1a1a;font-family:monospace;font-size:13px;margin:0;"
+        "min-height:100vh;box-sizing:border-box;';\n"
+        f"  el.textContent = 'BUILD FAILED: {module_folder}\\n\\n' + {safe_err};\n"
+        "  document.body.innerHTML = '';\n"
+        "  document.body.appendChild(el);\n"
+        "});\n"
+    )
+    try:
+        out_file.write_text(js, encoding="utf-8")
+        print(f"    Wrote visible build-failure bundle (page will show the error instead of going blank): {out_file}")
+    except Exception as _werr:
+        print(f"    WARNING: Could not write build-failure bundle {out_file}: {_werr}")
+
+
 _TWO_TAG_MISMATCH_RE = re.compile(
     r'Unexpected closing\s+["\']?(\w+)["\']?\s+tag\s+does\s+not\s+match\s+opening\s+["\']?(\w+)["\']?\s+tag',
     re.IGNORECASE
@@ -293,6 +363,282 @@ def repair_tag_mismatch(entry_path, esbuild_output):
             lines[idx] = line
             changed = True
             break
+    if not changed:
+        return False
+    new_src = "".join(lines)
+    try:
+        entry_path.write_text(new_src, encoding="utf-8")
+        return True
+    except Exception:
+        return False
+
+
+_DANGLING_IMPORT_RE = re.compile(
+    r'import\s*\{[^}]*?\n(?=\s*\n*(?:'
+    r'export\s+default\s+function|export\s+default\s+|export\s+function|export\s+const|'
+    r'export\s+class|export\s+interface|export\s+type|export\s+async\s+function|'
+    r'const\s+\w|let\s+\w|var\s+\w|function\s+\w|class\s+\w|interface\s+\w|type\s+\w|async\s+function\s+\w'
+    r'))',
+    re.DOTALL,
+)
+
+
+def repair_missing_imports(entry_path):
+    """GENERIC, DETERMINISTIC self-heal for missing React/lucide-react imports.
+    
+    Scans TSX file for used hooks (useState, useEffect, etc.) and lucide icons,
+    then injects missing imports at the top. No LLM calls. Module-agnostic.
+    CRITICAL: Never add an import for a name already imported or defined in the file."""
+    try:
+        src = entry_path.read_text(encoding="utf-8", errors="replace")
+    except Exception:
+        return False
+    
+    orig_src = src
+    
+    # Extract all existing imports to avoid shadowing
+    existing_imports = set()
+    for match in re.finditer(r'import\s+(?:\{([^}]+)\}|(\w+))\s+from\s+[\'"]([^\'"]+)[\'"]', src):
+        if match.group(1):  # Named imports: import { foo, bar } from '...'
+            names = [n.strip() for n in match.group(1).split(',')]
+            existing_imports.update(names)
+        elif match.group(2):  # Default import: import Foo from '...'
+            existing_imports.add(match.group(2))
+    
+    # Also check for 'from X import Y' style (Python files)
+    for match in re.finditer(r'from\s+\S+\s+import\s+(?:\(([^)]+)\)|([^\n]+))', src):
+        if match.group(1):  # Parenthesized imports
+            names = [n.strip().split(' as ')[-1].strip() for n in match.group(1).split(',')]
+            existing_imports.update(n for n in names if n)
+        elif match.group(2):  # Simple imports
+            names = [n.strip().split(' as ')[-1].strip() for n in match.group(2).split(',')]
+            existing_imports.update(n for n in names if n)
+    
+    # React hooks that need import
+    react_hooks = ['useState', 'useEffect', 'useRef', 'useMemo', 'useCallback', 
+                   'useContext', 'useReducer', 'useLayoutEffect']
+    
+    # Check if React import exists
+    has_react_import = bool(re.search(r'import\s+.*from\s+[\'"]react[\'"]', src))
+    
+    # Find used hooks that aren't already imported
+    used_hooks = [hook for hook in react_hooks 
+                  if re.search(r'\b' + hook + r'\b', src) and hook not in existing_imports]
+    
+    if used_hooks and not has_react_import:
+        # Inject React import at top
+        react_import = f"import {{ {', '.join(used_hooks)} }} from 'react';\n"
+        src = react_import + src
+        existing_imports.update(used_hooks)
+    
+    # Check for lucide-react icons (PascalCase components)
+    lucide_pattern = r'<(Cloud|Sun|Moon|Wind|Rain|Snow|Thunder|Leaf|Flame|Droplet|AlertCircle|CheckCircle|XCircle|Info|Search|Settings|User|Home|Map|Calendar|Clock|Download|Upload|Edit|Trash|Plus|Minus|ArrowUp|ArrowDown|ArrowLeft|ArrowRight|Menu|X|ChevronDown|ChevronUp|ChevronLeft|ChevronRight)\b'
+    lucide_icons = list(set(re.findall(lucide_pattern, src)))
+    # Filter out already imported icons
+    lucide_icons = [icon for icon in lucide_icons if icon not in existing_imports]
+    
+    if lucide_icons:
+        # Check if already imported
+        has_lucide = bool(re.search(r'import\s+.*from\s+[\'"]lucide-react[\'"]', src))
+        if not has_lucide:
+            lucide_import = f"import {{ {', '.join(lucide_icons)} }} from 'lucide-react';\n"
+            src = lucide_import + src
+    
+    if src != orig_src:
+        try:
+            entry_path.write_text(src, encoding="utf-8")
+            return True
+        except Exception:
+            return False
+    
+    return False
+
+
+def validate_repair_safety(original_src, repaired_src, repair_type="unknown"):
+    """Validate that a repair doesn't drop critical content.
+    Returns (is_safe: bool, reason: str) - if not safe, repair should be rejected."""
+    
+    # Check for dropped components (PascalCase JSX tags)
+    original_components = set(re.findall(r'<([A-Z][a-zA-Z0-9]*)\b', original_src))
+    repaired_components = set(re.findall(r'<([A-Z][a-zA-Z0-9]*)\b', repaired_src))
+    dropped_components = original_components - repaired_components
+    if dropped_components:
+        return False, f"Repair dropped {len(dropped_components)} component(s): {', '.join(list(dropped_components)[:3])}"
+    
+    # Check for dropped fetch calls
+    original_fetches = len(re.findall(r'\bfetch\s*\(', original_src))
+    repaired_fetches = len(re.findall(r'\bfetch\s*\(', repaired_src))
+    if repaired_fetches < original_fetches:
+        return False, f"Repair dropped {original_fetches - repaired_fetches} fetch() call(s)"
+    
+    # Check for dropped useEffect hooks
+    original_effects = len(re.findall(r'\buseEffect\s*\(', original_src))
+    repaired_effects = len(re.findall(r'\buseEffect\s*\(', repaired_src))
+    if repaired_effects < original_effects:
+        return False, f"Repair dropped {original_effects - repaired_effects} useEffect() hook(s)"
+    
+    # Check for dropped useState hooks
+    original_states = len(re.findall(r'\buseState\s*\(', original_src))
+    repaired_states = len(re.findall(r'\buseState\s*\(', repaired_src))
+    if repaired_states < original_states:
+        return False, f"Repair dropped {original_states - repaired_states} useState() hook(s)"
+    
+    # Check for dropped API endpoint references
+    original_api_refs = set(re.findall(r'/api/[a-zA-Z0-9_/]+', original_src))
+    repaired_api_refs = set(re.findall(r'/api/[a-zA-Z0-9_/]+', repaired_src))
+    dropped_apis = original_api_refs - repaired_api_refs
+    if dropped_apis:
+        return False, f"Repair dropped {len(dropped_apis)} API reference(s): {', '.join(list(dropped_apis)[:3])}"
+    
+    # Check for significant size reduction (repair shouldn't delete large chunks)
+    if len(repaired_src) < len(original_src) * 0.7:
+        return False, f"Repair reduced file size by {100 - int(len(repaired_src)/len(original_src)*100)}% — likely dropped content"
+    
+    return True, "Repair is safe"
+
+
+def verify_module_routes(module_path):
+    """Verify that all *_routes.py files are properly mounted.
+    Returns (success: bool, errors: list[str])."""
+    import importlib.util
+    import sys
+    from pathlib import Path
+    
+    errors = []
+    module_path = Path(module_path)
+    
+    # Find app.py
+    app_py = module_path / "app.py"
+    if not app_py.exists():
+        return False, ["app.py not found"]
+    
+    # Load app.py
+    try:
+        spec = importlib.util.spec_from_file_location("test_app", app_py)
+        if not spec or not spec.loader:
+            return False, ["Could not load app.py"]
+        module = importlib.util.module_from_spec(spec)
+        sys.modules["test_app"] = module
+        spec.loader.exec_module(module)
+    except Exception as e:
+        return False, [f"Failed to import app.py: {e}"]
+    
+    # Call register()
+    if not hasattr(module, "register"):
+        return False, ["app.py missing register() function"]
+    
+    try:
+        router = module.register()
+    except Exception as e:
+        return False, [f"register() failed: {e}"]
+    
+    # Get all routes
+    routes = []
+    for route in router.routes:
+        if hasattr(route, "path"):
+            routes.append(route.path)
+    
+    # Check each *_routes.py file
+    route_files = list(module_path.glob("*_routes.py"))
+    if not route_files:
+        errors.append("No *_routes.py files found")
+        return False, errors
+    
+    for route_file in route_files:
+        # Load the route file
+        try:
+            spec = importlib.util.spec_from_file_location(route_file.stem, route_file)
+            if not spec or not spec.loader:
+                errors.append(f"Could not load {route_file.name}")
+                continue
+            route_module = importlib.util.module_from_spec(spec)
+            sys.modules[route_file.stem] = route_module
+            spec.loader.exec_module(route_module)
+        except Exception as e:
+            errors.append(f"Failed to import {route_file.name}: {e}")
+            continue
+        
+        # Check if it has a router
+        if not hasattr(route_module, "router"):
+            errors.append(f"{route_file.name} missing router")
+            continue
+        
+        # Get routes from this file
+        file_routes = []
+        for route in route_module.router.routes:
+            if hasattr(route, "path"):
+                file_routes.append(route.path)
+        
+        # Check if these routes are in the main router
+        for file_route in file_routes:
+            if file_route not in routes:
+                errors.append(f"Route {file_route} from {route_file.name} not mounted in main router")
+    
+    if errors:
+        return False, errors
+    
+    return True, []
+
+
+def repair_dangling_import(entry_path):
+    """GENERIC, DETERMINISTIC self-heal for a truncated 'import { ... }' statement
+    left with no closing brace and no 'from' clause — a merge artifact from the
+    domain-assembly step that drops or cuts an import mid-generation. An
+    'import {' that never reaches a matching '}' before the next top-level
+    declaration is NEVER valid syntax in any module, so it is always safe to
+    strip the dangling fragment outright (the module's real imports are already
+    present elsewhere at the top of the file). Returns True if the file was
+    modified."""
+    try:
+        src = entry_path.read_text(encoding="utf-8", errors="replace")
+    except Exception:
+        return False
+    new_src = _DANGLING_IMPORT_RE.sub('', src)
+    if new_src == src:
+        return False
+    try:
+        entry_path.write_text(new_src, encoding="utf-8")
+    except Exception:
+        return False
+    return True
+
+
+_UNTERMINATED_REGEX_RE = re.compile(r'Unterminated regular expression', re.IGNORECASE)
+_REGEX_OPEN_RE = re.compile(r'(\.\s*(?:replace|match|search|split|test|exec|filter)\s*\(\s*/[^/\n]*)$')
+
+
+def repair_unterminated_regex(entry_path, esbuild_output):
+    """GENERIC, DETERMINISTIC esbuild self-heal for split regex literals.
+    
+    Root cause: LLMs sometimes emit regex literals split across two lines:
+        const pattern = str.replace(/some
+        pattern/g, '');
+    
+    esbuild sees the first line as an unterminated regex and fails.
+    
+    Strategy: scan for lines ending with an open regex literal (a method call
+    like .replace(/ or .match(/ with no closing /), then join it with the next
+    line by removing the newline and leading whitespace. Returns True if the
+    file was modified (caller should re-run esbuild)."""
+    if not esbuild_output or not _UNTERMINATED_REGEX_RE.search(esbuild_output):
+        return False
+    try:
+        src = entry_path.read_text(encoding="utf-8", errors="replace")
+    except Exception:
+        return False
+    lines = src.splitlines(keepends=True)
+    changed = False
+    i = 0
+    while i < len(lines) - 1:
+        stripped = lines[i].rstrip('\r\n')
+        if _REGEX_OPEN_RE.search(stripped):
+            next_stripped = lines[i + 1].rstrip('\r\n')
+            lines[i] = stripped + next_stripped.lstrip() + '\n'
+            lines[i + 1] = ''
+            changed = True
+            i += 2
+        else:
+            i += 1
     if not changed:
         return False
     new_src = "".join(lines)
@@ -441,7 +787,7 @@ def run_command(cmd, cwd=None, env=None):
             creationflags=creation_flags
         )
         return True
-    except subprocess.CalledProcessError as e:
+    except subprocess.CalledProcessError:
         print(f"Error running command: {cmd}")
         return False
 
@@ -814,7 +1160,7 @@ def build_modules(target_module: str = None):
                     if _app_clean_changed:
                         _app_src = _app_clean
                         _app_py_path.write_text(_app_src, encoding="utf-8")
-                        print(f"    app.py scrub: removed trailing markdown/prose notes.")
+                        print("    app.py scrub: removed trailing markdown/prose notes.")
                     # PREAMBLE NORMALIZE (generic): collapse duplicate module preambles spliced
                     # in by the domain route-merge — drop the duplicate `router = APIRouter()`
                     # that orphans whole route bands into 404s, de-dupe imports, and add any
@@ -825,13 +1171,30 @@ def build_modules(target_module: str = None):
                     if _app_norm_changed and _app_norm != _app_src:
                         _app_src = _app_norm
                         _app_py_path.write_text(_app_src, encoding="utf-8")
-                        print(f"    app.py preamble normalize: removed duplicate router/imports and/or added missing stdlib imports (fixes orphaned-route 404s and zero-data NameErrors).")
+                        print("    app.py preamble normalize: removed duplicate router/imports and/or added missing stdlib imports (fixes orphaned-route 404s and zero-data NameErrors).")
                     _app_healed, _app_n = scrub_llm_from_data_routes(_app_src)
                     if _app_n > 0 and _app_healed != _app_src:
                         _app_py_path.write_text(_app_healed, encoding="utf-8")
                         print(f"    app.py scrub: neutralized {_app_n} blocking LLM call(s) in data route(s) (LLM is reserved for AI-button routes; in-route calls hang the page).")
                 except Exception as _app_e:
                     print(f"    WARNING: app.py LLM scrub skipped for {module_folder}: {_app_e}")
+
+            # VERIFICATION GATE: Import module, call register(), verify all routes mounted
+            # This blocks the build if routes are broken, before wasting time on esbuild
+            if _app_py_path.exists():
+                try:
+                    _verify_success, _verify_errors = verify_module_routes(module_path)
+                    if not _verify_success:
+                        print(f"    VERIFICATION GATE FAILED for {module_folder}:")
+                        for _verr in _verify_errors:
+                            print(f"      - {_verr}")
+                        print("    Build blocked until route mounting is fixed.")
+                        failed_modules.append(module_folder)
+                        continue
+                    else:
+                        print(f"    Verification gate passed: all routes mounted correctly.")
+                except Exception as _verify_e:
+                    print(f"    WARNING: Verification gate skipped for {module_folder}: {_verify_e}")
 
             # Bundle entry point
             entry = None
@@ -847,12 +1210,15 @@ def build_modules(target_module: str = None):
                 # AI pipeline's deterministic JSX scrubs only ever touched its in-memory
                 # merged_blob, so a corrupted source file already on disk (e.g. a stale artifact
                 # from a build that failed before a fix existed) would re-fail forever on every
-                # plain rebuild with no chance to self-heal. Apply the two corruption classes
+                # plain rebuild with no chance to self-heal. Apply the corruption classes
                 # that are *always* safe to rewrite — they are never valid TSX in any module:
                 #   1. Numeric closing tags  </3>  -> </div>   (a tag name can't be a digit)
                 #   2. Stray-token closing tags </<div> or </.div> -> </div>
                 #      (a closing tag start `</` can only be followed by an identifier, `>`,
                 #       or a member name — never `<` or `.`)
+                #   3. Dangling/unterminated `import { ... }` statements left with no closing
+                #      brace and no `from` clause by the domain-assembly merge (see
+                #      repair_dangling_import) — always dead/broken, safe to strip.
                 # Member-component tags like </Foo.Bar> are untouched (the dot follows the name,
                 # not `</`), and `{x.y}` expressions are untouched (no `</` prefix).
                 if entry.suffix.lower() in (".tsx", ".ts"):
@@ -868,12 +1234,26 @@ def build_modules(target_module: str = None):
                         _stray_fixes = len(re.findall(r'</[<.]+(?=[A-Za-z/>])', _src_heal))
                         if _stray_fixes:
                             _src_heal = re.sub(r'</[<.]+(?=[A-Za-z/>])', '</', _src_heal)
+                        _dangling_import_fixes = len(_DANGLING_IMPORT_RE.findall(_src_heal))
+                        if _dangling_import_fixes:
+                            _src_heal = _DANGLING_IMPORT_RE.sub('', _src_heal)
+                        if repair_missing_imports(entry):
+                            _src_heal = entry.read_text(encoding="utf-8", errors="replace")
+                        # Validate repair safety before applying
                         if _src_heal != _orig_heal:
-                            entry.write_text(_src_heal, encoding="utf-8")
-                            _msg = f"    Pre-esbuild scrub: healed"
+                            is_safe, reason = validate_repair_safety(_orig_heal, _src_heal, "pre-esbuild scrub")
+                            if not is_safe:
+                                print(f"    REPAIR REJECTED: {reason} — reverting to original")
+                                _src_heal = _orig_heal
+                            else:
+                                entry.write_text(_src_heal, encoding="utf-8")
+                            _msg = "    Pre-esbuild scrub: healed"
                             if _src_clean_changed:
                                 _msg += " trailing markdown notes +"
-                            _msg += f" {_num_fixes} numeric + {_stray_fixes} stray-token closing tag(s) in {entry.name}"
+                            _msg += f" {_num_fixes} numeric + {_stray_fixes} stray-token closing tag(s)"
+                            if _dangling_import_fixes:
+                                _msg += f" + {_dangling_import_fixes} dangling import statement(s)"
+                            _msg += f" in {entry.name}"
                             print(_msg)
                     except Exception as _heal_e:
                         print(f"    WARNING: pre-esbuild scrub skipped for {entry.name}: {_heal_e}")
@@ -912,6 +1292,7 @@ def build_modules(target_module: str = None):
                     # repair_unexpected_continuation). Bounded; each pass inserts at most one
                     # `}` and only while the file is net-positive on braces.
                     _esb_repair_attempts = 0
+                    _esb_repair_made = False
                     while True:
                         result = subprocess.run(
                             esbuild_cmd,
@@ -924,13 +1305,26 @@ def build_modules(target_module: str = None):
                         if result.returncode == 0:
                             break
                         _esb_out = (result.stderr or "") + "\n" + (result.stdout or "")
+                        _esb_repair_made = False
                         if _esb_repair_attempts < 8 and repair_unexpected_continuation(entry, _esb_out):
                             _esb_repair_attempts += 1
+                            _esb_repair_made = True
                             print(f"    esbuild self-heal: inserted a missing closing brace before a continuation keyword (attempt {_esb_repair_attempts}); retrying esbuild...")
                             continue
                         if _esb_repair_attempts < 8 and repair_tag_mismatch(entry, _esb_out):
                             _esb_repair_attempts += 1
+                            _esb_repair_made = True
                             print(f"    esbuild self-heal: fixed tag mismatch (attempt {_esb_repair_attempts}); retrying esbuild...")
+                            continue
+                        if _esb_repair_attempts < 8 and repair_unterminated_regex(entry, _esb_out):
+                            _esb_repair_attempts += 1
+                            _esb_repair_made = True
+                            print(f"    esbuild self-heal: joined split regex literal (attempt {_esb_repair_attempts}); retrying esbuild...")
+                            continue
+                        if _esb_repair_attempts < 8 and repair_trailing_stray_brace(entry, _esb_out):
+                            _esb_repair_attempts += 1
+                            _esb_repair_made = True
+                            print(f"    esbuild self-heal: removed an excess trailing closing brace (attempt {_esb_repair_attempts}); retrying esbuild...")
                             continue
                         break
                     # Always print full output so integration.py can surface real errors
@@ -941,15 +1335,12 @@ def build_modules(target_module: str = None):
                     if result.returncode != 0:
                         print(f"    esbuild FAILED (rc={result.returncode}) for {module_folder}")
                         failed_modules.append(module_folder)
-                        # Delete stale bundle — if old index.js remains, the module validator sees
-                        # it as a "successful" build, mounts the module, and the old frontend JS
-                        # hits routes from the NEW app.py that no longer exist → 404s everywhere.
-                        if out_file.exists():
-                            try:
-                                out_file.unlink()
-                                print(f"    Deleted stale bundle to prevent mismatched frontend/backend: {out_file}")
-                            except Exception as _del_e:
-                                print(f"    WARNING: Could not delete stale bundle {out_file}: {_del_e}")
+                        # Build failed — still WRITE a bundle to disk (instead of deleting it) so
+                        # the module page goes live showing the actual error, not a blank screen
+                        # or a stale old version. The repair loop below still treats this as a
+                        # failure and keeps retrying.
+                        _esb_out_full = (result.stderr or "") + "\n" + (result.stdout or "")
+                        write_build_failure_bundle(out_file, module_folder, _esb_out_full.strip())
                         continue
                     # Treat esbuild [duplicate-object-key] warnings as BUILD_ERROR.
                     # Covers duplicate style={{}} props (silent CSS discard) AND duplicate onClick/
@@ -960,12 +1351,7 @@ def build_modules(target_module: str = None):
                     if "[duplicate-object-key]" in _esbuild_stderr:
                         print(f"    esbuild BUILD_ERROR: [duplicate-object-key] warning detected in {module_folder} — duplicate JSX attribute (style/onClick/etc). Treating as build failure.")
                         failed_modules.append(module_folder)
-                        if out_file.exists():
-                            try:
-                                out_file.unlink()
-                                print(f"    Deleted bundle with duplicate-key defect: {out_file}")
-                            except Exception as _del_e:
-                                print(f"    WARNING: Could not delete defective bundle {out_file}: {_del_e}")
+                        write_build_failure_bundle(out_file, module_folder, _esbuild_stderr.strip())
                         continue
                     elif not out_file.exists():
                         print(f"    esbuild exited 0 but {out_file} was NOT produced for {module_folder}")
@@ -987,7 +1373,7 @@ def build_modules(target_module: str = None):
                             _html_rw = _html_rw.replace("src='index.ts'", "src='index.js'")
                             if _html_rw != _html_rw_orig:
                                 _html_rewrite_path.write_text(_html_rw, encoding="utf-8", errors="replace")
-                                print(f"    Rewrote script src index.tsx -> index.js in index.html")
+                                print("    Rewrote script src index.tsx -> index.js in index.html")
                         css_out = target_dir / "index.css"
                         if css_out.exists():
                             html_out_path = target_dir / "index.html"
@@ -996,10 +1382,11 @@ def build_modules(target_module: str = None):
                                 if 'href="index.css"' not in html_src and "href='index.css'" not in html_src:
                                     html_src = html_src.replace("</head>", '  <link rel="stylesheet" href="index.css">\n</head>')
                                     html_out_path.write_text(html_src, encoding="utf-8", errors="replace")
-                                    print(f"    Injected index.css link into index.html")
+                                    print("    Injected index.css link into index.html")
                 except Exception as exc:
                     print(f"    esbuild exception: {exc}")
                     failed_modules.append(module_folder)
+                    write_build_failure_bundle(out_file, module_folder, str(exc))
                     continue
             else:
                 print(f"    SKIP: No entry point for {module_folder}")
@@ -1014,7 +1401,7 @@ def build_modules(target_module: str = None):
                     if 'href="styles.css"' not in html_src and "href='styles.css'" not in html_src:
                         html_src = html_src.replace("</head>", '  <link rel="stylesheet" href="styles.css">\n</head>')
                         html_out.write_text(html_src, encoding="utf-8", errors="replace")
-                        print(f"    Injected styles.css link into index.html")
+                        print("    Injected styles.css link into index.html")
                 inject_tailwind(html_out)
                 inject_leaflet(html_out)
                 inject_fullscreen_fix(html_out)

@@ -4,6 +4,7 @@ import asyncio
 import os
 import time
 import re
+import re as _re
 from pathlib import Path
 from typing import List, Dict, Tuple
 from persona_logger import narrate
@@ -681,6 +682,20 @@ class RepairOrchestrator:
                     # Default to first domain route file if can't determine
                     return domain_route_files[0].name
                 return "app.py"
+            elif any(s in t for s in _fe_signals):
+                # SPLIT ARCHITECTURE: Check if module uses domain view files
+                # If *View.tsx files exist, frontend errors should target those, not index.tsx
+                module_dir = self.backend_dir / "modules" / target
+                domain_view_files = list(module_dir.glob("*View.tsx"))
+                if domain_view_files:
+                    # Try to determine which view file has the error
+                    # Look for component names in error text
+                    for view_file in domain_view_files:
+                        view_name = view_file.stem.replace("View", "")
+                        if view_name.lower() in t:
+                            return view_file.name
+                    # Default to first view file if can't determine
+                    return domain_view_files[0].name
             return default
 
         items = []
@@ -689,10 +704,18 @@ class RepairOrchestrator:
             # never index.tsx (esbuild doesn't touch Python).
             items.append({"category": "build_py", "file": "app.py", "text": err})
         for err in diagnostic.get("build_errors", []):
-            # esbuild only ever compiles the frontend entry point — build errors are
-            # always in index.tsx, never app.py. Forcing this (instead of the fe/be
-            # heuristic) avoids misrouting a build error to the wrong file.
-            items.append({"category": "build", "file": "index.tsx", "text": err})
+            # SPLIT ARCHITECTURE: Parse esbuild error to find the actual failing file
+            # esbuild errors include the filename in the format "filename.tsx:LINE:COL:"
+            _build_error_file = "index.tsx"
+            _file_match = _re.search(r'([\w\-]+\.tsx):\d+:\d+:', err)
+            if _file_match:
+                _build_error_file = _file_match.group(1)
+            elif "error" in err.lower() and ".tsx" in err:
+                # Try to extract any .tsx filename from the error
+                _any_tsx = _re.search(r'([\w\-]+\.tsx)', err)
+                if _any_tsx:
+                    _build_error_file = _any_tsx.group(1)
+            items.append({"category": "build", "file": _build_error_file, "text": err})
         for err in diagnostic.get("render_errors", []):
             items.append({"category": "render", "file": _target_file(err), "text": err})
         for failure in diagnostic.get("functional_failures", []):
@@ -864,6 +887,76 @@ class RepairOrchestrator:
                 except Exception:
                     pre_patch_content = None
 
+            # FIX 2: PROACTIVE IMPORT NORMALIZATION — Scan ALL .tsx files in module directory
+            # and normalize imports before attempting any patches. This prevents "X is not defined"
+            # errors from reaching the patch stage and forces a rebuild to apply changes.
+            _import_norm_applied = False
+            _import_norm_snapshot = {}
+            try:
+                from llm_router import _normalize_imports
+                _all_tsx_files = list(module_dir.rglob("*.tsx"))
+                
+                # SNAPSHOT: Save all file contents before normalization
+                for _tsx_file in _all_tsx_files:
+                    try:
+                        _import_norm_snapshot[str(_tsx_file)] = _tsx_file.read_text(encoding="utf-8", errors="ignore")
+                    except Exception:
+                        pass
+                
+                # Get baseline build result before normalization
+                _baseline_build = None
+                try:
+                    from core.toolset import RUN_BUILD_SCRIPT
+                    _baseline_build = await loop.run_in_executor(
+                        None,
+                        lambda: RUN_BUILD_SCRIPT(module_name=target)
+                    )
+                except Exception:
+                    pass
+                
+                for _tsx_file in _all_tsx_files:
+                    try:
+                        _tsx_content = _tsx_file.read_text(encoding="utf-8", errors="ignore")
+                        _normalized = _normalize_imports(_tsx_content, is_layout=False)
+                        if _normalized != _tsx_content:
+                            _tsx_file.write_text(_normalized, encoding="utf-8")
+                            _import_norm_applied = True
+                            narrate("Dr. Mira Kessler", f"  IMPORT NORM: Normalized imports in {_tsx_file.name} (0 LLM calls)")
+                    except Exception as _tsx_norm_err:
+                        pass
+                
+                # If we normalized any imports, force a bundle rebuild and compare
+                if _import_norm_applied:
+                    narrate("Dr. Mira Kessler", f"  IMPORT NORM: Triggering bundle rebuild after normalizing imports across {len(_all_tsx_files)} .tsx files")
+                    try:
+                        from core.toolset import RUN_BUILD_SCRIPT
+                        _rebuild_result = await loop.run_in_executor(
+                            None,
+                            lambda: RUN_BUILD_SCRIPT(module_name=target)
+                        )
+                        
+                        # Check if rebuild made things worse
+                        _baseline_errors = _baseline_build.count("[ERROR]") if _baseline_build else 0
+                        _rebuild_errors = _rebuild_result.count("[ERROR]") if _rebuild_result else 0
+                        
+                        if _rebuild_errors > _baseline_errors:
+                            # REVERT: Import normalization made things worse
+                            narrate("Dr. Mira Kessler", f"  IMPORT NORM: REVERTING — rebuild has {_rebuild_errors} errors vs baseline {_baseline_errors}")
+                            for _file_path_str, _original_content in _import_norm_snapshot.items():
+                                try:
+                                    Path(_file_path_str).write_text(_original_content, encoding="utf-8")
+                                except Exception:
+                                    pass
+                            _import_norm_applied = False
+                        elif "ERROR" not in _rebuild_result:
+                            narrate("Dr. Mira Kessler", f"  IMPORT NORM: Bundle rebuild succeeded")
+                        else:
+                            narrate("Dr. Mira Kessler", f"  IMPORT NORM: Bundle rebuild reported errors — continuing with repair")
+                    except Exception as _rebuild_err:
+                        narrate("Dr. Mira Kessler", f"  IMPORT NORM: Bundle rebuild failed: {_rebuild_err} — continuing with repair")
+            except Exception as _import_norm_err:
+                narrate("Dr. Mira Kessler", f"  IMPORT NORM: Proactive normalization failed: {_import_norm_err}")
+
             # FIX 4: Intercept "X is not defined" errors for React hooks and apply import normalization directly
             if pre_patch_content and _re.search(r'(useState|useEffect|useRef|useMemo|useCallback|useReducer|useContext|useLayoutEffect|useId|useTransition|React)\s+is not defined', item["text"]):
                 # This is a missing import error - apply import normalization directly without LLM
@@ -886,7 +979,8 @@ class RepairOrchestrator:
             )
             
             # PATCH GUARD: Prevent patches that strip *View imports or inject stubs
-            if patch_result.get("applied") and item["file"] == "index.tsx":
+            # SPLIT ARCHITECTURE: Check ALL .tsx files, not just index.tsx
+            if patch_result.get("applied"):
                 try:
                     post_content = file_path.read_text(encoding="utf-8", errors="ignore")
                     _view_imports_post = _re.findall(r'import\s+\w+View\s+from\s+[\'"]\./\w+View[\'"]', post_content)
@@ -898,11 +992,11 @@ class RepairOrchestrator:
                         r'awaiting\s+implementation',
                     ]
                     _has_stubs = any(_re.search(p, post_content, _re.IGNORECASE) for p in _stub_patterns)
-                    
+
                     # Only reject if the patch REMOVED existing View imports or added stubs
                     _stripped_views = len(_view_imports_pre) > len(_view_imports_post)
                     if _stripped_views or _has_stubs:
-                        narrate("Dr. Mira Kessler", f"  PATCH GUARD: Rejecting patch — would strip *View imports or inject stubs (pre={len(_view_imports_pre)}, post={len(_view_imports_post)}, stubs={_has_stubs})")
+                        narrate("Dr. Mira Kessler", f"  PATCH GUARD: Rejecting patch to {item['file']} — would strip *View imports or inject stubs (pre={len(_view_imports_pre)}, post={len(_view_imports_post)}, stubs={_has_stubs})")
                         if pre_patch_content:
                             file_path.write_text(pre_patch_content, encoding="utf-8")
                         patch_result["applied"] = False

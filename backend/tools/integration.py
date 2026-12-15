@@ -66,6 +66,8 @@ def RUN_INTEGRATION_TASK(task_text: str, project_map: ProjectMap = None, module_
         narrate("Naomi Kade", f"Non-fatal: could not pre-seed personas: {_pe}")
 
     # 1. Run Build Script (esbuild + file sync)
+    # CRITICAL: Keep .building lock during esbuild to prevent Integrity Monitor race condition.
+    # The lock prevents the monitor from detecting the module and trying to validate it mid-build.
     try:
         creation_flags = 0x08000000 if os.name == 'nt' else 0
         proc = subprocess.run(
@@ -75,6 +77,7 @@ def RUN_INTEGRATION_TASK(task_text: str, project_map: ProjectMap = None, module_
             creationflags=creation_flags,
             timeout=300
         )
+        
         # Always surface build output so failures are visible in server logs
         if proc.stdout and proc.stdout.strip():
             for line in proc.stdout.strip().splitlines():
@@ -108,7 +111,26 @@ def RUN_INTEGRATION_TASK(task_text: str, project_map: ProjectMap = None, module_
                 # real failure (e.g. "Unexpected end of file"), not the head banner.
                 err_detail = _combined[-3000:].strip()
             narrate("Dr. Mira Kessler", f"CRITICAL: Build failed for '{module_name}' — {reason}. Detail: {err_detail}")
+            # Remove lock BEFORE returning error so monitor can retry
+            _lock_path = backend_dir / "modules" / module_name / ".building"
+            if _lock_path.exists():
+                try:
+                    _lock_path.unlink()
+                except Exception:
+                    pass
             return f"ERROR: Bundle failed for {module_name} ({reason}). Detail: {err_detail}"
+        
+        # Remove .building lock AFTER esbuild succeeds but BEFORE registration.
+        # This allows run_discovery_and_registration() to see the module while preventing
+        # the Integrity Monitor from racing with the build process.
+        _lock_path = backend_dir / "modules" / module_name / ".building"
+        if _lock_path.exists():
+            try:
+                _lock_path.unlink()
+                narrate("Integrity Monitor", f"Removed .building lock for '{module_name}' after successful esbuild, before registration.")
+            except Exception as _lock_err:
+                narrate("Integrity Monitor", f"Warning: Could not remove .building lock: {_lock_err}")
+        
         narrate("Juniper Ryle", f"Build successful for {module_name}")
     except subprocess.TimeoutExpired:
         return f"ERROR: Build timed out for {module_name} (esbuild > 300s). Module files are on disk — run build.py manually."
@@ -198,8 +220,8 @@ def RUN_INTEGRATION_TASK(task_text: str, project_map: ProjectMap = None, module_
                             narrate("Isaac Moreno", f"Routes live: /api/{module_name} is now mounted via API refresh.")
                         else:
                             narrate("Isaac Moreno", f"Route mount warning: API refresh returned {resp.status_code}")
-                except Exception as _httpe:
-                    narrate("Isaac Moreno", f"Route mount info: Could not reach live API for refresh (expected if server is starting).")
+                except Exception:
+                    narrate("Isaac Moreno", "Route mount info: Could not reach live API for refresh (expected if server is starting).")
         except Exception as _e:
             narrate("Isaac Moreno", f"Route mount warning (non-fatal): {_e}")
 

@@ -1,0 +1,418 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#0B1120" />
+  <meta name="color-scheme" content="dark" />
+
+  <title>Weather &amp; Planetary Intelligence | New Beginnings</title>
+  <meta name="description" content="Multi-model weather ensemble forecasting, live atmospheric radar, global seismic and volcanic monitoring, oceanic intelligence, NOAA space weather telemetry, and real NASA deep-sky astronomy — synthesized by a seven-persona cross-domain precursor analysis engine." />
+  <meta name="author" content="New Beginnings Technologies LLC" />
+  <meta name="robots" content="index, follow" />
+
+  <meta property="og:type" content="website" />
+  <meta property="og:site_name" content="New Beginnings" />
+  <meta property="og:title" content="Weather &amp; Planetary Intelligence" />
+  <meta property="og:description" content="Premium planetary intelligence: multi-model weather ensembles, seismic and volcanic monitoring, oceanic currents, space weather, and live deep-sky astronomy." />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="Weather &amp; Planetary Intelligence" />
+  <meta name="twitter:description" content="Seven-domain planetary intelligence with cross-domain precursor convergence analysis." />
+
+  <link rel="preconnect" href="https://unpkg.com" crossorigin />
+  <link rel="preconnect" href="https://a.basemaps.cartocdn.com" crossorigin />
+  <link rel="preconnect" href="https://tile.openweathermap.org" crossorigin />
+  <link rel="dns-prefetch" href="https://api.rainviewer.com" />
+  <link rel="dns-prefetch" href="https://services.swpc.noaa.gov" />
+  <link rel="dns-prefetch" href="https://earthquake.usgs.gov" />
+
+  <!-- Leaflet — required for radar, seismic, oceanic, hazard and ISS ground-track maps -->
+  <link
+    rel="stylesheet"
+    href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+    integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY="
+    crossorigin=""
+  />
+  <script
+    src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+    integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo="
+    crossorigin=""
+    defer
+  ></script>
+
+  <!-- Module stylesheet (Tailwind build + module design tokens) -->
+  <link rel="stylesheet" href="styles.css" />
+
+  <style>
+    /* ============================================================
+       CRITICAL PATH CSS — paints the shell before the bundle loads.
+       Guarantees no blank screen and no layout shift on hydration.
+       ============================================================ */
+    :root {
+      --wpi-bg: #0B1120;
+      --wpi-panel: #111C33;
+      --wpi-border: #1E293B;
+      --wpi-text: #E2E8F0;
+      --wpi-muted: #94A3B8;
+      --wpi-accent: #38BDF8;
+      --wpi-accent-2: #8B5CF6;
+      --wpi-good: #22C55E;
+      --wpi-warn: #F59E0B;
+      --wpi-bad: #EF4444;
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      min-height: 100%;
+      background: var(--wpi-bg);
+      color: var(--wpi-text);
+      font-family: 'Inter', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto,
+                   'Helvetica Neue', Arial, sans-serif;
+      -webkit-font-smoothing: antialiased;
+      -moz-osx-font-smoothing: grayscale;
+      text-rendering: optimizeLegibility;
+    }
+
+    body {
+      overflow-x: hidden;
+      background-image:
+        radial-gradient(1100px 620px at 12% -8%, rgba(56, 189, 248, 0.10), transparent 62%),
+        radial-gradient(900px 560px at 92% 4%, rgba(139, 92, 246, 0.10), transparent 60%);
+      background-attachment: fixed;
+    }
+
+    /* Full-screen mount contract — root must fill width AND height.
+       Multi-section views scroll internally; never clamp with h-screen here. */
+    #root {
+      display: flex;
+      flex-direction: column;
+      width: 100%;
+      min-height: 100vh;
+      isolation: isolate;
+    }
+    #root > * { width: 100%; min-height: 0; }
+
+    ::selection { background: rgba(56, 189, 248, 0.30); color: #F8FAFC; }
+
+    ::-webkit-scrollbar { width: 10px; height: 10px; }
+    ::-webkit-scrollbar-track { background: #0B1120; }
+    ::-webkit-scrollbar-thumb {
+      background: #24334D;
+      border-radius: 8px;
+      border: 2px solid #0B1120;
+    }
+    ::-webkit-scrollbar-thumb:hover { background: #334768; }
+    * { scrollbar-width: thin; scrollbar-color: #24334D #0B1120; }
+
+    :focus-visible {
+      outline: 2px solid var(--wpi-accent);
+      outline-offset: 2px;
+      border-radius: 6px;
+    }
+
+    /* ---------- Pre-hydration boot shell ---------- */
+    .wpi-boot {
+      flex: 1 1 auto;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 22px;
+      min-height: 100vh;
+      padding: 48px 24px;
+      text-align: center;
+    }
+    .wpi-boot__orbit {
+      position: relative;
+      width: 92px;
+      height: 92px;
+    }
+    .wpi-boot__ring {
+      position: absolute;
+      inset: 0;
+      border-radius: 50%;
+      border: 2px solid transparent;
+      border-top-color: var(--wpi-accent);
+      border-right-color: rgba(56, 189, 248, 0.28);
+      animation: wpi-spin 1.15s linear infinite;
+    }
+    .wpi-boot__ring--inner {
+      inset: 15px;
+      border-top-color: var(--wpi-accent-2);
+      border-right-color: rgba(139, 92, 246, 0.26);
+      animation-duration: 1.7s;
+      animation-direction: reverse;
+    }
+    .wpi-boot__core {
+      position: absolute;
+      inset: 34px;
+      border-radius: 50%;
+      background: radial-gradient(circle at 34% 30%, #7DD3FC, #0EA5E9 58%, #1E3A8A);
+      box-shadow: 0 0 26px rgba(56, 189, 248, 0.55);
+      animation: wpi-pulse 2.1s ease-in-out infinite;
+    }
+    .wpi-boot__eyebrow {
+      margin: 0;
+      font-size: 11px;
+      letter-spacing: 0.22em;
+      text-transform: uppercase;
+      color: var(--wpi-accent);
+      font-weight: 600;
+    }
+    .wpi-boot__title {
+      margin: 0;
+      font-size: clamp(20px, 3.2vw, 30px);
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      color: #F1F5F9;
+    }
+    .wpi-boot__status {
+      margin: 0;
+      font-size: 13.5px;
+      color: var(--wpi-muted);
+      max-width: 560px;
+      line-height: 1.65;
+    }
+    .wpi-boot__domains {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 8px;
+      max-width: 640px;
+      margin-top: 4px;
+    }
+    .wpi-boot__chip {
+      font-size: 11px;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: #A5B4CB;
+      background: rgba(17, 28, 51, 0.85);
+      border: 1px solid var(--wpi-border);
+      border-radius: 999px;
+      padding: 6px 12px;
+    }
+    .wpi-boot__bar {
+      width: min(340px, 78vw);
+      height: 3px;
+      border-radius: 999px;
+      background: #16233C;
+      overflow: hidden;
+      margin-top: 6px;
+    }
+    .wpi-boot__bar span {
+      display: block;
+      width: 38%;
+      height: 100%;
+      border-radius: 999px;
+      background: linear-gradient(90deg, var(--wpi-accent), var(--wpi-accent-2));
+      animation: wpi-slide 1.5s ease-in-out infinite;
+    }
+    .wpi-boot__fail {
+      display: none;
+      max-width: 560px;
+      margin-top: 10px;
+      padding: 14px 16px;
+      border: 1px solid rgba(239, 68, 68, 0.42);
+      background: rgba(127, 29, 29, 0.20);
+      border-radius: 12px;
+      color: #FCA5A5;
+      font-size: 13px;
+      line-height: 1.6;
+      text-align: left;
+    }
+    .wpi-boot__fail code {
+      display: block;
+      margin-top: 6px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+      color: #FECACA;
+      word-break: break-word;
+    }
+    .wpi-boot__retry {
+      margin-top: 12px;
+      appearance: none;
+      cursor: pointer;
+      font: inherit;
+      font-size: 13px;
+      font-weight: 600;
+      color: #0B1120;
+      background: var(--wpi-accent);
+      border: 0;
+      border-radius: 9px;
+      padding: 9px 18px;
+      transition: filter 140ms ease;
+    }
+    .wpi-boot__retry:hover { filter: brightness(1.1); }
+
+    @keyframes wpi-spin { to { transform: rotate(360deg); } }
+    @keyframes wpi-pulse {
+      0%, 100% { transform: scale(1); opacity: 1; }
+      50% { transform: scale(0.86); opacity: 0.72; }
+    }
+    @keyframes wpi-slide {
+      0% { transform: translateX(-105%); }
+      100% { transform: translateX(300%); }
+    }
+
+    /* Leaflet dark-theme harmonisation */
+    .leaflet-container {
+      background: #0F1A2E !important;
+      font-family: inherit !important;
+      outline: none;
+    }
+    .leaflet-popup-content-wrapper,
+    .leaflet-popup-tip {
+      background: #111C33 !important;
+      color: #E2E8F0 !important;
+      border: 1px solid #24334D;
+      box-shadow: 0 12px 34px rgba(0, 0, 0, 0.55) !important;
+    }
+    .leaflet-popup-content { margin: 12px 14px !important; font-size: 12.5px; line-height: 1.55; }
+    .leaflet-popup-close-button { color: #94A3B8 !important; }
+    .leaflet-control-attribution {
+      background: rgba(11, 17, 32, 0.82) !important;
+      color: #7C8DA6 !important;
+      font-size: 10px !important;
+    }
+    .leaflet-control-attribution a { color: #94A3B8 !important; }
+    .leaflet-bar a {
+      background: #111C33 !important;
+      color: #CBD5E1 !important;
+      border-bottom-color: #24334D !important;
+    }
+    .leaflet-bar a:hover { background: #1B2A47 !important; }
+
+    @media (prefers-reduced-motion: reduce) {
+      .wpi-boot__ring, .wpi-boot__core, .wpi-boot__bar span { animation: none !important; }
+      * { transition-duration: 0.01ms !important; }
+    }
+
+    @media print {
+      body { background: #fff; color: #000; }
+      .wpi-boot, a[href='/index.html'] { display: none !important; }
+    }
+  </style>
+</head>
+
+<body>
+  <a href="/index.html" style="position:fixed;top:12px;left:16px;z-index:9999;color:#94A3B8;font-size:13px;text-decoration:none;">← Return to Dashboard</a>
+
+  <div id="root">
+    <!-- Pre-hydration shell: replaced by React on mount. Never a blank screen. -->
+    <div class="wpi-boot" role="status" aria-live="polite" aria-busy="true">
+      <div class="wpi-boot__orbit" aria-hidden="true">
+        <div class="wpi-boot__ring"></div>
+        <div class="wpi-boot__ring wpi-boot__ring--inner"></div>
+        <div class="wpi-boot__core"></div>
+      </div>
+
+      <p class="wpi-boot__eyebrow">New Beginnings · Planetary Intelligence</p>
+      <h1 class="wpi-boot__title">Weather &amp; Planetary Intelligence</h1>
+      <p class="wpi-boot__status" id="wpi-boot-status">
+        Initializing intelligence layer — connecting multi-model weather ensembles,
+        USGS seismic feed, NOAA space weather telemetry, marine basins and the Gaia DR3 star catalogue.
+      </p>
+
+      <div class="wpi-boot__domains" aria-hidden="true">
+        <span class="wpi-boot__chip">Atmosphere</span>
+        <span class="wpi-boot__chip">Radar</span>
+        <span class="wpi-boot__chip">Seismic</span>
+        <span class="wpi-boot__chip">Oceanic</span>
+        <span class="wpi-boot__chip">Space Weather</span>
+        <span class="wpi-boot__chip">Hazards</span>
+        <span class="wpi-boot__chip">Star Map</span>
+        <span class="wpi-boot__chip">AI Lab</span>
+      </div>
+
+      <div class="wpi-boot__bar" aria-hidden="true"><span></span></div>
+
+      <div class="wpi-boot__fail" id="wpi-boot-fail">
+        <strong>Module failed to initialize.</strong>
+        <span id="wpi-boot-reason">The intelligence bundle did not load within the expected window.</span>
+        <code id="wpi-boot-detail">Awaiting diagnostics…</code>
+        <button type="button" class="wpi-boot__retry" onclick="window.location.reload()">Retry</button>
+      </div>
+    </div>
+  </div>
+
+  <noscript>
+    <div style="max-width:640px;margin:80px auto;padding:24px;border:1px solid #24334D;border-radius:14px;background:#111C33;color:#E2E8F0;font-family:system-ui,sans-serif;line-height:1.65;">
+      <h2 style="margin:0 0 10px;font-size:19px;">JavaScript is required</h2>
+      <p style="margin:0;color:#94A3B8;font-size:14px;">
+        The Weather &amp; Planetary Intelligence System renders live radar loops, interactive
+        Leaflet hazard maps, Recharts model-divergence charts and a real-time NASA deep-sky
+        canvas. Please enable JavaScript, or
+        <a href="/index.html" style="color:#38BDF8;">return to the dashboard</a>.
+      </p>
+    </div>
+  </noscript>
+
+  <script>
+    /* Boot watchdog — LOADING SKELETON RESOLUTION MANDATE.
+       If React has not replaced the shell within 10s, surface a real error
+       state with a Retry action instead of an indefinite spinner. */
+    (function () {
+      var BOOT_TIMEOUT_MS = 10000;
+      var root = document.getElementById('root');
+      var failBox = document.getElementById('wpi-boot-fail');
+      var detail = document.getElementById('wpi-boot-detail');
+      var reason = document.getElementById('wpi-boot-reason');
+      var status = document.getElementById('wpi-boot-status');
+      var settled = false;
+
+      function mounted() {
+        return !!root && !root.querySelector('.wpi-boot');
+      }
+
+      function showFailure(message, cause) {
+        if (settled || mounted()) return;
+        settled = true;
+        if (status) status.textContent = 'Initialization halted.';
+        if (reason) reason.textContent = message;
+        if (detail) detail.textContent = cause || 'No additional diagnostics available.';
+        if (failBox) failBox.style.display = 'block';
+        var bar = document.querySelector('.wpi-boot__bar');
+        if (bar) bar.style.display = 'none';
+        var shell = document.querySelector('.wpi-boot');
+        if (shell) shell.setAttribute('aria-busy', 'false');
+      }
+
+      window.addEventListener('error', function (ev) {
+        if (mounted()) return;
+        var msg = (ev && ev.message) || 'Script error during module bootstrap.';
+        var src = ev && ev.filename ? ' @ ' + ev.filename + ':' + (ev.lineno || 0) : '';
+        showFailure('A runtime error prevented the intelligence layer from starting.', msg + src);
+      }, true);
+
+      window.addEventListener('unhandledrejection', function (ev) {
+        if (mounted()) return;
+        var r = ev && ev.reason;
+        var msg = r && r.message ? r.message : String(r || 'Unknown promise rejection');
+        showFailure('A data pipeline rejected during startup.', msg);
+      });
+
+      setTimeout(function () {
+        if (mounted()) { settled = true; return; }
+        showFailure(
+          'The intelligence bundle did not load within 10 seconds.',
+          'Expected /static/built/modules/weather_and_planetary_intelligence/index.js — verify the build artifact exists and the module router is mounted.'
+        );
+      }, BOOT_TIMEOUT_MS);
+
+      /* Clear the watchdog the moment React takes over the root node. */
+      if (root && typeof MutationObserver !== 'undefined') {
+        var obs = new MutationObserver(function () {
+          if (mounted()) { settled = true; obs.disconnect(); }
+        });
+        obs.observe(root, { childList: true, subtree: false });
+      }
+    })();
+  </script>
+
+  <script type="module" src="index.js"></script>
+</body>
+</html>

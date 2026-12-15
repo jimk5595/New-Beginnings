@@ -1,12 +1,11 @@
-import asyncio
 import logging
 import re
-from typing import Dict, List
+from typing import Dict
 from persona_logger import narrate
 
 logger = logging.getLogger("RenderCheck")
 
-FUNCTIONAL_CHECK_JS = """() => {
+FUNCTIONAL_CHECK_JS = r"""() => {
     const results = {
         maps: { found: 0, rendered: 0, details: [] },
         buttons: { found: 0, with_handlers: 0, clicked: 0, errors: [], details: [] },
@@ -40,6 +39,179 @@ FUNCTIONAL_CHECK_JS = """() => {
             hasCanvas: !!hasCanvas,
             visible: mc.offsetHeight > 0 && mc.offsetWidth > 0
         });
+    });
+
+    // ── VISUAL QUALITY CHECKS (deterministic, no AI) ──
+    results.visual_quality = {
+        tile_coverage_issues: [],
+        marker_density_issues: [],
+        icon_differentiation_issues: [],
+        layout_issues: []
+    };
+
+    // Check 1: Tile coverage completeness
+    // Count tiles and estimate if they fill the map container viewport
+    mapContainers.forEach((mc, i) => {
+        if (mc.offsetHeight < 100 || mc.offsetWidth < 100) return; // Skip tiny maps
+        const tiles = mc.querySelectorAll('.leaflet-tile, .leaflet-tile-loaded');
+        if (tiles.length === 0) return; // No tiles to check
+        
+        // Estimate coverage: typical tile is 256x256px
+        // Calculate how many tiles needed to fill viewport
+        const mapWidth = mc.offsetWidth;
+        const mapHeight = mc.offsetHeight;
+        const tileSize = 256;
+        const tilesNeeded = Math.ceil(mapWidth / tileSize) * Math.ceil(mapHeight / tileSize);
+        const coverageRatio = tiles.length / tilesNeeded;
+        
+        // Flag if coverage < 70% (tiles missing on edges)
+        if (coverageRatio < 0.70 && tiles.length > 0) {
+            results.visual_quality.tile_coverage_issues.push({
+                map_index: i,
+                coverage_percent: Math.round(coverageRatio * 100),
+                tiles_found: tiles.length,
+                tiles_needed: tilesNeeded,
+                issue: `Map tiles only cover ${Math.round(coverageRatio * 100)}% of viewport (${tiles.length}/${tilesNeeded} tiles). Missing tiles on edges or incomplete load.`
+            });
+        }
+    });
+
+    // Check 2: Marker density vs data
+    // If data cards show counts > 0, map should have markers
+    mapContainers.forEach((mc, i) => {
+        if (mc.offsetHeight < 100) return;
+        
+        // Find marker layer
+        const markerPane = mc.querySelector('.leaflet-marker-pane, .leaflet-overlay-pane');
+        const markerCount = markerPane ? markerPane.children.length : 0;
+        
+        // Look for data cards/panels near this map that show numeric counts
+        const parent = mc.closest('section, [class*="view"], [class*="View"], main') || mc.parentElement;
+        const dataElements = parent ? parent.querySelectorAll('[class*="card"], [class*="stat"], [class*="metric"], [class*="count"]') : [];
+        
+        let expectedMarkers = 0;
+        dataElements.forEach(el => {
+            const text = (el.innerText || '').trim();
+            const matches = text.match(/(\d{1,4})\s*(earthquake|event|storm|fire|marker|point|alert|warning)/i);
+            if (matches) {
+                expectedMarkers += parseInt(matches[1], 10);
+            }
+        });
+        
+        // Flag if data shows >5 items but map has 0 markers
+        if (expectedMarkers > 5 && markerCount === 0) {
+            results.visual_quality.marker_density_issues.push({
+                map_index: i,
+                markers_found: markerCount,
+                expected_from_data: expectedMarkers,
+                issue: `Data shows ${expectedMarkers} items but map has 0 markers plotted. Data fetched but not visualized.`
+            });
+        }
+    });
+
+    // Check 3: Icon/color differentiation
+    // Sample marker styles, flag if >90% are identical (indistinguishable)
+    mapContainers.forEach((mc, i) => {
+        const markers = mc.querySelectorAll('.leaflet-marker-icon, .leaflet-div-icon, [class*="marker"]');
+        if (markers.length < 3) return; // Need multiple markers to check differentiation
+        
+        // Sample first 20 markers
+        const sample = Array.from(markers).slice(0, 20);
+        const styles = sample.map(m => {
+            const style = window.getComputedStyle(m);
+            return {
+                bg: style.backgroundColor,
+                color: style.color,
+                width: m.offsetWidth,
+                height: m.offsetHeight
+            };
+        });
+        
+        // Count how many have identical style to first marker
+        const firstStyle = styles[0];
+        const identicalCount = styles.filter(s => 
+            s.bg === firstStyle.bg && 
+            s.color === firstStyle.color && 
+            Math.abs(s.width - firstStyle.width) < 5 &&
+            Math.abs(s.height - firstStyle.height) < 5
+        ).length;
+        
+        const identicalRatio = identicalCount / styles.length;
+        
+        // Flag if >90% identical (no visual differentiation)
+        if (identicalRatio > 0.90 && styles.length >= 5) {
+            results.visual_quality.icon_differentiation_issues.push({
+                map_index: i,
+                markers_sampled: styles.length,
+                identical_percent: Math.round(identicalRatio * 100),
+                issue: `${Math.round(identicalRatio * 100)}% of markers have identical style (color/size). Cannot distinguish between different event types/severities.`
+            });
+        }
+    });
+
+    // Check 4: Legend/marker consistency
+    // If legend shows multiple colors/categories, markers should reflect those colors
+    mapContainers.forEach((mc, i) => {
+        const legend = mc.querySelector('[class*="legend"], [class*="Legend"], .leaflet-control-custom');
+        if (!legend) return;
+        
+        const legendItems = legend.querySelectorAll('[class*="item"], [class*="category"], div, span');
+        const legendColors = new Set();
+        
+        legendItems.forEach(item => {
+            const style = window.getComputedStyle(item);
+            const bg = style.backgroundColor;
+            const color = style.color;
+            if (bg && bg !== 'rgba(0, 0, 0, 0)' && bg !== 'transparent') {
+                legendColors.add(bg);
+            }
+            if (color && color !== 'rgba(0, 0, 0, 0)' && color !== 'rgb(0, 0, 0)') {
+                legendColors.add(color);
+            }
+        });
+        
+        if (legendColors.size < 2) return; // Legend has no color variation
+        
+        const markers = mc.querySelectorAll('.leaflet-marker-icon, .leaflet-div-icon, [class*="marker"]');
+        if (markers.length < 3) return;
+        
+        const markerColors = new Set();
+        Array.from(markers).slice(0, 20).forEach(m => {
+            const style = window.getComputedStyle(m);
+            if (style.backgroundColor && style.backgroundColor !== 'rgba(0, 0, 0, 0)') {
+                markerColors.add(style.backgroundColor);
+            }
+        });
+        
+        // If legend has 3+ colors but markers have only 1 color, flag mismatch
+        if (legendColors.size >= 3 && markerColors.size === 1) {
+            results.visual_quality.icon_differentiation_issues.push({
+                map_index: i,
+                legend_colors: legendColors.size,
+                marker_colors: markerColors.size,
+                issue: `Legend shows ${legendColors.size} different colors/categories but all markers are the same color. Legend and markers are inconsistent.`
+            });
+        }
+    });
+
+    // Check 4: Layout completeness
+    // Flag maps that are too small relative to viewport
+    const viewportWidth = window.innerWidth;
+    const viewportHeight = window.innerHeight;
+    
+    mapContainers.forEach((mc, i) => {
+        const widthRatio = mc.offsetWidth / viewportWidth;
+        const heightRatio = mc.offsetHeight / viewportHeight;
+        
+        // Flag if map is <50% viewport width (likely cramped)
+        if (widthRatio < 0.50 && mc.offsetWidth > 0) {
+            results.visual_quality.layout_issues.push({
+                map_index: i,
+                width_percent: Math.round(widthRatio * 100),
+                height_percent: Math.round(heightRatio * 100),
+                issue: `Map only ${Math.round(widthRatio * 100)}% of viewport width (${mc.offsetWidth}px). Too cramped for effective visualization.`
+            });
+        }
     });
 
     // ── BUTTON CHECK ──
@@ -170,7 +342,7 @@ FUNCTIONAL_CHECK_JS = """() => {
     return results;
 }"""
 
-BUTTON_CLICK_TEST_JS = """async () => {
+BUTTON_CLICK_TEST_JS = r"""async () => {
     const errors = [];
     const clicked = [];
     const buttons = document.querySelectorAll('button, [role="button"]');
@@ -296,11 +468,17 @@ PER_VIEW_TEST_JS = r"""async () => {
                 // These use Leaflet's own event system and never have React __reactProps handlers,
                 // so they would always trigger the "no click handlers" false-positive check.
                 if (btn.closest('.leaflet-control')) return;
+                // Exclude chat interface buttons (💬, 📎, Send, etc.) — these are shell-level
+                // controls, not module functionality. Counting them as module failures is a
+                // false positive that blocks validation of the actual module content.
+                const btnText = (btn.textContent || '').trim();
+                if (btnText.match(/^(💬|📎|Send|Attach|Chat|Message)$/i)) return;
+                if (btn.closest('[class*="chat"], [class*="Chat"], [id*="chat"], [id*="Chat"]')) return;
                 viewBtns++;
                 if (btn.onclick || checkReactHandlers(btn)) {
                     viewBtnsWithHandlers++;
                 } else {
-                    const bl = (btn.textContent || '').trim().substring(0, 30);
+                    const bl = btnText.substring(0, 30);
                     if (bl && deadBtnLabels.length < 3) deadBtnLabels.push(bl);
                 }
             });
@@ -431,6 +609,7 @@ PER_VIEW_TEST_JS = r"""async () => {
                         report.issues.push(`VIEW "${label}": Runtime JS error in DOM — "${t}". Component crashed.`);
                     }
                 }
+            }
             });
 
             if (report.issues.length > 0) {
@@ -457,6 +636,14 @@ async def check_module_renders(module_name: str, port: int = 8000, timeout_ms: i
         "api_404s": [],
         "api_500s": [],
         "api_422s": [],
+        "api_empty": [],
+        # True ONLY when the render check itself could not run (Playwright missing,
+        # browser binary missing, browser launch crash) — a tooling/environment
+        # problem, NOT evidence that the module's generated code is broken. Callers
+        # (repair_orchestrator) must NOT treat this the same as a real render
+        # failure: doing so previously converted "Playwright isn't installed" into
+        # a full LLM repair cycle that patched code that was never actually broken.
+        "environment_error": False,
     }
     url = f"http://127.0.0.1:{port}/static/built/modules/{module_name}/index.html"
     narrate("Dr. Mira Kessler", f"Render check: loading {url} in headless browser...")
@@ -466,6 +653,7 @@ async def check_module_renders(module_name: str, port: int = 8000, timeout_ms: i
     except ImportError:
         narrate("Dr. Mira Kessler", "Render check SKIPPED — playwright not installed.")
         result["error_summary"] = "playwright not installed"
+        result["environment_error"] = True
         return result
 
     pw = None
@@ -479,11 +667,41 @@ async def check_module_renders(module_name: str, port: int = 8000, timeout_ms: i
             permissions=["geolocation"],
         )
         page = await context.new_page()
+    except Exception as env_err:
+        # Browser/tooling setup failure (missing Chromium binary, launch crash, etc.)
+        # — this is NOT a code defect in the generated module. Keep it distinct from
+        # the real render/navigation failures handled below so it isn't fed into a
+        # repair cycle as if the module's code caused it.
+        result["environment_error"] = True
+        result["error_summary"] = f"Render check environment error (browser/tooling failure, not a code defect): {env_err}"
+        narrate("Dr. Mira Kessler", f"Render check SKIPPED — browser launch/setup failed: {env_err}")
+        if context:
+            try:
+                await context.close()
+            except Exception:
+                pass
+        if browser:
+            try:
+                await browser.close()
+            except Exception:
+                pass
+        if pw:
+            try:
+                await pw.stop()
+            except Exception:
+                pass
+        return result
 
+    try:
         console_errors = []
         api_404s = []
         api_500s = []
         api_422s = []
+        # 200-OK /api/ GET responses collected for EMPTY-PAYLOAD analysis. A route
+        # that swallows all upstream exceptions (except: pass) returns 200 with
+        # all-empty data — invisible to the 404/500/422 status checks. Bodies are
+        # read later (after page load settles) while the context is still open.
+        api_ok_responses = []  # list of (path, response)
         # Request-lifecycle tracking to catch HANGING / SLOW /api/ requests. A data route
         # that embeds a blocking 15-90s LLM call never returns within the render-check
         # window, so its fetch is still in-flight when we inspect the page — the exact
@@ -497,11 +715,27 @@ async def check_module_renders(module_name: str, port: int = 8000, timeout_ms: i
         api_req_failed = {}    # path -> failure text
 
         def _api_path(url):
-            return url.split('/api/', 1)[-1] if '/api/' in url else url
+            # Strip everything up to and including '/api/', then strip the module-name
+            # mount prefix (main.py mounts every module router at /api/{module_name}/...)
+            # and any query string. Without this, api_404s/api_500s/etc. end up containing
+            # garbage like 'weather_and_planetary_intelligence/weather/current?lat=39.8283&lon=-98.5795'
+            # instead of the actual FastAPI route path '/weather/current' — which is then
+            # fed verbatim into repair prompts and todo items, telling the LLM/patcher to
+            # "fix" or "add" a route that can never exist (double-prefixed, with a literal
+            # query string baked into the path), guaranteeing the repair never converges.
+            p = url.split('/api/', 1)[-1] if '/api/' in url else url
+            p = p.split('?', 1)[0]
+            prefix = f"{module_name}/"
+            if p.startswith(prefix):
+                p = p[len(prefix):]
+            return p
 
         def _on_console(msg):
             if msg.type in ("error", "warning"):
-                console_errors.append(f"[{msg.type}] {msg.text}")
+                text = msg.text
+                if "cdn.tailwindcss.com should not be used in production" in text:
+                    return
+                console_errors.append(f"[{msg.type}] {text}")
 
         def _on_page_error(error):
             console_errors.append(f"[uncaught] {error.message if hasattr(error, 'message') else str(error)}")
@@ -526,7 +760,7 @@ async def check_module_renders(module_name: str, port: int = 8000, timeout_ms: i
 
         def _on_response(response):
             if '/api/' in response.url:
-                path = response.url.split('/api/', 1)[-1] if '/api/' in response.url else response.url
+                path = _api_path(response.url)
                 if response.status == 404:
                     if path not in api_404s:
                         api_404s.append(path)
@@ -536,6 +770,12 @@ async def check_module_renders(module_name: str, port: int = 8000, timeout_ms: i
                 elif response.status == 422:
                     if path not in api_422s:
                         api_422s.append(path)
+                elif response.status == 200:
+                    try:
+                        if response.request.method == "GET" and '/ai/' not in path:
+                            api_ok_responses.append((path, response))
+                    except Exception:
+                        pass
 
         page.on("console", _on_console)
         page.on("pageerror", _on_page_error)
@@ -593,6 +833,19 @@ async def check_module_renders(module_name: str, port: int = 8000, timeout_ms: i
             summary = "; ".join(error_msgs[:5]) if error_msgs else "No console errors captured — component returned empty JSX"
             result["error_summary"] = f"Blank render (root innerHTML={root_info['htmlLength']} chars). Errors: {summary}"
             narrate("Dr. Mira Kessler", f"Render check FAILED: blank page detected ({root_info['htmlLength']} chars in #root). {len(console_errors)} console error(s).")
+            return result
+        
+        root_text = root_info.get("text", "")
+        error_boundary_keywords = [
+            "Module View Error", "View Module Error", "View Render Error", "Render Error",
+            "View Error", "Something went wrong", "Component Error", "critical error",
+            "application shell has safely caught", "Module Rendering Error", "Module Render Error",
+            "Rendering Error", "View Crashed", "View Render Failure", "Attempt Recovery",
+            "Retry View Initialization", "Invariant failed"
+        ]
+        if any(keyword in root_text for keyword in error_boundary_keywords):
+            result["error_summary"] = f"ErrorBoundary crash detected: {root_text[:200]}"
+            narrate("Dr. Mira Kessler", f"Render check FAILED: ErrorBoundary caught a crash. Page shows error UI instead of functional content.")
             return result
 
         result["rendered"] = True
@@ -669,6 +922,41 @@ async def check_module_renders(module_name: str, port: int = 8000, timeout_ms: i
                     f"Broken sources: {', '.join(broken_srcs) if broken_srcs else 'unknown'}"
                 )
 
+            # ── VISUAL QUALITY CHECKS (deterministic, no AI) ──
+            visual = func_results.get("visual_quality", {})
+            
+            # Tile coverage issues
+            tile_issues = visual.get("tile_coverage_issues", [])
+            if tile_issues:
+                for issue in tile_issues[:3]:  # Report up to 3 maps
+                    functional_failures.append(
+                        f"VISUAL QUALITY - TILE COVERAGE: Map #{issue['map_index']} - {issue['issue']}"
+                    )
+            
+            # Marker density issues
+            marker_issues = visual.get("marker_density_issues", [])
+            if marker_issues:
+                for issue in marker_issues[:3]:  # Report up to 3 maps
+                    functional_failures.append(
+                        f"VISUAL QUALITY - MARKER DENSITY: Map #{issue['map_index']} - {issue['issue']}"
+                    )
+            
+            # Icon differentiation issues
+            icon_issues = visual.get("icon_differentiation_issues", [])
+            if icon_issues:
+                for issue in icon_issues[:3]:  # Report up to 3 maps
+                    functional_failures.append(
+                        f"VISUAL QUALITY - ICON DIFFERENTIATION: Map #{issue['map_index']} - {issue['issue']}"
+                    )
+            
+            # Layout issues
+            layout_issues = visual.get("layout_issues", [])
+            if layout_issues:
+                for issue in layout_issues[:3]:  # Report up to 3 maps
+                    functional_failures.append(
+                        f"VISUAL QUALITY - LAYOUT: Map #{issue['map_index']} - {issue['issue']}"
+                    )
+
         except Exception as func_err:
             narrate("Dr. Mira Kessler", f"Functional static analysis error (non-fatal): {func_err}")
 
@@ -696,6 +984,10 @@ async def check_module_renders(module_name: str, port: int = 8000, timeout_ms: i
         try:
             await page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
             await page.wait_for_timeout(2000)
+            try:
+                await page.wait_for_load_state("networkidle", timeout=14000)
+            except Exception:
+                pass
             nav_test = await page.evaluate(PER_VIEW_TEST_JS)
             result["functional"]["nav_click_test"] = nav_test
             if nav_test.get("errors"):
@@ -724,7 +1016,37 @@ async def check_module_renders(module_name: str, port: int = 8000, timeout_ms: i
                         narrate("Dr. Mira Kessler", f"  VIEW FAIL: {iss[:200]}")
                         functional_failures.append(iss)
         except Exception as nav_err:
-            narrate("Dr. Mira Kessler", f"Per-view test error (non-fatal): {nav_err}")
+            # FIX 5: Harness errors are FATAL, not non-fatal
+            err_msg = str(nav_err)
+            narrate("Dr. Mira Kessler", f"Per-view test error (FATAL): {err_msg}")
+            functional_failures.append(f"RENDER HARNESS ERROR: Per-view test failed — {err_msg}")
+
+        # FIX 5: Require navs >= len(views) and buttons >= 1 when module.json declares views
+        if result.get("functional", {}).get("nav_click_test"):
+            nav_test = result["functional"]["nav_click_test"]
+            navs_clicked = nav_test.get("switched", 0)
+            buttons_with_handlers = func_results.get("buttons", {}).get("with_handlers", 0)
+            # Check if module.json declares views
+            try:
+                import json
+                _module_json_path = Path(__file__).resolve().parent.parent / "modules" / module_name / "module.json"
+                if _module_json_path.exists():
+                    with open(_module_json_path, "r", encoding="utf-8") as _mjf:
+                        _module_json = json.load(_mjf)
+                    _declared_views = len(_module_json.get("views", []))
+                    if _declared_views > 0:
+                        if navs_clicked < _declared_views:
+                            functional_failures.append(
+                                f"HEALTH CHECK FAILED: Module declares {_declared_views} views but only {navs_clicked} nav tab(s) were clickable. "
+                                f"Expected navs_clicked >= {_declared_views}."
+                            )
+                        if buttons_with_handlers < 1:
+                            functional_failures.append(
+                                f"HEALTH CHECK FAILED: Module declares views but no buttons with click handlers found. "
+                                f"Expected buttons_with_handlers >= 1, got {buttons_with_handlers}."
+                            )
+            except Exception as _hj_err:
+                narrate("Dr. Mira Kessler", f"Could not read module.json for health check: {_hj_err}")
 
         # API 404 DETECTION: report any /api/ routes that returned 404 during this session.
         # These indicate a mismatch between frontend fetches and registered backend routes.
@@ -774,6 +1096,130 @@ async def check_module_renders(module_name: str, port: int = 8000, timeout_ms: i
                 + ". Fix in index.tsx: ensure every fetch call to these endpoints includes ALL "
                 "required query params, e.g. `fetch('/api/.../route?lat=${lat}&lon=${lon}')`. "
                 "Check the backend @router.get signature for the required parameter names."
+            )
+
+        # API EMPTY-DATA DETECTION: the silent killer of data pages. A backend route
+        # that wraps every upstream fetch in `except: pass` returns HTTP 200 with an
+        # all-empty payload ({\"events\": [], \"count\": 0, ...}) whenever the upstream
+        # APIs fail — bad/expired key, timeout, dead URL, DNS. The 404/500/422/hang
+        # checks above CANNOT see it (status is 200, response is instant), so pages
+        # render every panel with no data and the platform reports \"healthy\".
+        # Here we read the JSON bodies of the 200-OK data routes and flag routes
+        # whose payload carries ZERO meaningful data values (prose/analysis strings
+        # excluded — a generated sentence about empty data is not data).
+        def _count_meaningful_data(v, _depth=0):
+            """Count leaf values that represent real data (not prose, not empty)."""
+            if _depth > 8:
+                return 0
+            if v is None or v is False:
+                return 0
+            if isinstance(v, (int, float)):
+                return 1 if v != 0 else 0
+            if isinstance(v, str):
+                s = v.strip()
+                # Long/prose strings and placeholder strings are not data points.
+                if not s or len(s) > 80 or s.lower() in ("n/a", "unknown", "none", "null"):
+                    return 0
+                return 1
+            if isinstance(v, list):
+                if not v:
+                    return 0
+                return sum(_count_meaningful_data(i, _depth + 1) for i in v[:50])
+            if isinstance(v, dict):
+                if not v:
+                    return 0
+                total = 0
+                for _k, _x in list(v.items())[:60]:
+                    # Prose/narrative fields never count as data — a route that
+                    # returns {\"events\": [], \"analysis\": \"No events detected\"}
+                    # is still an empty-data route.
+                    if isinstance(_k, str) and re.search(
+                        r'analysis|summary|description|message|narrative|briefing|'
+                        r'explanation|recommendation|_text$|^text$|insight',
+                        _k, re.IGNORECASE,
+                    ):
+                        continue
+                    total += _count_meaningful_data(_x, _depth + 1)
+                return total
+            return 1
+
+        _empty_data_routes = []
+        _auto_stub_routes = []
+        _probed_data_routes = 0
+        _seen_resp_paths = set()
+        for _p, _resp in api_ok_responses:
+            _p_base = _p.split("?", 1)[0]
+            if _p_base in _seen_resp_paths:
+                continue
+            _seen_resp_paths.add(_p_base)
+            _probed_data_routes += 1
+            try:
+                _body = await _resp.json()
+            except Exception:
+                continue
+            # AUTO-STUB DETECTION: llm_router's "missing route" auto-repair appends
+            # placeholder routes returning {'status':'ok','source':'auto-stub','data':{}}
+            # when the LLM fails to implement a real route. Those metadata fields
+            # ('status'/'source') are short non-empty strings, so the generic
+            # meaningful-data counter below would score them as 2 data points and
+            # NEVER flag them as empty -- silently treating "unimplemented" as "fixed"
+            # forever. The explicit '_auto_stub' marker lets us always flag these,
+            # regardless of what metadata strings are present in the body.
+            if isinstance(_body, dict) and _body.get("_auto_stub") is True:
+                _empty_data_routes.append(_p_base)
+                _auto_stub_routes.append(_p_base)
+                continue
+            try:
+                if _count_meaningful_data(_body) == 0:
+                    _empty_data_routes.append(_p_base)
+            except Exception:
+                continue
+        result["api_empty"] = sorted(_empty_data_routes)
+        result["api_auto_stub"] = sorted(_auto_stub_routes)
+        if _auto_stub_routes:
+            functional_failures.append(
+                f"UNIMPLEMENTED STUB ROUTE(S): {len(_auto_stub_routes)} route(s) are auto-generated "
+                "placeholder stubs (never implemented by the repair LLM), returning no real data: "
+                + ", ".join(f"/{p}" for p in sorted(_auto_stub_routes)[:8])
+                + ". These MUST be implemented with a real upstream data source -- this is NOT a "
+                "transient empty-data condition, the route has no implementation at all."
+            )
+        # One quiet endpoint can be legitimate (e.g. genuinely no active storms
+        # worldwide on a calm day). Two or more all-empty data routes — or half
+        # of everything probed — is a systemic failure signature: swallowed
+        # exceptions, missing/expired API keys, or dead upstream URLs.
+        if len(_empty_data_routes) >= 2 or (
+            _probed_data_routes >= 2 and len(_empty_data_routes) >= _probed_data_routes / 2
+        ):
+            functional_failures.append(
+                f"API EMPTY DATA: {len(_empty_data_routes)}/{_probed_data_routes} data route(s) "
+                f"returned HTTP 200 with ZERO meaningful data (all lists empty, all numbers 0/null): "
+                + ", ".join(f"/{p}" for p in sorted(_empty_data_routes)[:8])
+                + ". Pages render with every panel empty while health checks stay green. "
+                "Root cause is almost always in app.py: upstream exceptions swallowed by bare "
+                "'except: pass' blocks, missing/unloaded .env API keys, wrong upstream URLs, or "
+                "timeouts too short for the upstream API. Fix the listed routes: log the real "
+                "exception, verify os.getenv() keys exist in the module .env, and raise "
+                "HTTPException(503) when ALL upstream sources fail so the UI can show an error "
+                "state instead of empty cards."
+            )
+
+        # EMPTY SHELL DETECTION: A multi-page module that renders zero maps, zero buttons,
+        # and zero navigation tabs is an ErrorBoundary shell or stub — NOT a functional app.
+        # This catches the case where esbuild passes but the page shows only an error message
+        # or a blank container. Per Gemini suggestion: fail if maps=0 && buttons=0 && navs=0
+        # on multi-page modules (extracted_views count indicates complexity).
+        _maps_found = maps.get("found", 0)
+        _btns_found = btns.get("found", 0)
+        _navs_found = navs.get("found", 0)
+        _is_multi_page = len(extracted_views) if 'extracted_views' in dir() else False
+        if _is_multi_page and _maps_found == 0 and _btns_found == 0 and _navs_found == 0:
+            functional_failures.append(
+                f"EMPTY SHELL DETECTED: Multi-page module rendered but found 0 maps, 0 buttons, "
+                f"0 navigation tabs. This is an ErrorBoundary crash or stub component, not a "
+                f"functional application. Check for: (1) undefined component imports that were "
+                f"stubbed to empty fallbacks, (2) runtime errors caught by ErrorBoundary, "
+                f"(3) missing createRoot or App component in index.tsx."
             )
 
         # HANGING / SLOW /api/ REQUEST DETECTION: the single biggest cause of permanently
@@ -830,6 +1276,24 @@ async def check_module_renders(module_name: str, port: int = 8000, timeout_ms: i
         except Exception:
             pass
 
+        # EMPTY-SHELL FALSE POSITIVE DETECTION: A multi-view module that renders with 0 buttons,
+        # 0 navs, and <500 chars is an empty wrapper shell, NOT a healthy build. This catches the
+        # case where Mira Kessler's LLM repair stripped all domain view imports and replaced them
+        # with empty stubs, discarding >675KB of real UI code.
+        _rendered_chars = root_info.get("htmlLength", 0)
+        _buttons_count = func_results.get("buttons", {}).get("found", 0)
+        _navs_count = func_results.get("nav_tabs", {}).get("found", 0)
+        
+        if _rendered_chars < 500 and _buttons_count == 0 and _navs_count == 0:
+            functional_failures.append(
+                f"EMPTY SHELL: Page rendered only {_rendered_chars} chars with 0 buttons and 0 nav items. "
+                f"This is an empty wrapper shell, not a functional module. Likely cause: LLM repair stripped "
+                f"domain view imports (./WeatherView, ./OceanicIntelligenceView, etc.) and replaced them with "
+                f"empty stubs, discarding all generated *View.tsx files. Fix: ensure ESBUILD PRE-FLIGHT copies "
+                f"all domain view files to temp directory before bundling, and never send index.tsx to LLM when "
+                f"esbuild fails with 'Could not resolve' errors."
+            )
+        
         result["functional_failures"] = functional_failures
 
         if functional_failures:

@@ -20,6 +20,54 @@ if not logger.handlers:
     handler.setFormatter(formatter)
     logger.addHandler(handler)
 
+from core.build_lock import is_build_lock_active, read_build_lock, remove_build_lock
+
+
+def _is_build_lock_active(module_path: str) -> bool:
+    """
+    Returns True if module_path has an ACTIVE (non-stale) .building lock.
+    FIX 6: Uses PID + heartbeat system. A lock is stale only if:
+    1. Heartbeat timestamp is older than 5 minutes AND
+    2. The owning PID is no longer alive
+    """
+    import time
+    lock_path = os.path.join(module_path, ".building")
+    
+    if is_build_lock_active(lock_path):
+        return True
+    
+    lock_data = read_build_lock(lock_path)
+    if lock_data is None:
+        return False
+    
+    heartbeat_age = time.time() - lock_data.get("heartbeat", lock_data["timestamp"])
+    
+    try:
+        os.remove(lock_path)
+    except Exception:
+        pass
+    module_name = os.path.basename(module_path)
+    narrate(
+        "Integrity Monitor",
+        f"STALE LOCK: '{module_name}' had an orphaned .building lock "
+        f"({heartbeat_age / 60:.0f} min old) — removed during discovery/registration.",
+    )
+    try:
+        from memory_system.memory_core import MemoryEngine
+        MemoryEngine().log_repair_attempt(
+            module_name=module_name,
+            category="build_lock",
+            issue_text=(
+                f"Orphaned .building lock detected during discovery/registration and "
+                f"auto-cleared after {heartbeat_age / 60:.0f} minutes — the build/repair that "
+                "created it never completed cleanly."
+            ),
+            outcome="stale_lock",
+        )
+    except Exception:
+        pass
+    return False
+
 # Global REGISTRY
 REGISTRY: Dict[str, Dict[str, Any]] = {}
 
@@ -74,6 +122,7 @@ def load_module_entrypoint(module_folder: str, config: Dict[str, Any]) -> Dict[s
     module_name = config["name"]
     entrypoint_rel_path = config["entrypoint"]
     entrypoint_abs_path = os.path.join(MODULES_DIR, module_folder, entrypoint_rel_path)
+    module_dir = os.path.dirname(entrypoint_abs_path)
     
     try:
         # Load module specific .env if it exists
@@ -84,6 +133,10 @@ def load_module_entrypoint(module_folder: str, config: Dict[str, Any]) -> Dict[s
 
         # Requirement: Fresh imports (no stale Python import cache)
         clear_module_cache(module_folder)
+
+        # Add module directory to sys.path so sibling imports resolve (e.g., weather_routes)
+        if module_dir not in sys.path:
+            sys.path.insert(0, module_dir)
 
         module_key = f"module_{module_folder}"
         spec = importlib.util.spec_from_file_location(module_key, entrypoint_abs_path)
@@ -136,9 +189,9 @@ def run_discovery_and_registration():
         module_path = os.path.join(MODULES_DIR, folder)
         json_path = os.path.join(module_path, "module.json")
         
-        # SKIP if build lock is present — this prevents the Integrity Monitor from
+        # SKIP if build lock is active — this prevents the Integrity Monitor from
         # racing with the Lead Engineer during sequential construction.
-        if os.path.exists(os.path.join(module_path, ".building")):
+        if _is_build_lock_active(module_path):
             continue
 
         try:

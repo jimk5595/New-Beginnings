@@ -9,7 +9,7 @@ def audit_file_operation(filepath: str):
     try:
         from tools.project_map import ProjectMap
         project_root = str(ProjectMap().root_dir).replace('\\', '/')
-    except:
+    except Exception:
         project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..")).replace('\\', '/')
     
     # Normalize for comparison
@@ -22,8 +22,14 @@ def audit_file_operation(filepath: str):
     if rel_path.startswith('..'):
          raise PermissionError(f"CRITICAL ERROR: Attempt to access outside project root: {rel_path}")
 
-    # 1.1 POLLUTION CHECK: Block redundant backend nesting
-    if "backend/backend" in rel_path or "backend/frontend/backend" in rel_path:
+    # 1.1 POLLUTION CHECK: Block redundant backend nesting.
+    # Was a bare substring check ("backend/backend" in rel_path), which also matched
+    # legitimate names like "backend/backend_tools/x.py" or "backend/backend-utils/y.py".
+    # Match on whole path segments instead so only an actual nested "backend" folder
+    # trips this.
+    import re as _re_guard
+    if _re_guard.search(r'(?:^|/)backend/backend(?:/|$)', rel_path) or \
+       _re_guard.search(r'(?:^|/)frontend/backend(?:/|$)', rel_path):
          raise PermissionError(f"POLLUTION VIOLATION: Illegal nested backend structure detected: {rel_path}")
 
     # 2. TS-ONLY RULE: JavaScript is strictly FORBIDDEN in modules.
@@ -60,16 +66,26 @@ def audit_file_operation(filepath: str):
     # Granted system-wide access for oversight and configuration.
     management_group = ["eliza"]
     
-    is_software_engineer = any(se in current_persona for se in software_engineers)
-    is_web_developer = any(wd in current_persona for wd in web_developers)
-    is_management = any(mg in current_persona for mg in management_group)
+    # Previously these used `name in current_persona` substring matching, which meant
+    # any persona whose name happened to CONTAIN a listed name (or vice versa) would
+    # match — e.g. a persona named "not_eliza_test" would satisfy `"eliza" in
+    # current_persona`. Use exact membership against the known persona name lists.
+    is_software_engineer = current_persona in software_engineers
+    is_web_developer = current_persona in web_developers
+    is_management = current_persona in management_group
 
     # 4. MODULE-SCOPE & TEAM ACCESS RULES
     parts = rel_path.split('/')
     allowed_root_files = [".env", ".gitignore", "system_manifest.json", "backend/system_manifest.json", "MANAGEMENT_README.md", "memory_bridge.py", "dashboard.entry", "test_models.py", "validator.py", "build.py", "llm_router.py"]
     
-    category = os.environ.get("CURRENT_TASK_CATEGORY", "executive")
-    current_module = os.environ.get("CURRENT_MODULE", "").lower()
+    # CURRENT_TASK_CATEGORY/CURRENT_MODULE are read from the per-asyncio-Task
+    # contextvars in core/task_scope.py, not os.environ — os.environ is a single
+    # process-wide dict, so concurrently running build/repair tasks previously
+    # raced on these exact keys, letting one task clear or overwrite another's
+    # scope mid-flight (see core/task_scope.py for the full explanation).
+    from core.task_scope import get_current_task_category, get_current_module
+    category = get_current_task_category() or "executive"
+    current_module = get_current_module().lower()
 
     # 4.1 EXPANSION LOCK: During expansion/build, direct writes to modules are forbidden.
     # Modules MUST be returned as a JSON blob to the BuildGate.
@@ -92,9 +108,6 @@ def audit_file_operation(filepath: str):
         else:
             print(f"SUDO AUDIT PASSED: Authorized group member '{current_persona}' granted system-wide access to '{rel_path}'.")
             return
-    
-    category = os.environ.get("CURRENT_TASK_CATEGORY", "executive")
-    current_module = os.environ.get("CURRENT_MODULE", "").lower()
     
     # Dashboard and specific root files are exempt from the backend/modules/ rule
     is_dashboard = rel_path == "frontend/index.html" or rel_path.startswith("frontend/dashboard/")

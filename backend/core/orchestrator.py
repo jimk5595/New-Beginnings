@@ -3,16 +3,15 @@ import json
 import asyncio
 import logging
 import time
-from typing import Dict, Any, List, Optional
-from dataclasses import asdict
+from typing import Dict, Any, List
 
 from schemas.task_classifier import task_classifier
 from schemas.delegation_engine import delegation_engine
-from llm_router import call_gemini_with_tools, call_llm_async, stop_all_builds
+from llm_router import call_gemini_with_tools, stop_all_builds
 from persona_logger import narrate
 from core.config import Config
 from core.protocol import REASONING_PROTOCOL
-from task_models import PipelineRequest, PipelineResponse
+from core import task_scope
 
 logger = logging.getLogger("UnifiedOrchestrator")
 logger.setLevel(logging.INFO)
@@ -31,6 +30,7 @@ class UnifiedOrchestrator:
         self._background_tasks = {} # task_id -> task_object
         self._daemons = {} # daemon_id -> task_object
         self._pending_notifications: Dict[str, list] = {} # session_id -> [messages]
+        self._active_sse_sessions: set = set()  # All currently connected SSE session IDs
         
         # Async restore daemons — only schedule if an event loop is already running
         # (import-time instantiation happens before uvicorn's loop starts)
@@ -99,14 +99,50 @@ class UnifiedOrchestrator:
         # Conversational Fast-path: If the classifier explicitly said 'conversational',
         # skip all auto-daemon/background logic to prevent misfires.
         if category == "conversational":
-            # Just check for explicit stop commands even in conversational mode
-            if text_lower.strip() in ("stop", "stop everything", "cancel"):
+            # CRITICAL: Check for stop commands FIRST, before feedback parser
+            # The feedback parser can trigger recursive builds, so stop must take priority
+            if original_text.strip().lower() in ("stop", "stop everything", "cancel", "halt", "abort"):
                 stop_all_builds() # Global signal for sequential loops
                 count_bt = len(self._background_tasks)
                 count_d = len(self._daemons)
                 for tid in list(self._background_tasks.keys()): await self.stop_task(tid)
                 for did in list(self._daemons.keys()): await self.stop_daemon(did)
                 return {"response": "Standing down. All processes halted.", "status": "STOPPED"}
+            
+            # FEEDBACK PARSING: Extract actionable feedback and execute repairs
+            from core.feedback_parser import feedback_parser
+            feedback_items = feedback_parser.parse(original_text)
+            
+            if feedback_parser.has_actionable_feedback(feedback_items):
+                repair_targets = feedback_parser.get_repair_targets(feedback_items)
+                preserve_targets = feedback_parser.get_preserve_targets(feedback_items)
+                
+                if repair_targets:
+                    narrate("Eliza", f"Feedback parsed: REPAIR {list(repair_targets.keys())}, PRESERVE {preserve_targets}")
+                    
+                    # Log feedback to memory
+                    try:
+                        from memory_system.memory_core import MemoryEngine
+                        mem = MemoryEngine()
+                        for component, reason in repair_targets.items():
+                            mem.log_experience('lessons_learned', {
+                                'module_name': 'user_feedback',
+                                'mistake': f"User feedback: {component} needs repair - {reason}",
+                                'fix': 'Targeted repair requested',
+                                'status': 'feedback'
+                            })
+                    except Exception:
+                        pass
+                    
+                    # Execute targeted repair
+                    repair_prompt = "TARGETED REPAIR based on user feedback:\n\n"
+                    repair_prompt += f"COMPONENTS TO FIX: {', '.join(repair_targets.keys())}\n"
+                    repair_prompt += f"REASONS: {'; '.join(repair_targets.values())}\n"
+                    if preserve_targets:
+                        repair_prompt += f"COMPONENTS TO PRESERVE (do not modify): {', '.join(preserve_targets)}\n"
+                    repair_prompt += "\nExecute repairs now. No clarifying questions - proceed with best judgment."
+                    
+                    return await self.handle_task(repair_prompt, background=True, attachments=attachments)
             
             # DETECT PERSONA NAME IN CONVERSATIONAL PROMPT
             # If the user says "Marcus, why..." it should go to Marcus, not Eliza.
@@ -122,7 +158,7 @@ class UnifiedOrchestrator:
                 
                 for p in sorted_personas:
                     pname = p["name"].lower()
-                    pid = p["id"].lower()
+                    p["id"].lower()
                     first_name = pname.split()[0] if " " in pname else pname
                     
                     if pname in _user_msg_lower or (len(first_name) > 2 and first_name in _user_msg_lower):
@@ -164,6 +200,10 @@ class UnifiedOrchestrator:
             return {"response": self._summarize_active_tasks(), "status": "STATUS"}
 
         # STOP INTENT: natural phrasing, with optional persona targeting
+        # CRITICAL: Only trigger if the message is PRIMARILY a stop command, not if it
+        # contains stop-related words in a conversational context. This prevents accidental
+        # build cancellation when users ask questions like "why did the build stop?" or
+        # "can you stop making this mistake?"
         stop_signals = [
             "stop the build", "stop the task", "stop building", "stop that",
             "cancel the build", "cancel the task", "cancel that", "cancel it",
@@ -173,7 +213,10 @@ class UnifiedOrchestrator:
             "stand down", "pause the build", "stop everything", "stop all",
             "stop stop stop", "kill server", "shut down",
         ]
-        if any(kw in _user_lower for kw in stop_signals):
+        # Check if message is primarily a stop command (short and contains stop signal)
+        # or if it's a longer conversational message that happens to mention stop
+        _is_primary_stop = any(kw in _user_lower for kw in stop_signals) and len(_user_lower) < 100
+        if _is_primary_stop:
             stop_all_builds()
             if "everything" in _user_lower or "all" in _user_lower or _user_lower == "stop":
                 count_bt = len(self._background_tasks)
@@ -238,10 +281,24 @@ class UnifiedOrchestrator:
             narrate("Eliza", "Executive Decision: Detected monitoring/persistent intent. Auto-activating Daemon mode.")
 
         # Auto-Background: Build, Create, Generate, Complex
+        # CRITICAL: Only auto-activate if classifier said it's a build task
         build_keywords = ["build a", "create a", "generate a", "make a", "new module", "complex build"]
-        if any(kw in _orig_lower for kw in build_keywords) and not background and not daemon and not _is_conversational:
+        _is_build_category = category in ("build", "complex_build", "web_build", "expansion")
+        if any(kw in _orig_lower for kw in build_keywords) and not background and not daemon and not _is_conversational and _is_build_category:
             background = True
             narrate("Eliza", "Executive Decision: Detected build/construction intent. Auto-activating Background mode.")
+
+        # Auto-Background: Patch/Repair tasks MUST also run in background. The direct/
+        # synchronous path (_execute_task_direct) has no BUILD FAILED/WARNING detection
+        # and never cleans up orphaned .building lock files on failure — only
+        # _execute_task_background does both. Repair prompts rarely contain the literal
+        # "build a"/"create a" phrases above, so without this they silently fell through
+        # to the direct path and were always reported as "COMPLETED" regardless of the
+        # actual repair outcome, and any failure left a stale .building lock that
+        # permanently hid the module from RepairOrchestrator's monitoring loop.
+        if _is_maintenance and not background and not daemon:
+            background = True
+            narrate("Eliza", "Executive Decision: Detected repair/patch intent. Auto-activating Background mode for failure detection and lock cleanup.")
 
         # 2. DELEGATION & PERSONA SELECTION
         orch_data = self._get_orchestration_data(text, category)
@@ -266,8 +323,9 @@ class UnifiedOrchestrator:
         narrate("Eliza", f"Delegating '{category}' task to {assigned_to} ({persona.get('role', 'Specialist')})")
         
         # 3. TECHNICAL vs CONVERSATIONAL ROUTING
-        technical_categories = ["build", "complex_build", "web_build", "expansion", "patch", "repair", "integration", "system", "architecture"]
-        # "conversational" is always non-technical regardless of what else is detected
+        # CRITICAL: "system" is NOT a build category - it's analysis/diagnostics
+        technical_categories = ["build", "complex_build", "web_build", "expansion", "patch", "repair", "integration", "architecture"]
+        # "conversational" and "system" are always non-technical regardless of what else is detected
         is_technical = category in technical_categories
 
         # Prepare System Instruction
@@ -328,7 +386,9 @@ class UnifiedOrchestrator:
     async def _run_daemon_loop(self, daemon_id: str, text: str, sys_instr: str, category: str, assigned_to: str, orch_data: dict, is_technical: bool, session_id: str = "default"):
         """Continuous execution loop for 'Always-On' monitoring."""
         narrate(assigned_to, f"DAEMON ACTIVATED: Starting continuous monitoring for '{category}'...")
-        import time
+        
+        _consecutive_errors = 0
+        _max_backoff = 3600  # Max 1 hour backoff
         
         while daemon_id in self._daemons:
             try:
@@ -356,10 +416,14 @@ class UnifiedOrchestrator:
                 
                 # Log heartbeat
                 logger.info(f"Daemon {daemon_id} ({assigned_to}) completed monitoring cycle.")
+                _consecutive_errors = 0  # Reset on success
                 
             except Exception as e:
-                logger.error(f"Daemon {daemon_id} encountered error: {e}")
-                await asyncio.sleep(60) # Back off on error
+                _consecutive_errors += 1
+                _backoff = min(60 * (2 ** (_consecutive_errors - 1)), _max_backoff)
+                logger.error(f"Daemon {daemon_id} encountered error (consecutive: {_consecutive_errors}, backoff: {_backoff}s): {e}")
+                await asyncio.sleep(_backoff)
+                continue  # Skip normal wait, use backoff
                 
             # Configurable wait period (Default 30 minutes for monitoring)
             await asyncio.sleep(1800) 
@@ -398,25 +462,74 @@ class UnifiedOrchestrator:
         return ""
 
     def _set_task_scope(self, category: str, task_text: str) -> str:
-        """Sets CURRENT_TASK_CATEGORY and CURRENT_MODULE env vars for file guard enforcement.
+        """Sets the CURRENT_TASK_CATEGORY/CURRENT_MODULE task-scope contextvars (see
+        core/task_scope.py) for file guard enforcement. Uses contextvars rather than
+        os.environ so concurrent asyncio Tasks never see/clear each other's scope.
         Returns the module name that was locked (empty string if none)."""
-        os.environ["CURRENT_TASK_CATEGORY"] = category
         if category in ("patch", "repair"):
             mod_name = self._extract_module_name(task_text)
             if mod_name:
-                os.environ["CURRENT_MODULE"] = mod_name
+                task_scope.set_task_scope(category, mod_name)
                 narrate("Eliza", f"Patch/Repair scope locked to module: '{mod_name}' — writes outside backend/modules/{mod_name}/ are blocked.")
                 return mod_name
             else:
-                os.environ.pop("CURRENT_MODULE", None)
+                task_scope.set_task_scope(category, "")
         else:
-            os.environ.pop("CURRENT_MODULE", None)
+            task_scope.set_task_scope(category, "")
         return ""
 
     def _clear_task_scope(self):
-        """Clears task scope env vars after execution completes."""
-        os.environ.pop("CURRENT_TASK_CATEGORY", None)
-        os.environ.pop("CURRENT_MODULE", None)
+        """Clears this task's scope contextvars after execution completes."""
+        task_scope.clear_task_scope()
+
+    def _classify_build_completion(self, completion_text) -> tuple:
+        """
+        Inspects a task's response text for the "BUILD FAILED"/"BUILD WARNING" markers
+        that llm_router.py's build/repair pipeline returns on every non-success exit
+        path (it never raises — it always returns such a dict). Shared by both the
+        direct and background execution paths so status reporting is consistent
+        regardless of which path a task takes.
+        Returns (build_not_ok, build_actually_failed, build_has_warning).
+        """
+        if isinstance(completion_text, dict):
+            completion_text = completion_text.get("text", str(completion_text))
+        stripped = completion_text.strip() if isinstance(completion_text, str) else ""
+        # Every llm_router.py failure/warning exit returns the marker at position 0
+        # today, but relying on strict startswith() means a single future call site
+        # that prefixes the marker with even one character of context (a narration
+        # tag, a retry-count note, etc.) would silently fall through this check and
+        # get reported to the user as "✅ completed". Search a bounded window at the
+        # front of the text instead of requiring an exact position-0 match — wide
+        # enough to tolerate a short prefix, narrow enough that it can't accidentally
+        # match the marker text appearing deep inside unrelated LLM prose.
+        _head = stripped[:120]
+        # "BUILD STOPPED" (user-requested halt mid-construction, llm_router.py's per-file
+        # _BUILD_STOPPED check) previously matched neither "BUILD FAILED" nor "BUILD WARNING",
+        # so build_not_ok was False and the task was reported "✅ completed" to the user even
+        # though the build was deliberately aborted and the module is incomplete/non-functional.
+        build_actually_failed = "BUILD FAILED" in _head or "BUILD STOPPED" in _head
+        build_has_warning = "BUILD WARNING" in _head
+        return (build_actually_failed or build_has_warning), build_actually_failed, build_has_warning
+
+    def _cleanup_stale_build_lock(self, text: str):
+        """
+        Removes an orphaned modules/<name>/.building lock file. llm_router.py writes
+        this lock at the start of a build/repair and only removes it after a
+        successful esbuild integration. Every failure or crash exit otherwise leaves
+        it on disk, which permanently hides the module from RepairOrchestrator's
+        monitoring loop (it skips any module with this lock present). Must be called
+        on every non-success outcome, on both the direct and background paths, and on
+        unhandled exceptions — not just the clean "BUILD FAILED" text return.
+        """
+        try:
+            fail_mod_name = self.delegation._extract_module_name(text)
+            if fail_mod_name:
+                lock_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), "modules", fail_mod_name, ".building")
+                if os.path.exists(lock_path):
+                    os.remove(lock_path)
+                    narrate("Integrity Monitor", f"Removed stale .building lock for '{fail_mod_name}' after build failure — module is no longer stuck.")
+        except Exception as _lock_e:
+            narrate("Integrity Monitor", f"WARNING: Failed to remove .building lock after build failure — module may remain stuck and hidden from repair monitoring: {_lock_e}")
 
     async def _execute_task_direct(self, text: str, sys_instr: str, category: str, assigned_to: str, orch_data: dict, is_technical: bool, attachments: List[str] = None, session_id: str = "default", user_name: str = "default") -> Dict[str, Any]:
         """Synchronous execution (waits for result)."""
@@ -437,8 +550,36 @@ class UnifiedOrchestrator:
                     attachments=attachments,
                     history=session_history
                 )
+            except asyncio.CancelledError:
+                # CancelledError is a BaseException and bypasses `except Exception` below.
+                # Without this, cancelling a direct (non-background) technical task left
+                # modules/<name>/.building on disk forever, hiding the module from
+                # RepairOrchestrator's monitoring loop.
+                self._cleanup_stale_build_lock(text)
+                narrate("Integrity Monitor", f"Technical task for {assigned_to} was cancelled.")
+                raise
+            except Exception as e:
+                # Unhandled exception during a technical task (timeout, crash, etc.)
+                # previously propagated straight out of handle_task with no status
+                # reporting and no lock cleanup. Classify it as a failure explicitly.
+                logger.error(f"Technical task failed for {assigned_to}: {e}")
+                self._cleanup_stale_build_lock(text)
+                narrate("Integrity Monitor", f"CRITICAL: Technical task for {assigned_to} failed: {e}")
+                return {
+                    "response": {"text": f"BUILD FAILED: Unhandled error — {e}", "thought_signature": None},
+                    "category": category,
+                    "assigned_to": assigned_to,
+                    "status": "FAILED",
+                    "orchestration": orch_data
+                }
             finally:
                 self._clear_task_scope()
+
+            completion_text = result_dict.get("text", "")
+            build_not_ok, _, _ = self._classify_build_completion(completion_text)
+            if build_not_ok:
+                self._cleanup_stale_build_lock(text)
+
             _user_hist_msg = text.rsplit("CURRENT_USER_INPUT:", 1)[-1].strip() if "CURRENT_USER_INPUT:" in text else text
             history_mgr.add_message("user", _user_hist_msg)
             history_mgr.add_message("assistant", result_dict.get("text", ""), thought_signature=result_dict.get("thought_signature"))
@@ -446,7 +587,7 @@ class UnifiedOrchestrator:
                 "response": result_dict,
                 "category": category,
                 "assigned_to": assigned_to,
-                "status": "COMPLETED",
+                "status": "FAILED" if build_not_ok else "COMPLETED",
                 "orchestration": orch_data
             }
         
@@ -493,10 +634,45 @@ class UnifiedOrchestrator:
         """Asynchronous execution (runs in background)."""
         try:
             result_data = await self._execute_task_direct(text, sys_instr, category, assigned_to, orch_data, is_technical, attachments=attachments, session_id=session_id)
-            self.active_tasks[task_id]["status"] = "COMPLETED"
+
+            # Determine actual success/failure — _execute_task_direct always returns
+            # status "COMPLETED"/"OK" even when the underlying build pipeline returned
+            # a "BUILD FAILED: ..." text payload (every failure exit in llm_router.py's
+            # build pipeline returns such a dict rather than raising). Blindly trusting
+            # the dict-level status here caused failed builds to be reported to the user
+            # as "✅ ... has completed the task. BUILD FAILED ..." — a checkmark on a
+            # failure. Inspect the actual response text for the failure marker.
+            completion_text = result_data.get("response", "")
+            # "BUILD WARNING: ... integration failed" is ALSO a failure from the user's
+            # perspective — the module was written to disk but esbuild bundling failed,
+            # so the module does not actually work. Treating only "BUILD FAILED" as a
+            # failure left every "BUILD WARNING" exit falsely reported as "✅ completed".
+            # Shared with _execute_task_direct via _classify_build_completion so both
+            # paths agree on what counts as a failure.
+            _build_not_ok, _build_actually_failed, _build_has_warning = self._classify_build_completion(completion_text)
+            if isinstance(completion_text, dict):
+                completion_text = completion_text.get("text", str(completion_text))
+
+            self.active_tasks[task_id]["status"] = "FAILED" if _build_not_ok else "COMPLETED"
             self.active_tasks[task_id]["result"] = result_data["response"]
-            
-            # Log completion to memory
+            if _build_not_ok:
+                self.active_tasks[task_id]["error"] = completion_text[:2000]
+
+                # CRITICAL: llm_router.py's build pipeline writes a modules/<name>/.building
+                # lock file at the start of a build (to stop the Integrity Monitor's
+                # run_discovery_and_registration() from racing with in-progress writes) and
+                # only removes it AFTER a successful esbuild integration (tools/integration.py).
+                # Every "BUILD FAILED: ..." / "BUILD WARNING: ... integration failed" exit
+                # path never reaches that point, so the lock file was orphaned on disk —
+                # permanently hiding the module from discovery and making
+                # repair_orchestrator.py treat it as "still building" forever, even though
+                # the task itself already reported failure to the user. Clean it up here so
+                # a failed/broken build doesn't leave the module stuck in limbo.
+                # (_execute_task_direct already attempts this cleanup itself; calling it
+                # again here is a harmless no-op if the lock is already gone.)
+                self._cleanup_stale_build_lock(text)
+
+            # Log completion/failure to memory
             try:
                 from memory_system.memory_core import MemoryEngine
                 engine = MemoryEngine()
@@ -505,31 +681,76 @@ class UnifiedOrchestrator:
                     role=orch_data["persona_details"].get("role", "Specialist"),
                     category=category,
                     module="Background Worker",
-                    description=f"COMPLETED BACKGROUND TASK: {text[:200]}"
+                    description=f"{'FAILED' if _build_not_ok else 'COMPLETED'} BACKGROUND TASK: {text[:200]}"
                 )
             except Exception:
                 pass
-                
-            narrate("Eliza", f"SUCCESS: Background task {task_id} ({category}) completed by {assigned_to}.")
-            # Push a chat notification so the frontend can display build completion
-            completion_text = result_data.get("response", "")
-            if isinstance(completion_text, dict):
-                completion_text = completion_text.get("text", str(completion_text))
-            notification_msg = f"✅ {assigned_to} has completed the {category} task. {completion_text[:8000] if completion_text else 'All files written and module is now active.'}"
+
+            if _build_not_ok:
+                narrate("Eliza", f"FAILED: Background task {task_id} ({category}) by {assigned_to} did not complete — {completion_text[:300]}")
+            else:
+                narrate("Eliza", f"SUCCESS: Background task {task_id} ({category}) completed by {assigned_to}.")
+            # Push a chat notification so the frontend can display build completion/failure
+            if _build_actually_failed:
+                notification_msg = f"❌ {assigned_to} FAILED the {category} task. {completion_text[:8000]}"
+            elif _build_has_warning:
+                notification_msg = f"⚠️ {assigned_to} could NOT complete the {category} task — module was written but does not work. {completion_text[:8000]}"
+            else:
+                notification_msg = f"✅ {assigned_to} has completed the {category} task. {completion_text[:8000] if completion_text else 'All files written and module is now active.'}"
+            
+            # Broadcast to ALL active SSE sessions (not just the originating session)
+            # This handles SSE reconnections and session ID mismatches
+            notification_payload = {
+                "sender": "eliza",
+                "text": notification_msg,
+                "assigned_to": assigned_to,
+            }
+            
+            # Send to originating session
+            if session_id not in self._pending_notifications:
+                self._pending_notifications[session_id] = []
+            self._pending_notifications[session_id].append(notification_payload)
+            
+            # Also broadcast to all other active SSE sessions
+            for active_session_id in list(self._active_sse_sessions):
+                if active_session_id != session_id:
+                    if active_session_id not in self._pending_notifications:
+                        self._pending_notifications[active_session_id] = []
+                    self._pending_notifications[active_session_id].append(notification_payload.copy())
+        except asyncio.CancelledError:
+            # CancelledError is a BaseException (Python 3.8+), so it is NOT caught by the
+            # `except Exception` below. Without this explicit handler, cancelling a build
+            # (via stop_task / "never mind" / an update-intent restart) left the
+            # modules/<name>/.building lock on disk forever — permanently hiding the
+            # module from RepairOrchestrator's monitoring loop. Same cleanup as the
+            # Exception path, then re-raise so cancellation semantics are preserved.
+            self._cleanup_stale_build_lock(text)
+            narrate("Integrity Monitor", f"Task {task_id} was cancelled by user.")
             if session_id not in self._pending_notifications:
                 self._pending_notifications[session_id] = []
             self._pending_notifications[session_id].append({
                 "sender": "eliza",
-                "text": notification_msg,
+                "text": f"⚠️ {assigned_to}'s {category} task was cancelled.",
                 "assigned_to": assigned_to,
             })
-        except asyncio.CancelledError:
-            narrate("Integrity Monitor", f"Task {task_id} was cancelled by user.")
+            raise
         except Exception as e:
             logger.error(f"Background task {task_id} failed: {e}")
             self.active_tasks[task_id]["status"] = "FAILED"
             self.active_tasks[task_id]["error"] = str(e)
+            # Same stale-lock problem as the BUILD FAILED/WARNING text path above:
+            # an unhandled exception here previously left modules/<name>/.building
+            # orphaned on disk, permanently hiding the module from
+            # repair_orchestrator.py's monitoring loop.
+            self._cleanup_stale_build_lock(text)
             narrate("Integrity Monitor", f"CRITICAL: Background task {task_id} failed for {assigned_to}: {str(e)}")
+            if session_id not in self._pending_notifications:
+                self._pending_notifications[session_id] = []
+            self._pending_notifications[session_id].append({
+                "sender": "eliza",
+                "text": f"❌ {assigned_to}'s {category} task failed: {str(e)[:500]}",
+                "assigned_to": assigned_to,
+            })
         finally:
             if task_id in self._background_tasks:
                 del self._background_tasks[task_id]

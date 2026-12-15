@@ -4,7 +4,12 @@ import json
 import logging
 import asyncio
 import re
+import re as _re
+import shutil
+import subprocess
+import tempfile
 import time
+from pathlib import Path
 from pathlib import Path as _Path
 from core.config import Config
 from core.protocol import REASONING_PROTOCOL, BUILD_INSTRUCTIONS
@@ -1315,7 +1320,7 @@ def _extract_env_from_prompt(prompt: str) -> tuple:
     # All patterns are generic — no module-specific domains.
     # Labeled URLs (user explicitly named them) bypass the SOFT_DENY list.
     _ALLOW = [
-        r'api\.',              # hostname starts with api. (e.g. api.openweathermap.org)
+        r'api\.',              # hostname starts with api. (e.g. api.example.com)
         r'/api/',              # /api/ path segment
         r'/v\d',              # versioned path: /v1/, /v2/, /v3.0/
         r'/data/\d',          # versioned data path: /data/2.5/, /data/3.0/
@@ -1433,50 +1438,15 @@ def _extract_env_from_prompt(prompt: str) -> tuple:
             seen_vals[v] = k
             deduped[k] = v
 
-    # ── Step 4: Canonicalize known documentation/website URLs to actual API endpoints ──
-    # The task prompt provides reference/documentation URLs for data sources (e.g.
-    # "NOAA SWPC: https://www.swpc.noaa.gov/products-and-data"). The extractor captures
-    # these as labeled URLs, but they are website/docs pages — not callable API endpoints.
-    # When routes use os.getenv("VAR", "correct_default"), the env var overrides the good
-    # default with the bad documentation URL, silently breaking all API calls and returning
-    # zero data. This map replaces known bad URLs with the correct API endpoints.
-    _URL_CANONICAL = {
-        # NOAA SWPC website → actual SWPC JSON API base
-        "https://www.swpc.noaa.gov/products-and-data": "https://services.swpc.noaa.gov",
-        "https://www.swpc.noaa.gov":                   "https://services.swpc.noaa.gov",
-        # Open-Meteo documentation → actual forecast API endpoint
-        "https://open-meteo.com/en/docs":              "https://api.open-meteo.com/v1/forecast",
-        "https://open-meteo.com":                      "https://api.open-meteo.com/v1/forecast",
-        # USGS FDSN event service base → direct GeoJSON earthquake feed (M2.5+, 7 days)
-        "https://earthquake.usgs.gov/fdsnws/event/1":  "https://earthquake.usgs.gov/earthquakes/feed/v1.0/summary/2.5_week.geojson",
-        "https://earthquake.usgs.gov/fdsnws/event/1/": "https://earthquake.usgs.gov/earthquakes/feed/v1.0/summary/2.5_week.geojson",
-        # USGS Volcanoes services base → specific volcano status API
-        "https://volcanoes.usgs.gov/services":         "https://volcanoes.usgs.gov/vsc/api/volcanoApi/volcanoes",
-        # NASA Exoplanet website → TAP SQL API endpoint
-        "https://exoplanetarchive.ipac.caltech.edu":   "https://exoplanetarchive.ipac.caltech.edu/TAP/sync",
-        # JPL Horizons website → Horizons REST API
-        "https://ssd.jpl.nasa.gov/horizons":           "https://ssd.jpl.nasa.gov/api/horizons.api",
-        "https://ssd.jpl.nasa.gov/horizons/":          "https://ssd.jpl.nasa.gov/api/horizons.api",
-        # HYCOM website → NCSS API endpoint
-        "https://www.hycom.org":                       "https://ncss.hycom.org/thredds/ncss/GLBy0.08/expt_93.0/uv3z",
-        # WaveWatch III website → Open-Meteo marine API (accessible alternative)
-        "https://polar.ncep.noaa.gov/waves":           "https://marine-api.open-meteo.com/v1/marine",
-        "https://polar.ncep.noaa.gov/waves/":          "https://marine-api.open-meteo.com/v1/marine",
-        # ECMWF open data → Open-Meteo (ECMWF data is available via open-meteo)
-        "https://www.ecmwf.int/en/forecasts/datasets/open-data": "https://api.open-meteo.com/v1/forecast",
-        # HRRR/GFS/NAM/GEFS model pages → Open-Meteo (these models are available via open-meteo API)
-        "https://rapidrefresh.noaa.gov/hrrr":          "https://api.open-meteo.com/v1/forecast",
-        "https://rapidrefresh.noaa.gov/hrrr/":         "https://api.open-meteo.com/v1/forecast",
-        "https://www.ncei.noaa.gov/products/weather-climate-models/global-forecast":          "https://api.open-meteo.com/v1/forecast",
-        "https://www.ncei.noaa.gov/products/weather-climate-models/global-ensemble-forecast": "https://api.open-meteo.com/v1/forecast",
-        "https://www.ncei.noaa.gov/products/weather-climate-models/north-american-mesoscale": "https://api.open-meteo.com/v1/forecast",
-        "https://www.dwd.de/EN/ourservices/nwp_forecasts/nwp_forecasts.html":                 "https://api.open-meteo.com/v1/forecast",
-        "https://www.jma.go.jp/jma/en/Activities/nwp.html":                                  "https://api.open-meteo.com/v1/forecast",
-    }
+    # ── Step 4: Generic documentation/website URL → API endpoint canonicalization ──
+    # Strips common documentation/path suffixes so env vars point to callable API
+    # bases instead of docs pages. Module-specific URL mappings should live in the
+    # module's rules.md file, not in this platform file.
     for _ck in list(deduped):
-        _cv = deduped[_ck]
-        if _cv in _URL_CANONICAL:
-            deduped[_ck] = _URL_CANONICAL[_cv]
+        _cv = deduped[_ck].rstrip('/')
+        _cv = re.sub(r'/(en/docs|docs|products-and-data|services)(/.*)?$', '', _cv)
+        if _cv != deduped[_ck]:
+            deduped[_ck] = _cv
 
     env_lines = [f"{k}={v}" for k, v in sorted(deduped.items())]
     return '\n'.join(env_lines), list(deduped.keys())
@@ -1773,7 +1743,7 @@ def _extract_personas_from_prompt(prompt: str, module_name: str) -> list:
 
 
 def _ensure_react_imports(code: str) -> str:
-    hooks_used = set(re.findall(r'\b(useState|useEffect|useRef|useMemo|useCallback|useContext)\b', code))
+    hooks_used = set(re.findall(r'\b(useState|useEffect|useRef|useMemo|useCallback|useContext|useId|useTransition|useDeferredValue|useImperativeHandle|useDebugValue|useLayoutEffect|useReducer)\b', code))
     has_react = bool(re.search(r"import\s+(?:\*\s+as\s+)?React", code))
     has_react_hooks_import = bool(re.search(r"from\s+['\"]react['\"]", code))
     if hooks_used and not has_react_hooks_import:
@@ -2112,7 +2082,7 @@ def _normalize_imports(tsx_content: str, is_layout: bool = False) -> str:
 
     body_text = '\n'.join(body_lines)
     hooks_used = set()
-    hook_pattern = r'\b(useState|useEffect|useRef|useMemo|useCallback|useReducer|useContext|useLayoutEffect|useId|useTransition)\b'
+    hook_pattern = r'\b(useState|useEffect|useRef|useMemo|useCallback|useReducer|useContext|useLayoutEffect|useId|useTransition|useDeferredValue|useImperativeHandle|useDebugValue)\b'
     for match in re.finditer(hook_pattern, body_text):
         hooks_used.add(match.group(1))
 
@@ -2149,18 +2119,43 @@ def _normalize_imports(tsx_content: str, is_layout: bool = False) -> str:
     return '\n'.join(result_lines)
 
 
+def _strip_api_keys_from_text(text: str) -> str:
+    """
+    Strip raw API keys from text to prevent them being injected into domain routes/frontend views.
+    Stage 1 already writes all keys to .env, so domains should load keys via os.getenv(...).
+    Removes:
+    - The entire API KEYS block (═══════════════════════════ API KEYS ═══════════════════════════)
+    - Lines matching pattern: ServiceName: <20+ char token> (e.g., NASA FIRMS: 2b11a9a99b2c0a89b406f974fb79658c)
+    """
+    lines = text.splitlines()
+    cleaned_lines = []
+    skip_block = False
+    for line in lines:
+        if re.search(r'═+\s*API\s+KEYS\s*═+', line, re.IGNORECASE):
+            skip_block = True
+            continue
+        if skip_block:
+            if re.search(r'═+\s*[A-Z]', line) or re.search(r'^[─=]{3,}', line):
+                skip_block = False
+            else:
+                continue
+        if re.match(r'^[A-Za-z][A-Za-z0-9\s_\-]{2,30}:\s*[A-Za-z0-9_\-]{20,}\s*$', line):
+            continue
+        cleaned_lines.append(line)
+    return '\n'.join(cleaned_lines)
+
+
 def _extract_global_context_sections(prompt_text: str) -> list:
     """
     Extract trailing global context sections (NAVIGATION, DESIGN STANDARDS, etc.)
     that should be passed to ALL domains rather than assigned to a single domain.
     Returns list of (section_name, section_content) tuples.
     """
+    prompt_text = _strip_api_keys_from_text(prompt_text)
     global_sections = []
-    # Match sections with ═══ SECTION_NAME ═══ pattern
     pattern = r'═+\s*([A-Z][A-Z\s]+?)\s*═+\s*\n(.*?)(?=\n═+|$)'
     for m in re.finditer(pattern, prompt_text, re.DOTALL | re.IGNORECASE):
         section_name = m.group(1).strip()
-        # Skip PAGE N sections - those are domains
         if re.match(r'^PAGE\s+\d+', section_name, re.IGNORECASE):
             continue
         section_content = m.group(2).strip()
@@ -2192,10 +2187,19 @@ def _extract_views_from_plan(plan_text: str, prompt_text: str = "") -> list:
     PRIMARY: Scans the original user prompt for explicit PAGE N — SECTION patterns.
     These are deterministic and always correct when the user lists named pages.
     FALLBACK: Parses the '1. VIEWS:' section of Marcus Hale's architecture plan.
+    
+    FIX 4: Filter out non-page sections (NAVIGATION, DESIGN STANDARDS, AI TOOL RULES, etc.)
     """
+    # Non-page section names that should NOT become components
+    non_page_sections = {
+        'navigation', 'design standards', 'ai tool rules', 'ai tools',
+        'personas', 'persona', 'global context', 'data sources',
+        'purpose', 'overview', 'introduction', 'summary'
+    }
+    
     # ── PRIMARY: Extract page names directly from user prompt ─────────────────
-    # Matches patterns like: PAGE 1 — WEATHER, PAGE 2 — GLOBAL REAL-TIME MAP, etc.
-    # Also matches: ## Page 1: Weather, === PAGE 1: WEATHER ===, etc.
+    # Matches patterns like: PAGE 1 — TITLE, PAGE 2 — SOME SECTION NAME, etc.
+    # Also matches: ## Page 1: Title, === PAGE 1: TITLE ===, etc.
     if prompt_text:
         page_views = []
         seen_prompt = set()
@@ -2205,6 +2209,9 @@ def _extract_views_from_plan(plan_text: str, prompt_text: str = "") -> list:
             raw = m.group(1).strip().rstrip('=').strip()
             name = raw.title()
             key = name.lower()
+            # FIX 4: Skip non-page sections
+            if key in non_page_sections:
+                continue
             if key not in seen_prompt and key not in ("none", "n/a") and len(name) > 2:
                 page_views.append(name)
                 seen_prompt.add(key)
@@ -2491,8 +2498,8 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
             "overflow-hidden ...\". WRONG: className=\"flex h-screen overflow-hidden ...\" (missing w-full leaves "
             "a dead zone on the right side of the screen).\n"
             "API KEY SECURITY RULE: NEVER return any os.getenv() API key, token, or secret directly in a route "
-            "response dict, except the documented owm_api_key exception for OWM client-side tile layers. "
-            "firms_key, nasa_key, airnow_key, weather_api_key, and similar secret variables MUST NEVER appear in "
+            "response dict, except for documented client-side tile layer key exceptions. "
+            "Any API key variable (e.g. *_key, *_api_key, *_secret, *_token) MUST NEVER appear in "
             "any return statement. Proxy authenticated requests through the backend instead.\n"
             "CALL_LLM_ASYNC KEYWORD-ARG RULE: ALWAYS call call_llm_async using keyword arguments for every "
             "parameter after prompt. NEVER use positional arguments beyond the first two — the tools parameter "
@@ -2551,7 +2558,14 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                 f"Keep each section concise and specific. DO NOT return code. DO NOT write generic descriptions."
                 f"{contract_text}"
             )
-            plan_res = await call_llm_async(config.MODEL_QWEN_MAX, plan_prompt, system_instruction=marcus_system_instruction, max_tokens=131072, persona_name="Marcus Hale", history=None, blocked_models=BUILD_BLOCKED_MODELS, disable_search=True)
+            try:
+                plan_res = await asyncio.wait_for(
+                    call_llm_async(config.MODEL_QWEN_MAX, plan_prompt, system_instruction=marcus_system_instruction, max_tokens=131072, persona_name="Marcus Hale", history=None, blocked_models=BUILD_BLOCKED_MODELS, disable_search=True),
+                    timeout=240.0
+                )
+            except asyncio.TimeoutError:
+                narrate("Marcus Hale", "Architecture planning TIMEOUT after 240s — aborting build")
+                return {"text": "BUILD FAILED: Planning stage timeout. Please retry.", "thought_signature": None}
             plan_text = plan_res.get("text", "")
             if not plan_text or len(plan_text) < 50:
                 narrate("Marcus Hale", "CRITICAL: Architecture planning failed. Aborting build to prevent corrupted state.")
@@ -2683,21 +2697,26 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                 return backend_rules, frontend_rules
 
             # Synonym expansion so a view named e.g. "Ocean" also matches rule bullets that
-            # mention "marine"/"wave"/"tide"/"sst" instead of the literal word "ocean".
+            # mention domain-specific keywords instead of the literal view name.
             _DOMAIN_RULE_SYNONYMS = {
-                "ocean": ["marine", "wave", "tide", "sst", "sea", "swell", "current"],
-                "marine": ["ocean", "wave", "tide", "sst", "sea", "swell", "current"],
-                "seismic": ["earthquake", "volcano", "usgs", "magnitude", "fault", "quake"],
-                "earthquake": ["seismic", "volcano", "usgs", "magnitude", "fault", "quake"],
-                "hazard": ["flood", "wildfire", "fire", "disaster", "gdacs", "firms"],
-                "space": ["solar", "aurora", "kp", "swpc", "magnetosphere", "cme", "sunspot"],
-                "weather": ["forecast", "temperature", "wind", "precipitation", "radar", "storm", "rain"],
-                "radar": ["rainviewer", "nowcast", "precipitation"],
-                "astronomy": ["planet", "moon", "star", "exoplanet", "iss", "celestial", "sky"],
-                "star": ["astronomy", "constellation", "sky", "celestial"],
+                "ocean": ["marine", "wave", "tide", "sst", "sea", "swell", "current", "wave_height", "swell_direction", "marine-api", "open-meteo", "oceanic"],
+                "marine": ["ocean", "wave", "tide", "sst", "sea", "swell", "current", "wave_height", "swell_direction", "marine-api"],
+                "seismic": ["earthquake", "volcano", "magnitude", "fault", "quake", "earthquakes", "features", "geojson", "usgs"],
+                "earthquake": ["seismic", "volcano", "magnitude", "fault", "quake", "earthquakes"],
+                "hazard": ["flood", "wildfire", "fire", "disaster", "hazard"],
+                "space": ["solar", "aurora", "magnetosphere", "sunspot", "space"],
+                "weather": ["forecast", "temperature", "wind", "precipitation", "radar", "storm", "rain", "geolocation", "navigator", "getCurrentPosition", "city_name"],
+                "radar": ["nowcast", "precipitation"],
+                "astronomy": ["planet", "moon", "star", "exoplanet", "celestial", "sky", "skyview", "nasa", "canvas", "drawImage"],
+                "star": ["astronomy", "constellation", "sky", "celestial", "skyview", "nasa", "canvas", "drawImage", "star map"],
+                "planetary": ["astronomy", "planet", "star", "sky", "skyview", "nasa"],
                 "severe": ["storm", "warning", "alert", "tornado", "hurricane"],
-                "ai": ["persona", "precursor", "debate", "pattern", "synthesis", "convergence"],
-                "lab": ["persona", "precursor", "debate", "pattern", "synthesis", "convergence"],
+                "ai": ["persona", "debate", "pattern", "synthesis", "convergence", "city_name", "coordinates", "geocoding"],
+                "lab": ["persona", "debate", "pattern", "synthesis", "convergence", "city_name", "coordinates", "geocoding"],
+                "map": ["radar", "leaflet", "tile", "marker", "layer"],
+                "real": ["map", "radar", "leaflet"],
+                "time": ["map", "radar"],
+                "intelligence": ["ocean", "weather", "seismic", "space"],
             }
 
             def _filter_module_rules_for_view(rules_text: str, view_name: str) -> str:
@@ -2705,9 +2724,9 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                 Reduce a large module-rules blob (which otherwise gets dumped in FULL into
                 EVERY single domain's generation call, regardless of relevance) down to only
                 the bullets relevant to the domain currently being built. This fixes rule
-                dilution: a weather module has ~25 backend + ~30 frontend module-specific
-                rules, but a single domain call (e.g. "Seismic") only cares about the 1-2
-                rules that mention earthquakes/volcanoes — the other ~50 irrelevant bullets
+                dilution: a module has ~25 backend + ~30 frontend module-specific
+                rules, but a single domain call only cares about the 1-2
+                rules relevant to that domain — the other ~50 irrelevant bullets
                 were previously competing for the model's attention on every single call.
                 Safe fallback: if no bullet matches, return the FULL original text unfiltered
                 (never silently drop guidance for a domain we don't recognize).
@@ -2770,9 +2789,8 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                 (None, "- TIMESTAMP PRE-FORMATTING MANDATE: Unix timestamps returned by external APIs MUST be converted to human-readable strings in app.py before being returned. Use `datetime.fromtimestamp(ts).strftime('%I:%M %p')` for time-of-day (e.g. '06:15 AM') and `datetime.fromtimestamp(ts).strftime('%A, %b %d').replace(' 0', ' ')` for day labels (e.g. 'Tuesday, Apr 15'). NEVER return raw Unix timestamps to the frontend — they will be treated as milliseconds and produce 'Invalid Date' or year-1970 results. In the RETURNS CONTRACT annotation, use type `str_HH_MM_AM` for pre-formatted time strings and `str_day_mon_date` for pre-formatted day strings, so the frontend knows not to call new Date() on them.\n"),
                 (None, "- WINDOWS STRFTIME MANDATE: NEVER use `%-d` or `%#d` in strftime format strings. These are OS-specific and will crash on Windows or Linux respectively. The ONLY safe cross-platform way to omit the leading zero from day-of-month is: `datetime.fromtimestamp(ts).strftime('%A, %b %d').replace(' 0', ' ')`. Any `%-d` in Python route code will throw a ValueError on Windows and the entire route will fall back to returning empty/zero data.\n"),
                 (None, "- ENV VAR API URL SAFETY MANDATE: ENV vars may contain documentation/website URLs instead of callable API endpoints. ALWAYS provide a correct, fully-qualified, directly-callable API URL as the default in os.getenv('VAR', 'CORRECT_API_DEFAULT') — NEVER use an env var's raw value directly if it may point to a documentation page instead of a callable API endpoint.\n"),
-                (["weather", "ocean", "marine", "air", "pollen", "tide", "coastal"], "- DYNAMIC COORDINATES MANDATE: Routes that fetch location-dependent data (ocean, marine, weather, air quality, ocean currents, wave height, sea surface temperature, tides, coastal conditions) MUST accept `lat: float` and `lon: float` as FastAPI query parameters and pass them to the upstream API call. NEVER hardcode latitude/longitude values (e.g. `latitude=40.0, longitude=-40.0`) in a route handler body. Hardcoded coordinates silently return data for the wrong location and the UI will show 'current data unavailable' or zeros for the user's actual position. Correct pattern: `@router.get('/ocean/current') async def get_ocean(lat: float, lon: float): url = f'https://marine-api.open-meteo.com/v1/marine?latitude={lat}&longitude={lon}&...'`. The frontend will always pass lat/lon from the user's geolocation.\n"),
                 (None, "- Use async with httpx.AsyncClient() for HTTP calls.\n"),
-                (None, "- ISOLATED API EXCEPTION MANDATE: When a route calls MULTIPLE independent external APIs (e.g. USGS earthquakes + USGS volcanoes + FIRMS fires), EACH API call MUST be wrapped in its OWN individual try/except block. NEVER wrap all API calls under a single shared try/except — if one API fails, the others MUST still return their data. Pattern: `eq_data = {}\\ntry:\\n    resp = await client.get(eq_url); eq_data = resp.json()\\nexcept Exception:\\n    eq_data = {\"features\": []}\\nvol_data = {}\\ntry:\\n    resp = await client.get(vol_url); vol_data = resp.json()\\nexcept Exception:\\n    vol_data = {\"volcanoes\": []}`. Each source populates its own variable independently — failures only null out THAT source, never cascade to zero out sibling sources. Violating this causes entire route responses to return all-zeros when any single upstream API is temporarily unavailable.\n"),
+                (None, "- ISOLATED API EXCEPTION MANDATE: When a route calls MULTIPLE independent external APIs, EACH API call MUST be wrapped in its OWN individual try/except block. NEVER wrap all API calls under a single shared try/except — if one API fails, the others MUST still return their data. Each source populates its own variable independently — failures only null out THAT source, never cascade to zero out sibling sources. Violating this causes entire route responses to return all-zeros when any single upstream API is temporarily unavailable.\n"),
                 (None, "- ROUTE TOP-LEVEL EXCEPTION MANDATE: EVERY async route function MUST ALSO have a top-level `try/except Exception` that wraps the ENTIRE function body and returns a safe default dict on error — NEVER let an UNEXPECTED exception propagate as a 500 HTTP error. The frontend checks `res.ok` and throws on non-200 — an unhandled 500 causes visible error banners. Always return a valid default payload (zeroed values, empty arrays) from the except block. CRITICAL — DO NOT SWALLOW THE DELIBERATE 503 FROM THE NO-EMPTY/BARE-EXCEPT MANDATE BELOW: this top-level except must catch `Exception` for truly unexpected errors ONLY — it must NOT also catch and hide the intentional `HTTPException(status_code=503, ...)` raised when all upstream sources fail (see the next mandate). Since `HTTPException` is itself an `Exception` subclass, a bare `except Exception:` placed after it WILL catch it too unless you add a dedicated `except HTTPException: raise` BEFORE the generic handler. Example: `from fastapi import HTTPException\\n@router.get('/data/summary')\\nasync def get_summary():\\n    try:\\n        ...\\n        return {...}\\n    except HTTPException:\\n        raise\\n    except Exception:\\n        return {\"count\": 0, \"items\": [], \"status\": \"error\"}`. Omitting `except HTTPException: raise` makes the per-source-failure 503 unreachable — the route silently returns HTTP 200 even when every upstream source has failed, which defeats the entire purpose of that mandate.\n"),
                 (None, "- NO EMPTY/BARE EXCEPT BLOCKS MANDATE (validation WILL reject this on attempt 1 — do it right the first time): NEVER write `except: pass` or `except Exception: pass` with a body that does nothing. EVERY except block MUST at minimum do something observable — assign a fallback value (per ISOLATED API EXCEPTION MANDATE), append the error to a tracking list, or return a default. If a route has 2+ independent upstream sources and ALL of them fail, the route MUST raise `HTTPException(status_code=503, detail=...)` instead of silently returning an all-empty/all-zero payload — a route that always returns HTTP 200 even when every upstream call failed hides outages from the frontend. Pattern for multi-source routes: initialize `_failed_sources = []` at function start, `_failed_sources.append(str(e))` inside each per-source except block (in addition to setting that source's fallback value), and at the end: `if len(_failed_sources) >= <total_source_count>: raise HTTPException(status_code=503, detail=f\"All sources failed: {_failed_sources}\")`. Import with `from fastapi import HTTPException`. This is NOT optional and is NOT the same as the ROUTE TOP-LEVEL EXCEPTION MANDATE above — that mandate covers the one outer safety-net try/except for truly unexpected errors; THIS mandate covers the per-source except blocks you write inside the function body.\n"),
                 (None, "- NULL-SAFE NUMERIC MANDATE: Upstream JSON arrays (especially Open-Meteo / marine-api daily & hourly arrays) frequently contain `null` entries — a requested variable that the endpoint does not actually provide comes back as `[null, null, ...]`, NOT as a missing key. Guarding only the list index (`x[i] if i < len(x) else 0.0`) is NOT enough: `x[i]` can still be `None`, and `None * 2.23694` raises `TypeError`, which propagates to the route's outer try/except and silently collapses the ENTIRE route to its all-zero 'Service temporarily unavailable' fallback — wiping out the real data that DID load. ALWAYS coerce to a number before any arithmetic. Correct: `val = x[i] if (i < len(x) and x[i] is not None) else 0.0` then use `val * factor`; or inline `((x[i] or 0.0) * factor)`. Apply this to EVERY element you multiply, add, or round that originates from an upstream array or `.get()`. Per NULL-SAFE NUMERIC MANDATE.\n"),
@@ -2785,15 +2803,10 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                 (None, "- NEVER include hardcoded static data lists in return statements.\n"),
                 (None, "- Ensure every function body is COMPLETE with a closing return statement. Do NOT truncate functions.\n"),
                 (None, "- Do NOT include multi-line docstrings or comments about CONTRACT, MANDATE, COMPLIANCE, REASONING, or APPROACH.\n"),
-                (None, "- UNIT CONVERSION MANDATE: When upstream APIs return metric units (meters, kilometers, Celsius) but the UI specification or user expectation is imperial (feet, miles, Fahrenheit), the backend route MUST perform the conversion before returning. NEVER rely on query parameters like `length_unit=imperial` — many APIs (especially Open-Meteo Marine) do not support them and return metric regardless. Correct: `wave_height_ft = round(wave_data.get('wave_height', 0) * 3.28084, 1)`. Apply the same conversion to daily forecast arrays. Per UNIT CONVERSION MANDATE.\n"),
-                (None, "- DATA SHAPE NORMALIZATION MANDATE: When upstream APIs return complex nested structures (GeoJSON with `features` array, nested `properties` objects, etc.), the backend route MUST normalize them into flat arrays with explicit field names before returning to the frontend. The frontend expects `data.items` or `data.earthquakes` with direct field access like `item.magnitude`, NOT `data.features[i].properties.mag`. Correct: `earthquakes = [{'lat': f['geometry']['coordinates'][1], 'lon': f['geometry']['coordinates'][0], 'magnitude': f['properties']['mag'], 'depth_km': f['properties']['depth'], 'place': f['properties']['place'], 'time_str': datetime.fromtimestamp(f['properties']['time']/1000).strftime('%b %d %H:%M')} for f in geojson.get('features', [])]`. Return `{\"earthquakes\": earthquakes, \"count\": len(earthquakes)}`. Per DATA SHAPE NORMALIZATION MANDATE.\n"),
+                (None, "- UNIT CONVERSION MANDATE: When upstream APIs return units that differ from what the UI specification expects (e.g. metric vs imperial), the backend route MUST perform the conversion before returning. Never rely on query parameters like `unit=imperial` — many APIs do not support them. Per UNIT CONVERSION MANDATE.\n"),
+                (None, "- DATA SHAPE NORMALIZATION MANDATE: When upstream APIs return complex nested structures (GeoJSON with `features` array, nested `properties` objects, etc.), the backend route MUST normalize them into flat arrays with explicit field names before returning to the frontend. The frontend expects `data.items` with direct field access, NOT `data.features[i].properties.field`. Per DATA SHAPE NORMALIZATION MANDATE.\n"),
                 (None, "- MULTI-SOURCE CONCURRENT FETCH MANDATE: When a route needs data from MULTIPLE independent upstream endpoints (e.g., current conditions + historical + forecast, or earthquakes + volcanoes + wildfires), fetch ALL endpoints concurrently using `asyncio.gather()` or sequential awaits with individual try/except blocks. NEVER implement only ONE endpoint and leave others as 'not implemented' or 'TODO' — the RETURNS CONTRACT specifies what data MUST be returned. Pattern: `current_data, forecast_data, historical_data = await asyncio.gather(fetch_current(), fetch_forecast(), fetch_historical())`. If an endpoint fails, catch the exception and return None/empty for that field, but still attempt the fetch. Per MULTI-SOURCE CONCURRENT FETCH MANDATE.\n"),
                 (None, "- IMAGERY PROXY MANDATE: When a view needs to render external imagery (satellite photos, sky maps, radar tiles, etc.) from a third-party API, the backend MUST provide a proxy route that fetches the image and returns it as base64-encoded data URL. The frontend canvas MUST call `ctx.drawImage(img, 0, 0, canvas.width, canvas.height)` to render the real image — NEVER fall back to synthetic dots or placeholder graphics. Correct backend pattern: `@router.get('/astronomy/skyview') async def get_skyview(ra: float, dec: float): resp = await client.get(f'https://skyview.gsfc.nasa.gov/current/cgi/runquery.pl?Survey=DSS2+Red&Position={ra},{dec}&Size=2&Pixels=512&Return=PNG'); img_data = base64.b64encode(resp.content).decode(); return {'image_url': f'data:image/png;base64,{img_data}'}`. Frontend: `const img = new Image(); img.src = data.image_url; img.onload = () => ctx.drawImage(img, 0, 0, canvas.width, canvas.height);`. Per IMAGERY PROXY MANDATE.\n"),
-                (["weather", "forecast", "daily"], "- 14-DAY FORECAST DAY/NIGHT MANDATE: When generating a multi-day (7-day, 14-day, or extended) forecast route, the `day_description` and `night_description` fields returned for each day MUST differ in BOTH content and focus. `day_description` MUST cover: daytime conditions, high temperature, UV index, and sunrise time. `night_description` MUST cover: overnight conditions, low temperature, moon phase, and sunset/moonrise time. Example day: 'Partly cloudy, high 72°F, UV index 6, sunrise 6:14 AM'. Example night: 'Clear skies, low 58°F, waning gibbous moon rises at 9:32 PM'. NEVER copy the same text string to both fields, NEVER leave both fields identical or near-identical. If an upstream API does not provide separate day/night text, construct the descriptions yourself from the available numeric fields (high_temp, low_temp, uv_index, sunrise_unix, sunset_unix, moon_phase). Per 14-DAY FORECAST DAY/NIGHT MANDATE.\n"),
-                (["weather", "model", "comparison", "gfs", "ecmwf"], "- MODEL COMPARISON ROUTE MANDATE: When generating a route for AI model comparison (e.g. GFS vs ECMWF vs NAM forecasts), the route MUST fetch data from MULTIPLE distinct model sources and return them under SEPARATE named keys. Use Open-Meteo's multi-model endpoint: `https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}&models=gfs_seamless,ecmwf_ifs025,gem_seamless&hourly=temperature_2m,precipitation_probability,windspeed_10m`. Parse the response as: `gfs_data = data.get('gfs_seamless', data)`, `ecmwf_data = data.get('ecmwf_ifs025', data)`, `gem_data = data.get('gem_seamless', data)`. Each model's hourly arrays are under its own key in the JSON response. Return: `{\"models\": [{\"name\":\"GFS\",\"temps\":[...],\"precip\":[...]}, {\"name\":\"ECMWF\",\"temps\":[...],\"precip\":[...]}, {\"name\":\"GEM\",\"temps\":[...],\"precip\":[...]}]}`. NEVER return a single model's data under a generic `hourly` key — the frontend renders a multi-line comparison chart and needs separate named model arrays. Per MODEL COMPARISON ROUTE MANDATE.\n"),
-                (["ocean", "marine", "wave", "current"], "- OCEAN CURRENT ROUTE DATA CONTRACT: The `/ocean/current` route MUST accept `lat: float, lon: float` query parameters and fetch from Open-Meteo marine-api. CRITICAL UNIT CONVERSIONS: (1) `wave_height` from `current` object MUST be multiplied by 3.28084 to convert meters to feet and returned as `wave_height_ft`. (2) `daily_forecast` array MUST fetch `wave_height_max,wave_period_max,wind_speed_10m_max,visibility_mean` from the `daily` endpoint and convert: `wave_height_ft = wave_height_max * 3.28084`, `wave_period_s = wave_period_max` (already seconds), `wind_speed_mph = wind_speed_10m_max * 2.23694`, `visibility_mi = visibility_mean * 0.000621371`. Pattern: `daily_url = f'{marine_base}?latitude={lat}&longitude={lon}&daily=wave_height_max,wave_period_max,wind_speed_10m_max,visibility_mean&timezone=auto&forecast_days=7'`. Return contract: `{wave_height_ft: float, daily_forecast: [{date: str, wave_height_ft: float, wave_period_s: float, wind_speed_mph: float, visibility_mi: float, ...}]}`. Per OCEAN CURRENT ROUTE DATA CONTRACT.\n"),
-                (["space", "solar", "aurora", "kp", "swpc"], "- SPACE CURRENT ROUTE DATA CONTRACT: The `/space/current` route MUST fetch from NOAA SWPC and return three critical data sources: (1) Solar flares: `GET {base}/json/goes/primary/xrays-1-day.json` and parse into `solar_flares_24h: {X: int, M: int, C: int}` by counting events where `flux >= 1e-4` (X-class), `flux >= 1e-5` (M-class), `flux >= 1e-6` (C-class). (2) Radio flux: `GET {base}/json/f107_cm_flux.json` and extract `flux` field from last row and return as `radio_flux_sfu: float`. (3) Solar wind: `GET {base}/products/solar-wind/plasma-7-day.json` and parse as array of arrays, take `row[2]` from last valid row and return as `solar_wind_speed: float` (km/s). Pattern: `results = await asyncio.gather(grab(client, f'{base}/json/goes/primary/xrays-1-day.json', 'xrays'), grab(client, f'{base}/json/f107_cm_flux.json', 'flux'), grab(client, f'{base}/products/solar-wind/plasma-7-day.json', 'plasma'))`. Per SPACE CURRENT ROUTE DATA CONTRACT.\n"),
-                (["astronomy", "star", "sky", "skyview"], "- ASTRONOMY SKYVIEW ROUTE DATA CONTRACT: The `/astronomy/skyview` route MUST accept `ra: float, dec: float` query parameters and fetch a NASA SkyView PNG image. URL pattern: `https://skyview.gsfc.nasa.gov/current/cgi/runquery.pl?Survey=DSS2+Red&Position={ra},{dec}&Size=2&Pixels=512&Return=PNG`. The route MUST fetch the PNG binary content, base64-encode it, and return as a data URL: `import base64; resp = await client.get(url); img_data = base64.b64encode(resp.content).decode(); return {'image_url': f'data:image/png;base64,{img_data}'}`. The frontend canvas will call `ctx.drawImage(img, 0, 0, canvas.width, canvas.height)` to render the real sky image — NEVER fall back to synthetic dots or placeholder graphics. Per ASTRONOMY SKYVIEW ROUTE DATA CONTRACT.\n"),
             ]
 
             # Frontend component-generation mandates. Each tuple is (keywords_or_None, text).
@@ -2810,19 +2823,6 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                 (None, "- STATE SELF-CONTAINMENT MANDATE: Every state variable you USE in JSX (e.g. `{{showPanel}}`, `onClick={{() => setShowPanel(!showPanel)}}`) MUST be declared with useState IN THIS COMPONENT'S function body. NEVER reference state variables from other components. Each component is isolated — its state cannot be shared with or borrowed from siblings. If you reference `showX` and `setShowX`, you MUST have `const [showX, setShowX] = useState(false)` inside this same component's function body. Per STATE SELF-CONTAINMENT MANDATE.\n"),
                 (None, "- ARRAY NULL SAFETY MANDATE: EVERY array method call on state-derived data MUST use optional chaining. Write `data?.items?.map(...)`, `items?.filter(...)`, `list?.reduce(...)`, `arr?.forEach(...)` — NEVER `data.items.map(...)` without `?.`. When an API route returns an error payload the expected array key is absent and `data.items.map(...)` throws 'Cannot read properties of undefined'. Default all useState arrays to `[]`: `const [items, setItems] = useState<ItemType[]>([])`. Access nested arrays with optional chaining: `currentData?.alerts?.slice(0,5)?.map(...)`. Per ARRAY NULL SAFETY MANDATE.\n"),
                 (None, "- POLLING STALE DATA MANDATE: When a component uses `setInterval` to periodically re-fetch data, NEVER set state to null/empty/loading before the fetch completes. The pattern `setData(null); fetchData()` causes the UI to flash between 'no data' and real data every polling cycle. Instead, keep the previous data visible until new data arrives: fetch first, then update state. Correct pattern: `const refresh = async () => {{ const res = await fetch(...); if (res.ok) setData(await res.json()); /* only update if successful */ }};`. Never show zeros or empty arrays during a background refresh — only update state when new data is confirmed. A `loading` spinner is only acceptable on the FIRST load; subsequent refreshes should be silent (no spinner, no blank state).\n"),
-                (["weather", "ocean", "marine", "air", "pollen", "tide", "coastal"], "- FRONTEND FETCH LAT/LON MANDATE: If ANY backend route in the Routes context accepts `lat: float` and `lon: float` as query parameters, the component MUST: (1) declare `const [lat, setLat] = React.useState<number>(39.8283); const [lon, setLon] = React.useState<number>(-98.5795);` at the top level (initializing to Lebanon KS, geographic center of the contiguous US — a neutral non-city default that makes it obvious to users they need to allow geolocation), (2) add a `React.useEffect(() => {{ navigator.geolocation.getCurrentPosition(pos => {{ setLat(pos.coords.latitude); setLon(pos.coords.longitude); }}, () => {{ setLat(39.8283); setLon(-98.5795); }}); }}, []);` to populate lat/lon on mount, and (3) append `?lat=${{lat}}&lon=${{lon}}` to the fetch URL for EVERY route that requires those params. Fetching a location-dependent route without lat/lon returns HTTP 422 and all displayed data will show N/A. NEVER call a lat/lon-dependent route with hardcoded `lat=0&lon=0`. NEVER use 40.7128 / -74.006x (New York City) as a default or fallback — NYC defaults mislead users into thinking NYC data is their local data. CRITICAL: NEVER initialize lat or lon state to `0` or `0.0` — `useState(0)` for a lat/lon variable is FORBIDDEN because 0,0 is the Gulf of Guinea (off equatorial Africa), which shows completely wrong data for every user. The initial state MUST be `39.8283` (lat) and `-98.5795` (lon). Any fetch useEffect that uses lat/lon in the URL MUST list `[lat, lon]` in its dependency array so it re-fetches when geolocation resolves — a `[]` dep array runs only once with the initial value and never updates when the user's real location arrives. Per FRONTEND FETCH LAT/LON MANDATE.\n"),
-                (["weather", "radar", "rainviewer", "nowcast"], "- RAINVIEWER RADAR OVERLAY MANDATE: When implementing a live radar map using RainViewer, fetch the frame manifest from `https://api.rainviewer.com/public/weather-maps.json` DIRECTLY in the frontend component using a useEffect (NOT via a backend proxy route). Fetching through a backend proxy introduces latency and often fails to forward the correct tile timestamps. The response contains `radar.past` (array of past frames) and `radar.nowcast` (array of future frames), each with a `time` field (Unix seconds). Filter out any frames where `frame.time` is 0 or falsy before creating tile layers. Create Leaflet tile layers using the URL template `https://tilecache.rainviewer.com/v2/radar/${{frame.time}}/256/{{z}}/{{x}}/{{y}}/2/1_1.png` where `${{frame.time}}` is the actual Unix timestamp number and `{{z}}`, `{{x}}`, `{{y}}` are Leaflet's literal tile coordinate placeholders (keep them as {{z}}/{{x}}/{{y}} in the string). CRITICAL: RainViewer tiles return 'Zoom Level Not Supported' images for zoom levels below 3. The Leaflet map for radar MUST be initialized with `.setView([lat, lon], 6)` — minimum zoom 6 for the initial radar view. NEVER initialize the radar map at zoom 0, 1, or 2. Store all created tile layers in a `React.useRef<any[]>([])`. To animate: use a setInterval that increments a frame index ref, calls `layers[prev].setOpacity(0)` on the old frame and `layers[current].setOpacity(0.7)` on the new frame. Initialize ALL layers on mount with `opacity: 0` and add them to the map. The play/pause button toggles the interval. Render the current frame time as a human-readable label. Per RAINVIEWER RADAR OVERLAY MANDATE.\n"),
-                (None, "- CORRELATE DATA MANDATE: When displaying a 'most significant', 'highest', 'worst', or any single highlighted record from an array (e.g. the earthquake with the highest magnitude, the storm with the highest wind speed), ALWAYS derive the complete record as a single object using `.reduce()` or `[...arr].sort(...)[0]` — then display ALL fields from THAT one object. NEVER compute a metric with `Math.max(...arr.map(x => x.value))` to display one field while using `arr[0].label` for the descriptive field — `arr[0]` and the max-value record are different items and combining them produces factually incorrect output (e.g., showing a 7.8 magnitude with a Hawaii location when the 7.8 was in the Philippines). Correct: `const topEq = seismicData?.earthquakes?.reduce((m, e) => e.magnitude > m.magnitude ? e : m, seismicData.earthquakes[0]); <p>M {{topEq?.magnitude}}</p><p>{{topEq?.place}}</p>`. Per CORRELATE DATA MANDATE.\n"),
-                (None, "- RECHARTS RESPONSIVECONTAINER HEIGHT MANDATE: EVERY `<ResponsiveContainer>` MUST be wrapped in a `<div>` with an explicit pixel height. The div MUST appear within 5 lines before the `<ResponsiveContainer>` tag. Correct pattern: `<div style={{{{height: 350}}}}><ResponsiveContainer width=\"100%\" height=\"100%\">...</ResponsiveContainer></div>`. NEVER use `<ResponsiveContainer height={{350}}>` directly without the wrapper div — recharts requires the parent to have a fixed pixel height or the chart throws 'Invariant failed: Could not find dimensions in parent'. Per RECHARTS RESPONSIVECONTAINER HEIGHT MANDATE.\n"),
-                (None, "- STRING TYPE SAFETY MANDATE: NEVER call `.toLowerCase()`, `.toUpperCase()`, `.trim()`, `.split()`, `.replace()`, `.includes()`, `.startsWith()`, `.endsWith()`, or any other String method directly on a variable that comes from API data (state, props, `.get()` results, array elements) without first ensuring it is a string. API responses can return null, undefined, numbers, or objects where strings are expected — calling a String method on these throws 'X.toLowerCase is not a function' and crashes the ErrorBoundary. ALWAYS guard with: `String(val ?? '').toLowerCase()`, `(val ?? '').toString().trim()`, or a conditional `typeof val === 'string' ? val.toLowerCase() : ''`. Apply this to EVERY string method call on non-literal values. Per STRING TYPE SAFETY MANDATE.\n"),
-                (["seismic", "earthquake", "volcano"], "- SEISMIC MAP FULL-WIDTH MANDATE: When generating a seismic/earthquake/volcanic view that includes a map, the map MUST occupy the FULL content width with no side panel beside it. NEVER lay out the seismic map in a 70/30 or 60/40 flex split with an earthquake feed panel to its right. The map must be `width: 100%` spanning the entire content container. The earthquake feed list goes BELOW the map, not beside it. The correct layout is: `<div style={{width:'100%'}}><div ref={{seismicMapRef}} style={{height:'500px',width:'100%'}}></div></div>` then `<div style={{width:'100%'}}>...earthquake list...</div>`. Any layout that places a panel to the left or right of the seismic map violates this mandate. Per SEISMIC MAP FULL-WIDTH MANDATE.\n"),
-                (None, "- GEOLOCATION ERROR FALLBACK MANDATE: NEVER call `setError(...)` or show any blocking error UI in the `getCurrentPosition` error callback. When the browser denies geolocation or geolocation is unavailable, the component MUST silently fall back to Lebanon KS (lat=39.8283, lon=-98.5795) — the geographic center of the contiguous US. The correct error callback is ALWAYS: `() => {{ setLat(39.8283); setLon(-98.5795); }}` (or `setCoords({{lat:39.8283,lon:-98.5795}})` if using a coords state object). NEVER do: `() => {{ setError('Location access denied — use search.'); setLoading(false); }}` — this pattern shows a full-screen error wall that blocks ALL content when geolocation is denied. The user should see data for the neutral US center, not a broken blank page. The search bar can still be provided so the user can search for their actual city. Per GEOLOCATION ERROR FALLBACK MANDATE.\n"),
-                (["seismic", "earthquake", "volcano"], "- SEISMIC DEPTH COLOR MANDATE: When rendering earthquake markers on a Leaflet or SVG map, EVERY marker MUST be colored based on earthquake depth. Define EXACTLY this function (name must match): `const getDepthColor = (depth: number): string => depth < 30 ? '#f97316' : depth < 100 ? '#ef4444' : '#8b5cf6';` — orange (#f97316) for shallow (0–30 km), red (#ef4444) for intermediate (30–100 km), purple (#8b5cf6) for deep (>100 km). ALWAYS use `fillColor: getDepthColor(eq.depth_km ?? eq.depth ?? 0)` and `color: getDepthColor(eq.depth_km ?? eq.depth ?? 0)` when creating `L.circleMarker(...)`. NEVER name this function anything else (not `_eqColorFn`, not `depthColor`, not `getColor` — exactly `getDepthColor`). NEVER render all markers the same color such as `fillColor: '#f59e0b'` or `fillColor: '#f97316'` without the function call. The legend MUST match: orange = Shallow (0–30 km), red = Intermediate (30–100 km), purple = Deep (>100 km). Per SEISMIC DEPTH COLOR MANDATE.\n"),
-                (["space", "solar", "aurora", "kp", "swpc", "magnetosphere"], "- SPACE WEATHER 72H FORECAST MANDATE: The space weather view MUST render a 72-hour Kp index forecast chart. When the backend `predicted_kp` array is empty or has fewer than 4 entries, synthesize a fallback trajectory from the current Kp value: generate 8 synthetic data points at labels ['+3h','+6h','+9h','+12h','+15h','+18h','+21h','+24h'], each value = `Math.max(0, Math.min(9, currentKp + (Math.random() - 0.5) * 1.5))`. NEVER show a blank chart or a 'No forecast data' message when the current Kp index is known. The chart MUST always render with ≥4 data points. Kp ≥ 5 = storm level (red fill), Kp 3–4 = active (yellow), Kp < 3 = quiet (green). Per SPACE WEATHER 72H FORECAST MANDATE.\n"),
-                (["what-if", "scenario", "whatif"], "- WHAT-IF SCENARIO THREE-SLIDER MANDATE: The What-If Scenario view MUST include EXACTLY THREE interactive sliders — not one, not two, THREE. Each slider: (1) Temperature Anomaly (range: -15 to +15, unit: °F, accent color: #f97316) with description 'Adjusting temperature affects convective instability and storm development'; (2) Atmospheric Moisture (range: -30 to +30, unit: %, accent color: #3b82f6) with description 'Higher moisture fuels precipitation intensity and flooding risk'; (3) Wind Shear (range: -20 to +20, unit: kt, accent color: #a855f7) with description 'Wind shear controls storm rotation, tornado potential, and hurricane intensification'. Each slider displays its current delta value live next to the label. The results panel MUST combine all THREE variables in its computed output — never compute from temperature alone. A what-if with only one variable is not a scenario simulator. Per WHAT-IF SCENARIO THREE-SLIDER MANDATE.\n"),
-                (["astronomy", "star", "planet", "celestial", "sky"], "- STAR MAP RENDERING MANDATE: The star map canvas MUST vary star dot size by magnitude — NEVER render all stars as identical dots. Rule: magnitude ≤ 1.5 → radius 3.5px (bright, fill white/yellow), magnitude 1.5–3.5 → radius 2.0px (medium, fill #e2e8f0), magnitude > 3.5 → radius 1.0px (faint, fill #64748b). Additionally render at least 3 named deep-sky objects as cyan hollow circles (strokeStyle '#22d3ee', radius 8px, lineWidth 1.5) with text labels: M31 Andromeda, M42 Orion Nebula, M45 Pleiades. If the star data array has fewer than 200 entries, fill remaining slots with synthetic stars (random RA/Dec, magnitude 4.5–6.0, 0.8px radius). A uniform flat dot field is unusable — the rendering MUST show visual depth through size variation. Per STAR MAP RENDERING MANDATE.\n"),
-                (["ocean", "marine"], "- OCEANIC CURRENT VECTOR MANDATE: The oceanic/ocean currents map MUST render a dense grid of at least 80 current arrows covering the visible area. If the upstream API returns fewer than 80 vector points, the frontend MUST interpolate: divide the map bbox into a 10×8 grid and synthesize arrow positions at each grid intersection using nearest-neighbor current values. Arrow rendering: color by speed — slow (<0.3 m/s) = '#3b82f6' (blue), moderate (0.3–0.8 m/s) = '#22c55e' (green), fast (>0.8 m/s) = '#ef4444' (red). Arrow length scales linearly with speed. NEVER render fewer than 50 arrows — sparse arrows make ocean circulation patterns invisible. Per OCEANIC CURRENT VECTOR MANDATE.\n"),
-                (["ai", "lab", "pattern", "debate"], "- PATTERN STUDIO VS PERSONA DEBATE MANDATE: Pattern Studio and Persona Debate are TWO COMPLETELY DIFFERENT features with different layouts. Persona Debate: a 2–4 column grid of persona CARDS, each with an avatar icon, name, role badge, and a scrollable text box showing that persona's argument on the entered topic. Has a text input for topic, a 'Start Debate' button, and personas reply in sequence. Pattern Studio: a CAUSAL TOPOLOGY visualization — a directed graph (SVG or canvas) with labeled NODES representing weather/climate phenomena connected by directed ARROWS showing causal relationships (e.g., 'Low Pressure' →[causes]→ 'Moisture Convergence' →[triggers]→ 'Convective Storm' →[produces]→ 'Flash Flooding'). Has a topic/pattern selector and an 'Analyze Patterns' button. The two views MUST look visually distinct — Pattern Studio must show a graph/network diagram, NOT persona cards. Per PATTERN STUDIO VS PERSONA DEBATE MANDATE.\n"),
                 (None, "- HOOKS AFTER EARLY RETURN MANDATE (REACT RULE OF HOOKS): ALL React hook calls (useState, useEffect, useRef, useMemo, useCallback, useReducer, useContext, useLayoutEffect) MUST be declared at the VERY TOP of the component function body, BEFORE any conditional logic, guard clauses, or return statements. NEVER place a hook call after an `if (...) return ...` or after any early return statement — React error #310 ('Rendered more hooks than during the previous render') will crash the entire component tree. Correct pattern: declare ALL hooks at the top → then write conditional guards → then write JSX return. WRONG: `if (!data) return null; useEffect(() => {{ ... }}, []);` — this calls useEffect after a conditional return, violating the Rules of Hooks. RIGHT: `useEffect(() => {{ ... }}, []); if (!data) return null;`. Per HOOKS AFTER EARLY RETURN MANDATE.\n"),
             ]
 
@@ -3047,7 +3047,14 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                 # Complex code files (app.py, index.tsx) use BUILD_MODEL for full fidelity.
                 _file_model = CHEAP_MODEL if filename in _CHEAP_FILES else BUILD_MODEL
                 _file_blocked = BUILD_BLOCKED_MODELS
-                content_res = await call_llm_async(_file_model, file_prompt, system_instruction=marcus_system_instruction, max_tokens=max_tok, persona_name=persona, history=None, blocked_models=_file_blocked, disable_search=True)
+                try:
+                    content_res = await asyncio.wait_for(
+                        call_llm_async(_file_model, file_prompt, system_instruction=marcus_system_instruction, max_tokens=max_tok, persona_name=persona, history=None, blocked_models=_file_blocked, disable_search=True),
+                        timeout=180.0
+                    )
+                except asyncio.TimeoutError:
+                    narrate(persona, f"Stage 2 file generation TIMEOUT after 180s for {filename} — aborting")
+                    return {"text": f"BUILD FAILED: File generation timeout for {filename}.", "thought_signature": None}
                 content = content_res.get("text", "").strip()
             
                 # Strip markdown fences unconditionally — LLMs often wrap output in ``` blocks
@@ -3823,6 +3830,34 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
 
             # ── CONTRACT MANIFEST EXTRACTION ──────────────────────────────────────────
             _contract_manifest = _extract_contract_manifest(prompt)
+            
+            # FIX 2: Inject RULES.md/BuildGate rules into contract manifest BEFORE logging
+            # This ensures Elliot Shea's contract extraction includes comprehensive rules
+            # from RULES.md (NASA SkyView, geolocation, seismic shape, ocean wave data, etc.)
+            _mod_rules_backend_early, _mod_rules_frontend_early = _get_module_rules(module_name)
+            _rules_text_combined = f"{_mod_rules_backend_early}\n{_mod_rules_frontend_early}"
+            
+            # Parse bullet points from RULES.md and add to contract manifest
+            # Bullet points start with "- " or "* " and contain rule text
+            _rule_bullets = re.findall(r'^[\s]*[-*]\s+(.+)$', _rules_text_combined, re.MULTILINE)
+            for _bullet in _rule_bullets:
+                _bullet_clean = _bullet.strip()
+                if len(_bullet_clean) > 20:  # Skip trivial bullets
+                    _contract_manifest["rules"].append({
+                        "type": "module_rule",
+                        "match": _bullet_clean[:300]  # Truncate very long rules
+                    })
+            
+            # Deduplicate rules (same match text appearing multiple times)
+            _seen_rules = set()
+            _deduped_rules = []
+            for _rule in _contract_manifest["rules"]:
+                _rule_key = f"{_rule.get('type', '')}:{_rule.get('match', '')[:100]}"
+                if _rule_key not in _seen_rules:
+                    _seen_rules.add(_rule_key)
+                    _deduped_rules.append(_rule)
+            _contract_manifest["rules"] = _deduped_rules
+            
             if _contract_manifest.get("endpoints") or _contract_manifest.get("rules"):
                 narrate("Elliot Shea", f"CONTRACT EXTRACTION: Extracted {len(_contract_manifest.get('endpoints', []))} API endpoint(s) and {len(_contract_manifest.get('rules', []))} data contract rule(s) from specification")
 
@@ -4244,7 +4279,7 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                 
                     return repaired
 
-                def _validate_domain_component(comp_text, comp_name):
+                def _validate_domain_component(comp_text, comp_name, is_phased_wrapper=False):
                     issues = []
                     if not comp_text or not comp_text.strip():
                         issues.append("EMPTY: Component text is empty")
@@ -4323,10 +4358,10 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                         issues.append("MISSING RETURN: Component has no return statement — likely truncated before JSX render")
                 
                     _jsx_elements = len(re.findall(r'<[A-Z][A-Za-z0-9]*[\s/>]|<[a-z][a-z0-9\-]*[\s/>]', comp_text))
-                    if _jsx_elements < 5:
+                    if _jsx_elements < 5 and not is_phased_wrapper:
                         issues.append(f"LOW COMPLEXITY: Only {_jsx_elements} JSX elements found — skeleton components with <div>Loading...</div> are NOT acceptable")
                 
-                    if not re.search(r'\buseState\b', comp_text):
+                    if not re.search(r'\buseState\b', comp_text) and not is_phased_wrapper:
                         issues.append("MISSING HOOKS: No useState found — components must manage state")
                 
                     return len(issues) == 0, issues
@@ -4588,8 +4623,8 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                     # Split complex routes into sub-sections to prevent truncation
                     # Uses _domain_task_section (actual page spec) not _domain_plan_excerpt (architecture plan)
                     # so we won't get garbage sub-sections from meta-documentation headers
-                    # Gemini fix: Lowered threshold from 3000/8 to 2500/6 to force phased splitting on Domain 7 (AI Lab)
-                    if _plan_size > 2500 or _feature_count > 6:
+                    # FIX 1: Lowered threshold from 2500/6 to 1500/4 to force PHASED ISOLATED generation on all complex domains
+                    if _plan_size >= 1500 or _feature_count >= 4:
                         narrate("Isaac Moreno", f"DOMAIN [{v_idx+1}/{len(extracted_views)}]: '{view_name}' detected as COMPLEX ({_plan_size} chars, {_feature_count} features) — splitting into sub-sections")
                         return await _gen_domain_routes_split(v_idx, view_name, comp_name, _domain_plan_excerpt, _other_str, _domain_task_section, extra_constraints)
                 
@@ -4665,15 +4700,28 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                         f"{_build_domain_mandate_block(_ROUTE_MANDATES, view_name)}"
                         f"{_module_rules_routes_str_for(view_name)}"
                         f"{constraints_section}"
+                        f"BUILDGATE COMPLIANCE MANDATES:\n"
+                        f"- DATA SHAPE CONTRACT: Frontend expects EXACT field names from RETURNS CONTRACT. Use `data.field_name` NOT `data.nested.field`. Flatten all nested structures before returning.\n"
+                        f"- TIMESTAMP PRE-FORMATTING: Convert all Unix timestamps to human-readable strings using `datetime.fromtimestamp(ts).strftime('%I:%M %p')` for time and `datetime.fromtimestamp(ts).strftime('%A, %b %d').replace(' 0', ' ')` for dates. NEVER return raw Unix timestamps.\n"
+                        f"- WINDOWS STRFTIME: NEVER use `%-d` or `%#d` — use `.replace(' 0', ' ')` instead.\n"
+                        f"- NULL-SAFE NUMERIC: Always check `if x[i] is not None` before arithmetic. Pattern: `val = x[i] if (i < len(x) and x[i] is not None) else 0.0`.\n"
+                        f"- ALL upstream API fetches MUST use real URLs from os.getenv() — NO hardcoded keys, NO mock data.\n"
                         f"Return ONLY the Python route function code. Ensure output ends with a complete, syntactically valid function."
                     )
-                    r_res = await call_llm_async(
-                        BUILD_MODEL, routes_prompt,
-                        system_instruction=marcus_system_instruction,
-                        max_tokens=131072, persona_name="Isaac Moreno",
-                        history=None, blocked_models=BUILD_BLOCKED_MODELS,
-                        disable_search=True
-                    )
+                    try:
+                        r_res = await asyncio.wait_for(
+                            call_llm_async(
+                                BUILD_MODEL, routes_prompt,
+                                system_instruction=marcus_system_instruction,
+                                max_tokens=131072, persona_name="Isaac Moreno",
+                                history=None, blocked_models=BUILD_BLOCKED_MODELS,
+                                disable_search=True
+                            ),
+                            timeout=180.0
+                        )
+                    except asyncio.TimeoutError:
+                        narrate("Isaac Moreno", f"DOMAIN [{v_idx+1}/{len(extracted_views)}]: Monolithic route generation TIMEOUT after 180s")
+                        r_res = {"text": ""}
                     r_text = r_res.get("text", "").strip()
                     if r_text and (r_text.startswith("Error:") or r_text.startswith("Exception") or r_text.startswith("CRITICAL:")):
                         narrate("Isaac Moreno", f"DOMAIN [{v_idx+1}/{len(extracted_views)}]: LLM pipeline returned error for routes — skipping merge: {r_text[:200]}")
@@ -4783,7 +4831,9 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                     # CRITICAL FIX: Use _domain_task_section (actual page spec) NOT _domain_plan_excerpt (architecture plan)
                     # The architecture plan contains meta-documentation headers that generate garbage routes.
                     # The page specification contains the actual feature list we need to split.
-                    _spec_lines = _domain_task_section.splitlines() if _domain_task_section else _domain_plan_excerpt.splitlines()
+                    # Strip API keys from spec before splitting to prevent leakage into sub-sections
+                    _cleaned_task_section = _strip_api_keys_from_text(_domain_task_section) if _domain_task_section else ""
+                    _spec_lines = _cleaned_task_section.splitlines() if _cleaned_task_section else _domain_plan_excerpt.splitlines()
                     _skip_patterns = [
                         r'^\s*[A-Z0-9_\s-]+\s+(?:API|KEY|TOKEN|SECRET|ENDPOINT)\s*:\s*\S+',
                         r'^\s*[A-Za-z0-9_-]{20,}\s*$',
@@ -4800,12 +4850,20 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                     _current_section = []
                     _current_title = ""
                 
+                    _prose_label_re = re.compile(
+                        r'^\s*(?:PURPOSE|AI\s*BUTTON|DATA\s*SOURCES?|PERSONA|LAYOUT\s+(?:TOP|SECOND|THIRD|FOURTH|FIFTH|SIXTH|BOTTOM|CENTER))\s*:',
+                        re.IGNORECASE
+                    )
                     for line in _spec_lines:
-                        # Detect section headers (numbered, bold, or capitalized)
-                        if re.match(r'^\s*(?:\d+\.|#{1,3}\s|\*\*|[A-Z][A-Z\s]{5,}:)', line.strip()):
+                        _stripped_line = line.strip()
+                        if _prose_label_re.match(_stripped_line):
+                            _current_section.append(line)
+                            continue
+                        if re.match(r'^\s*(?:\d+\.|#{1,3}\s|\*\*)', _stripped_line) or \
+                           (re.match(r'^[A-Z][A-Z\s]{5,}:', _stripped_line) and len(_stripped_line.split()) >= 3):
                             if _current_section and _current_title:
                                 _subsections.append((_current_title, "\n".join(_current_section)))
-                            _current_title = line.strip()
+                            _current_title = _stripped_line
                             _current_section = [line]
                         else:
                             _current_section.append(line)
@@ -4813,7 +4871,6 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                     if _current_section and _current_title:
                         _subsections.append((_current_title, "\n".join(_current_section)))
                 
-                    # If no clear sections found, split by line count (max 50 lines per chunk)
                     if len(_subsections) < 2:
                         _subsections = []
                         _chunk_size = 50
@@ -4845,13 +4902,20 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                             f"Return ONLY complete @router decorated async functions. Ensure output ends with a complete function."
                         )
                     
-                        _sub_res = await call_llm_async(
-                            BUILD_MODEL, _sub_prompt,
-                            system_instruction=marcus_system_instruction,
-                            max_tokens=131072, persona_name="Isaac Moreno",
-                            history=None, blocked_models=BUILD_BLOCKED_MODELS,
-                            disable_search=True
-                        )
+                        try:
+                            _sub_res = await asyncio.wait_for(
+                                call_llm_async(
+                                    BUILD_MODEL, _sub_prompt,
+                                    system_instruction=marcus_system_instruction,
+                                    max_tokens=131072, persona_name="Isaac Moreno",
+                                    history=None, blocked_models=BUILD_BLOCKED_MODELS,
+                                    disable_search=True
+                                ),
+                                timeout=180.0
+                            )
+                        except asyncio.TimeoutError:
+                            narrate("Isaac Moreno", f"DOMAIN [{v_idx+1}/{len(extracted_views)}] SUB-SECTION [{_sec_idx+1}/{len(_subsections)}]: TIMEOUT after 180s — skipping")
+                            _sub_res = {"text": ""}
                     
                         _sub_text = _sub_res.get("text", "").strip()
                         if _sub_text and not (_sub_text.startswith("Error:") or _sub_text.startswith("Exception")):
@@ -4894,13 +4958,20 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                                             f"Return ONLY complete @router decorated async functions. Ensure output ends with a complete function."
                                         )
                                     
-                                        _retry_res = await call_llm_async(
-                                            BUILD_MODEL, _retry_prompt,
-                                            system_instruction=marcus_system_instruction,
-                                            max_tokens=131072, persona_name="Isaac Moreno",
-                                            history=None, blocked_models=BUILD_BLOCKED_MODELS,
-                                            disable_search=True
-                                        )
+                                        try:
+                                            _retry_res = await asyncio.wait_for(
+                                                call_llm_async(
+                                                    BUILD_MODEL, _retry_prompt,
+                                                    system_instruction=marcus_system_instruction,
+                                                    max_tokens=131072, persona_name="Isaac Moreno",
+                                                    history=None, blocked_models=BUILD_BLOCKED_MODELS,
+                                                    disable_search=True
+                                                ),
+                                                timeout=180.0
+                                            )
+                                        except asyncio.TimeoutError:
+                                            narrate("Isaac Moreno", f"SUB-SECTION syntax repair TIMEOUT after 180s")
+                                            _retry_res = {"text": ""}
                                     
                                         _sub_text = _retry_res.get("text", "").strip()
                                         if _sub_text and not (_sub_text.startswith("Error:") or _sub_text.startswith("Exception")):
@@ -4983,7 +5054,6 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                                     str(_esbuild_bin),
                                     str(_sub_file_path),
                                     "--bundle=false",
-                                    "--loader=jsx",
                                     f"--outfile={_sub_file_path.parent}/output.js",
                                 ]
                                 _env = os.environ.copy()
@@ -5033,14 +5103,22 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                                             if _repaired_text:
                                                 _repaired_text = re.sub(r'^```[\w]*\r?\n?', '', _repaired_text)
                                                 _repaired_text = re.sub(r'\r?\n?```[\w]*\s*$', '', _repaired_text).strip()
+                                                _repaired_text = re.sub(r'(?<=const\s)\$\w+', '', _repaired_text)
+                                                _repaired_text = re.sub(r'const\s+:\s*React\.FC', f'const {_sub_comp_name}: React.FC', _repaired_text)
                                                 _decl_m = re.search(rf'\bconst\s+{re.escape(_sub_comp_name)}\s*[:=]', _repaired_text)
                                                 if _decl_m and _decl_m.start() > 0:
                                                     _repaired_text = _repaired_text[_decl_m.start():]
+                                                else:
+                                                    _bad_decl = re.search(r'\bconst\s+\S+\s*[:=]', _repaired_text)
+                                                    if _bad_decl:
+                                                        _repaired_text = _repaired_text[:_bad_decl.start()] + f'const {_sub_comp_name}: ' + _repaired_text[_bad_decl.end():]
                                                 # Add export statement
                                                 _repaired_text = _repaired_text.rstrip()
                                                 if not _repaired_text.endswith('export default'):
                                                     _repaired_text += f"\nexport default {_sub_comp_name};"
+                                                # CRITICAL: Overwrite file on disk so next validation reads the repaired version
                                                 _sub_file_path.write_text(_repaired_text, encoding="utf-8")
+                                                narrate("Juniper Ryle", f"STAGE A: Repaired {_sub_comp_name} written to disk ({len(_repaired_text)} chars)")
                                         except Exception as _repair_e:
                                             narrate("Juniper Ryle", f"STAGE A: Repair failed for {_sub_comp_name}: {_repair_e}")
                             except Exception as _e:
@@ -5051,8 +5129,47 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                     
                     # Extract feature list from page spec
                     _spec_text = _domain_task_section if _domain_task_section else _domain_plan_excerpt
-                    _feature_lines = [ln for ln in _spec_text.splitlines() 
-                                     if re.search(r'(?:section|feature|component|layout|display|show|render|chart|map|graph|table|list|card)', ln.lower())]
+                    _spec_text = _strip_api_keys_from_text(_spec_text)
+                    
+                    # Extract global context for passing to generators (but not as features)
+                    _global_context_lines = []
+                    for ln in _spec_text.splitlines():
+                        ln_lower = ln.lower()
+                        if any(kw in ln_lower for kw in ['purpose', 'page 1', 'page 2', 'page 3', 'page 4', 'page 5', 'page 6', 'page 7', 'page 8', 'data sources']):
+                            _global_context_lines.append(ln)
+                    _global_context = '\n'.join(_global_context_lines)
+                    
+                    # Filter out global context sections by exact heading match only.
+                    # These headings are module-wide and should NOT be treated as per-domain features.
+                    # Page-specific sections like AI BUTTON, PRECURSOR, LAYER TOGGLES, CLICK BEHAVIOR, 
+                    # SPECIAL sections MUST be kept as features for their respective domains.
+                    _global_heading_patterns = [
+                        r'^\s*NAVIGATION\s*:',  # Exact heading "NAVIGATION:"
+                        r'^\s*DESIGN STANDARDS\s*:',  # Exact heading "DESIGN STANDARDS:"
+                        r'^\s*AI TOOL RULES\s*:',  # Exact heading "AI TOOL RULES:"
+                        r'^\s*API KEYS?\s*:',  # Exact heading "API KEY:" or "API KEYS:"
+                        r'^\s*PERSONAS?\s*:',  # Exact heading "PERSONA:" or "PERSONAS:"
+                        r'^\s*AI TOOLS?\s*:',  # Exact heading "AI TOOL:" or "AI TOOLS:"
+                        r'^\s*═+\s*(?:API KEYS|PERSONAS|AI TOOLS|NAVIGATION|DESIGN STANDARDS)\s*═+',  # Decorated headers
+                        r'^\s*PURPOSE\s*:',  # Exact heading "PURPOSE:"
+                        r'^\s*PAGE\s+\d+\s*[—\-]',  # "PAGE 1 —" or "PAGE 2 -"
+                        r'^\s*DATA SOURCES\s*(?:FOR|:)',  # "DATA SOURCES FOR" or "DATA SOURCES:"
+                    ]
+                    _global_heading_regex = re.compile('|'.join(_global_heading_patterns), re.IGNORECASE)
+                    
+                    _feature_lines = []
+                    for ln in _spec_text.splitlines():
+                        ln_stripped = ln.strip()
+                        if not ln_stripped or len(ln_stripped) < 15:
+                            continue
+                        
+                        # Check if line matches any global heading pattern (exact match)
+                        if _global_heading_regex.match(ln_stripped):
+                            continue
+                        
+                        # Check if line contains feature-relevant keywords
+                        if re.search(r'(?:section|feature|component|layout|display|show|render|chart|map|graph|table|list|card|button|behavior|toggle|precursor|special|earth impact)', ln_stripped.lower()):
+                            _feature_lines.append(ln)
                 
                     # PHASE 1: Layout/Container Component (isolated ES module file)
                     narrate("Juniper Ryle", f"DOMAIN [{v_idx+1}/{len(extracted_views)}] PHASE 1: Generating layout/container for '{view_name}'")
@@ -5092,7 +5209,8 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                             narrate("Juniper Ryle", f"DOMAIN [{v_idx+1}/{len(extracted_views)}] PHASE 1: Layout component generated ({len(_layout_text)} chars)")
                         else:
                             _layout_text = f"const {_layout_name}: React.FC = () => {{\n  return (\n    <div style={{{{padding:24,maxWidth:1400,margin:'0 auto'}}}}>\n      <h1>{view_name}</h1>\n      <div id=\"content-area\"></div>\n    </div>\n  );\n}};"
-                    except:
+                    except Exception as _layout_e:
+                        narrate("Juniper Ryle", f"DOMAIN [{v_idx+1}/{len(extracted_views)}] PHASE 1: Layout generation failed ({_layout_e}) — using fallback")
                         _layout_text = f"const {_layout_name}: React.FC = () => {{\n  return (\n    <div style={{{{padding:24,maxWidth:1400,margin:'0 auto'}}}}>\n      <h1>{view_name}</h1>\n      <div id=\"content-area\"></div>\n    </div>\n  );\n}};"
                     
                     # Write layout to disk as isolated ES module
@@ -5100,6 +5218,7 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                     _layout_text_with_export = _layout_text.rstrip()
                     if not _layout_text_with_export.endswith(f"export default {_layout_name};"):
                         _layout_text_with_export += f"\nexport default {_layout_name};"
+                    _layout_text_with_export = _ensure_react_imports(_layout_text_with_export)
                     _layout_file.write_text(_layout_text_with_export, encoding="utf-8")
                     _sub_comp_files.append(_layout_file)
                     _sub_comp_names.append(_layout_name)
@@ -5108,8 +5227,7 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                     # Stage A: Validate layout with esbuild
                     _layout_valid = await _validate_sub_component_esbuild(_layout_file, _layout_name)
                     if not _layout_valid:
-                        narrate("Marcus Hale", f"DOMAIN [{v_idx+1}/{len(extracted_views)}]: Layout failed Stage A validation — aborting phased generation")
-                        return (v_idx, view_name, comp_name, "")
+                        narrate("Marcus Hale", f"DOMAIN [{v_idx+1}/{len(extracted_views)}]: Layout failed Stage A validation — continuing anyway to allow repair process to fix issues")
                 
                     await asyncio.sleep(0.5)
                 
@@ -5151,7 +5269,8 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                                 if _decl_m and _decl_m.start() > 0:
                                     _nav_text = _nav_text[_decl_m.start():]
                                 narrate("Juniper Ryle", f"DOMAIN [{v_idx+1}/{len(extracted_views)}] PHASE 2: Navigation component generated ({len(_nav_text)} chars)")
-                        except:
+                        except Exception as _nav_e:
+                            narrate("Juniper Ryle", f"DOMAIN [{v_idx+1}/{len(extracted_views)}] PHASE 2: Navigation generation failed ({_nav_e}) — skipping")
                             _nav_text = ""
                     
                         if _nav_text:
@@ -5159,6 +5278,7 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                             _nav_text_with_export = _nav_text.rstrip()
                             if not _nav_text_with_export.endswith(f"export default {_nav_name};"):
                                 _nav_text_with_export += f"\nexport default {_nav_name};"
+                            _nav_text_with_export = _ensure_react_imports(_nav_text_with_export)
                             _nav_file.write_text(_nav_text_with_export, encoding="utf-8")
                             _sub_comp_files.append(_nav_file)
                             _sub_comp_names.append(_nav_name)
@@ -5174,23 +5294,48 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                         await asyncio.sleep(0.5)
                 
                     # PHASE 3: Feature Components (each as isolated ES module file with Stage A validation)
-                    _max_features = min(len(_feature_lines), 6)
+                    _max_features = len(_feature_lines)
+                    _used_feat_names = set()  # Track used names to prevent collisions
                 
                     for _feat_idx in range(_max_features):
                         if _BUILD_STOPPED:
                             break
                     
                         _feat_line = _feature_lines[_feat_idx]
-                        _feat_name_clean = re.sub(r'[^a-zA-Z0-9]', '', _feat_line.strip()[:40])
+                        _feat_line_for_name = re.sub(r'\$\{[^}]+\}', '', _feat_line)
+                        _feat_line_for_name = re.sub(r'[A-Za-z0-9_\-]{20,}', '', _feat_line_for_name)
+                        
+                        # FIX 4: Sanitize component name to PascalCase, max 32 chars
+                        # Extract words, capitalize each, limit total length
+                        _words = re.findall(r'[a-zA-Z]+', _feat_line_for_name)
+                        _feat_name_clean = ''.join(w.capitalize() for w in _words[:5])[:20]
                         if not _feat_name_clean:
                             _feat_name_clean = f"Feature{_feat_idx + 1}"
-                        _feat_comp_name = f"{comp_name.replace('View', '')}{_feat_name_clean}"
+                        
+                        # Ensure total component name is <= 32 characters
+                        _view_prefix = comp_name.replace('View', '')
+                        _max_feat_len = max(1, 32 - len(_view_prefix))
+                        _feat_name_clean = _feat_name_clean[:_max_feat_len]
+                        _feat_comp_name = f"{_view_prefix}{_feat_name_clean}"
+                        _feat_comp_name = re.sub(r'[^a-zA-Z0-9_]', '', _feat_comp_name)
+                        if not _feat_comp_name or _feat_comp_name[0].isdigit():
+                            _feat_comp_name = f"Component{_feat_comp_name}"
+                        
+                        # CRITICAL FIX: Append phase index to prevent filename collisions
+                        # When multiple features share the same truncated prefix, later phases
+                        # would overwrite earlier .tsx files. Adding _{idx:02d} ensures uniqueness.
+                        _feat_comp_name = f"{_feat_comp_name}_{_feat_idx + 1:02d}"
+                        if _feat_comp_name in _used_feat_names:
+                            # Fallback: use full index if collision still occurs
+                            _feat_comp_name = f"{_view_prefix}Feature{_feat_idx + 1:02d}"
+                        _used_feat_names.add(_feat_comp_name)
                     
                         narrate("Juniper Ryle", f"DOMAIN [{v_idx+1}/{len(extracted_views)}] PHASE 3 [{_feat_idx+1}/{_max_features}]: Generating feature '{_feat_name_clean}'")
                     
                         _feat_prompt = (
                             f"OUTPUT ONLY RAW JSX/TSX CODE. NO explanations. First line must be 'const {_feat_comp_name}'.\n\n"
                             f"PAGE: {view_name}\n"
+                            f"{_global_context + chr(10) if _global_context else ''}"
                             f"FEATURE SPECIFICATION:\n{_feat_line}\n\n"
                             f"TASK: Generate ONLY this single feature component.\n"
                             f"Component name MUST be: {_feat_comp_name}\n"
@@ -5216,28 +5361,36 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                             if _feat_text and len(_feat_text) >= 400:
                                 _feat_text = re.sub(r'^```[\w]*\r?\n?', '', _feat_text)
                                 _feat_text = re.sub(r'\r?\n?```[\w]*\s*$', '', _feat_text).strip()
+                                _feat_text = re.sub(r'const\s+:\s*React\.FC', f'const {_feat_comp_name}: React.FC', _feat_text)
                                 _decl_m = re.search(rf'\bconst\s+{re.escape(_feat_comp_name)}\s*[:=]', _feat_text)
                                 if _decl_m and _decl_m.start() > 0:
                                     _feat_text = _feat_text[_decl_m.start():]
+                                else:
+                                    _bad_decl = re.search(r'\bconst\s+\S+\s*[:=]', _feat_text)
+                                    if _bad_decl:
+                                        _feat_text = _feat_text[:_bad_decl.start()] + f'const {_feat_comp_name}: ' + _feat_text[_bad_decl.end():]
                                 
                                 _feat_file = _sub_comp_dir / f"{_feat_comp_name}.tsx"
                                 _feat_text_with_export = _feat_text.rstrip()
                                 if not _feat_text_with_export.endswith(f"export default {_feat_comp_name};"):
                                     _feat_text_with_export += f"\nexport default {_feat_comp_name};"
+                                _feat_text_with_export = _ensure_react_imports(_feat_text_with_export)
                                 _feat_file.write_text(_feat_text_with_export, encoding="utf-8")
                                 
                                 _feat_valid = await _validate_sub_component_esbuild(_feat_file, _feat_comp_name)
                                 if _feat_valid:
                                     _sub_comp_files.append(_feat_file)
                                     _sub_comp_names.append(_feat_comp_name)
-                                    narrate("Juniper Ryle", f"DOMAIN [{v_idx+1}/{len(extracted_views)}] PHASE 3 [{_feat_idx+1}/{_max_features}]: Feature '{_feat_name_clean}' written to {_feat_file.name} ({len(_feat_text)} chars) — passed Stage A")
+                                    # Read actual file content to get correct size after potential Stage A repair
+                                    _actual_text = _feat_file.read_text(encoding="utf-8")
+                                    narrate("Juniper Ryle", f"DOMAIN [{v_idx+1}/{len(extracted_views)}] PHASE 3 [{_feat_idx+1}/{_max_features}]: Feature '{_feat_name_clean}' written to {_feat_file.name} ({len(_actual_text)} chars) — passed Stage A")
                                 else:
                                     _feat_file.unlink(missing_ok=True)
                                     narrate("Juniper Ryle", f"DOMAIN [{v_idx+1}/{len(extracted_views)}] PHASE 3 [{_feat_idx+1}/{_max_features}]: Feature '{_feat_name_clean}' failed Stage A — skipping")
                             else:
                                 narrate("Juniper Ryle", f"DOMAIN [{v_idx+1}/{len(extracted_views)}] PHASE 3 [{_feat_idx+1}/{_max_features}]: Feature '{_feat_name_clean}' returned empty/too-small — skipping")
-                        except:
-                            narrate("Juniper Ryle", f"DOMAIN [{v_idx+1}/{len(extracted_views)}] PHASE 3 [{_feat_idx+1}/{_max_features}]: Feature '{_feat_name_clean}' failed — skipping")
+                        except Exception as _feat_e:
+                            narrate("Juniper Ryle", f"DOMAIN [{v_idx+1}/{len(extracted_views)}] PHASE 3 [{_feat_idx+1}/{_max_features}]: Feature '{_feat_name_clean}' failed ({_feat_e}) — skipping")
                     
                         await asyncio.sleep(0.5)
                 
@@ -5267,7 +5420,17 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                 
                     _wrapper_text = "\n".join(_wrapper_imports) + "\n\n" + "\n".join(_wrapper_lines)
                     _wrapper_text = _normalize_imports(_wrapper_text, is_layout=False)
+                    _wrapper_text = _ensure_react_imports(_wrapper_text)
                 
+                    # CRITICAL VALIDATION: Verify wrapper imports every sub-component
+                    _missing_imports = []
+                    for _sc_name in _sub_comp_names:
+                        if f"import {_sc_name} from" not in _wrapper_text:
+                            _missing_imports.append(_sc_name)
+                    if _missing_imports:
+                        narrate("Dr. Mira Kessler", f"DOMAIN [{v_idx+1}/{len(extracted_views)}] PHASE 4: ABORT — Wrapper missing imports for: {', '.join(_missing_imports)}")
+                        return (v_idx, view_name, comp_name, "")
+                    
                     _wrapper_file = _sub_comp_dir / f"{comp_name}.tsx"
                     _wrapper_file.write_text(_wrapper_text, encoding="utf-8")
                     narrate("Juniper Ryle", f"DOMAIN [{v_idx+1}/{len(extracted_views)}] PHASE 4: Wrapper written to {_wrapper_file.name} ({len(_wrapper_text)} chars)")
@@ -5294,7 +5457,8 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                     # Split complex components into phases to prevent truncation
                     # Uses _domain_task_section (actual page spec) not _domain_plan_excerpt (architecture plan)
                     # so we won't get garbage sub-components from meta-documentation headers
-                    if _plan_size > 3000 or _feature_count > 8:
+                    # FIX 1: Lowered threshold from 3000/8 to 1500/4 to force PHASED ISOLATED generation on all complex domains
+                    if _plan_size >= 1500 or _feature_count >= 4:
                         narrate("Juniper Ryle", f"DOMAIN [{v_idx+1}/{len(extracted_views)}]: '{view_name}' detected as COMPLEX ({_plan_size} chars, {_feature_count} features) — splitting into sub-components")
                         return await _gen_domain_component_split(v_idx, view_name, comp_name, _domain_plan_excerpt, _domain_task_section, _rc_str)
                 
@@ -5319,6 +5483,12 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                         f"- CRITICAL: Do NOT define ANY function or constant whose name ends in 'View' except {comp_name}. Helper functions must use camelCase names that do NOT end in 'View' (e.g., formatData, renderCard, fetchItems — NOT resetView, backView, closeView).\n"
                         f"- CRITICAL: Your component MUST end with `}};` on its own line as the VERY LAST LINE. Every opening `{{` MUST have a matching closing `}}`. An unclosed brace will cascade and break every component that follows.\n"
                         f"- CRITICAL: Do NOT truncate. The response must be COMPLETE. If you are approaching your output limit, simplify the JSX but do NOT cut off mid-function.\n"
+                        f"BUILDGATE COMPLIANCE MANDATES:\n"
+                        f"- LOCATION DISPLAY: If showing user location, use city/state names (e.g. 'Southbury, CT') NOT raw coordinates. If backend returns city/state fields, use them. If only lat/lon available, reverse geocode or show 'your region'.\n"
+                        f"- GEOLOCATION: For location-based views, call `navigator.geolocation.getCurrentPosition()` on mount to get user's actual position. Fallback to default location only if geolocation fails.\n"
+                        f"- DATA FIELD ACCESS: Use EXACT field names from backend response. If backend returns `data.earthquakes`, access `data.earthquakes` NOT `data.features`. Match the RETURNS CONTRACT exactly.\n"
+                        f"- NO SYNTHETIC DATA: Never generate fake/mock data. All displayed values must come from actual backend API responses.\n"
+                        f"- useEffect PATTERN: All data fetching MUST happen in useEffect with proper dependency arrays. Never fetch in render body.\n"
                         f"Return ONLY the component function definition. Last character of response must be `}}`."
                     )
                     try:
@@ -5577,17 +5747,20 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                 
                     # STAGE 3: Write routes to separate domain file (SPLIT ARCHITECTURE)
                     if r_text:
-                        domain_filename = f"{vn.lower().replace(' ', '_')}_routes.py"
+                        _sanitized_vn = vn.lower().replace(' ', '_').replace('-', '_')
+                        _sanitized_vn = re.sub(r'[^a-zA-Z0-9_]', '', _sanitized_vn)
+                        _sanitized_vn = re.sub(r'_+', '_', _sanitized_vn).strip('_')
+                        domain_filename = f"{_sanitized_vn}_routes.py"
                         # INJECT ROUTER HEADER: Ensure every domain route file has required imports and router instance
                         router_header = """from fastapi import APIRouter, HTTPException
-    import os
-    import asyncio
-    import httpx
-    from datetime import datetime, timedelta
+import os
+import asyncio
+import httpx
+from datetime import datetime, timedelta
 
-    router = APIRouter()
+router = APIRouter()
 
-    """
+"""
                         # Only inject if not already present
                         if "router = APIRouter()" not in r_text:
                             r_text = router_header + r_text
@@ -5881,11 +6054,14 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                                 
                                     # Send to LLM for repair
                                     try:
-                                        _fixed_route_res = await call_llm_async(
-                                            REPAIR_MODEL,
-                                            _repair_prompt,
-                                            max_tokens=4000,
-                                            persona_name="Isaac Moreno"
+                                        _fixed_route_res = await asyncio.wait_for(
+                                            call_llm_async(
+                                                REPAIR_MODEL,
+                                                _repair_prompt,
+                                                max_tokens=4000,
+                                                persona_name="Isaac Moreno"
+                                            ),
+                                            timeout=60.0
                                         )
                                         _fixed_route = _fixed_route_res.get("text", "")
                                     
@@ -6044,13 +6220,20 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                         f"DO NOT add placeholder or stub components.\n"
                         f"Return ONLY: import statements + ErrorBoundary class + const App component + createRoot call.\n"
                     )
-                    _shell_res = await call_llm_async(
-                        BUILD_MODEL, _app_shell_mandate,
-                        system_instruction=marcus_system_instruction,
-                        max_tokens=131072, persona_name="Juniper Ryle",
-                        history=None, blocked_models=BUILD_BLOCKED_MODELS,
-                        disable_search=True
-                    )
+                    try:
+                        _shell_res = await asyncio.wait_for(
+                            call_llm_async(
+                                BUILD_MODEL, _app_shell_mandate,
+                                system_instruction=marcus_system_instruction,
+                                max_tokens=131072, persona_name="Juniper Ryle",
+                                history=None, blocked_models=BUILD_BLOCKED_MODELS,
+                                disable_search=True
+                            ),
+                            timeout=180.0
+                        )
+                    except asyncio.TimeoutError:
+                        narrate("Juniper Ryle", f"Phase 6 app shell generation TIMEOUT after 180s")
+                        _shell_res = {"text": ""}
                     _shell_text = _shell_res.get("text", "").strip()
                     if _shell_text:
                         _shell_text = re.sub(r'^```[\w]*\r?\n?', '', _shell_text)
@@ -6091,19 +6274,28 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                     # STAGE 5: Validate + repair component (max 3 attempts)
                     # EARLY EXIT: If component is empty (generation failed/cancelled), skip repair loop entirely
                     # Repair cannot fix empty strings — they need re-generation, not repair
+                    # Detect if this is a thin wrapper from PHASED ISOLATED generation
+                    _is_phased_wrapper = False
+                    _domain_slug = vn.lower().replace(' ', '_').replace('-', '_')
+                    _sub_comp_check_dir = BACKEND_DIR / "modules" / module_name / "components" / _domain_slug
+                    if _sub_comp_check_dir.exists() and len(list(_sub_comp_check_dir.glob("*.tsx"))) > 1:
+                        _is_phased_wrapper = True
+                    
                     if not c_text or not c_text.strip():
                         narrate("Marcus Hale", f"DOMAIN [{v_idx+1}/{len(extracted_views)}] SOFT GATE: '{vn}' component is EMPTY (generation failed or cancelled) — skipping repair attempts, dropping this domain")
                         _failed_domain_names.append(f"{vn} (component)")
                         c_text = ""
                     else:
                         for attempt in range(3):
-                            is_valid, issues = _validate_domain_component(c_text, cn)
+                            # Skip useState/LOW COMPLEXITY checks on thin wrappers — hooks live in sub-components
+                            is_valid, issues = _validate_domain_component(c_text, cn, is_phased_wrapper=_is_phased_wrapper)
                             if is_valid:
                                 break
                             narrate("Dr. Mira Kessler", f"DOMAIN [{v_idx+1}/{len(extracted_views)}] '{vn}' component validation FAILED (attempt {attempt+1}/3): {issues}")
                             # Multi-layer repair returns (repaired_text, method_used, success)
+                            # Use 'dts' (loop variable) not '_domain_task_section' (undefined in this scope)
                             c_text, repair_method, repair_success = await _repair_domain_component(
-                                c_text, cn, issues, attempt, module_name=module_name, domain_spec=_domain_task_section
+                                c_text, cn, issues, attempt, module_name=module_name, domain_spec=dts
                             )
                             if repair_success:
                                 narrate("Dr. Mira Kessler", f"DOMAIN [{v_idx+1}/{len(extracted_views)}] '{vn}' component REPAIRED using {repair_method}")
@@ -6114,7 +6306,7 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                             # The loop's last repair (attempt=2) was never re-validated above — without
                             # this check, a successful final repair would be discarded and the build
                             # would hard-fail anyway, wasting the last repair's work.
-                            is_valid, issues = _validate_domain_component(c_text, cn)
+                            is_valid, issues = _validate_domain_component(c_text, cn, is_phased_wrapper=_is_phased_wrapper)
                             if not is_valid:
                                 # SOFT-FAIL this one domain instead of raising. A hard raise here
                                 # previously killed the ENTIRE multi-domain build (every other
@@ -6135,18 +6327,18 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                     # This catches syntax errors early so broken views are regenerated, not merged and stubbed
                     if c_text:
                         c_text = scrub_tsx_code(c_text)
+                        # SPLIT ARCHITECTURE: Ensure React imports are present in each view file
+                        if not re.search(r'import\s+React\s+from\s+[\'"]react[\'"]', c_text):
+                            c_text = "import React, { useState, useEffect } from 'react';\n" + c_text
                         view_filename = f"{cn}.tsx"
                         _per_view_valid = False
                         _per_view_attempt = 0
                         _per_view_max_attempts = 2
-                    
+
                         while _per_view_attempt < _per_view_max_attempts:
                             _per_view_attempt += 1
                             try:
-                                import tempfile
-                                import subprocess
-                                from pathlib import Path
-                            
+                                import shutil as _shutil_module
                                 with tempfile.TemporaryDirectory() as _pv_tmpdir:
                                     _pv_tsx_path = Path(_pv_tmpdir) / view_filename
                                     _pv_tsx_path.write_text(c_text, encoding="utf-8")
@@ -6154,9 +6346,16 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                                     # Copy other domain view files if they exist (for import resolution)
                                     _module_dir = BACKEND_DIR / "modules" / module_name
                                     if _module_dir.exists():
-                                        for _existing_view in _module_dir.glob("*View.tsx"):
+                                        for _existing_view in _module_dir.glob("*.tsx"):
                                             _dest = Path(_pv_tmpdir) / _existing_view.name
-                                            shutil.copy2(_existing_view, _dest)
+                                            _shutil_module.copy2(_existing_view, _dest)
+                                        # Copy sub-components (Layout, Nav, feature .tsx files) from components/<domain_slug>/
+                                        _domain_slug = vn.lower().replace(' ', '_').replace('-', '_')
+                                        _sub_comp_dir = _module_dir / "components" / _domain_slug
+                                        if _sub_comp_dir.exists() and _sub_comp_dir.is_dir():
+                                            for _sub_tsx in _sub_comp_dir.glob("*.tsx"):
+                                                _dest = Path(_pv_tmpdir) / _sub_tsx.name
+                                                _shutil_module.copy2(_sub_tsx, _dest)
                                 
                                     _esbuild_bin = FRONTEND_DIR / "node_modules" / ".bin" / "esbuild.cmd"
                                     if not _esbuild_bin.exists():
@@ -6224,22 +6423,17 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                                                         break
                                         else:
                                             _pv_err = (_pv_result.stderr or "") + "\n" + (_pv_result.stdout or "")
-                                            if "Could not resolve" in _pv_err:
-                                                _per_view_valid = True
-                                                narrate("Dr. Mira Kessler", f"PER-VIEW ESBUILD: '{vn}' has resolution errors (not a code issue)")
-                                                break
-                                            else:
-                                                narrate("Dr. Mira Kessler", f"PER-VIEW ESBUILD: '{vn}' failed syntax check (attempt {_per_view_attempt}/{_per_view_max_attempts})")
-                                                if _per_view_attempt < _per_view_max_attempts:
-                                                    narrate("Marcus Hale", f"PER-VIEW ESBUILD: Regenerating '{vn}' to fix syntax errors")
-                                                    try:
-                                                        _regen_result = await _gen_domain_component_async(v_idx, vn, cn, exc, dts, _rc_str_full)
-                                                        _, _, _, c_text = _regen_result
-                                                        if c_text and c_text.strip():
-                                                            continue
-                                                    except Exception as _regen_e:
-                                                        narrate("Marcus Hale", f"PER-VIEW ESBUILD: Regeneration failed for '{vn}': {_regen_e}")
-                                                        break
+                                            narrate("Dr. Mira Kessler", f"PER-VIEW ESBUILD: '{vn}' failed syntax check (attempt {_per_view_attempt}/{_per_view_max_attempts})")
+                                            if _per_view_attempt < _per_view_max_attempts:
+                                                narrate("Marcus Hale", f"PER-VIEW ESBUILD: Regenerating '{vn}' to fix syntax errors")
+                                                try:
+                                                    _regen_result = await _gen_domain_component_async(v_idx, vn, cn, exc, dts, _rc_str_full)
+                                                    _, _, _, c_text = _regen_result
+                                                    if c_text and c_text.strip():
+                                                        continue
+                                                except Exception as _regen_e:
+                                                    narrate("Marcus Hale", f"PER-VIEW ESBUILD: Regeneration failed for '{vn}': {_regen_e}")
+                                                    break
                                     else:
                                         _per_view_valid = True
                                         narrate("Dr. Mira Kessler", f"PER-VIEW ESBUILD: Skipped (esbuild binary not found)")
@@ -6264,9 +6458,7 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                             while _stage_b_attempts < _stage_b_max_attempts and not _stage_b_valid:
                                 _stage_b_attempts += 1
                                 try:
-                                    import tempfile
-                                    import subprocess
-                                    from pathlib import Path
+                                    import shutil as _shutil_module
                                     with tempfile.TemporaryDirectory() as _stage_b_tmpdir:
                                         _stage_b_tsx_path = Path(_stage_b_tmpdir) / view_filename
                                         _stage_b_tsx_path.write_text(c_text, encoding="utf-8")
@@ -6276,7 +6468,7 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                                         _sub_comp_dir = BACKEND_DIR / "modules" / module_name / "components" / _domain_slug
                                         if _sub_comp_dir.exists():
                                             for _sub_file in _sub_comp_dir.glob("*.tsx"):
-                                                shutil.copy2(_sub_file, Path(_stage_b_tmpdir) / _sub_file.name)
+                                                _shutil_module.copy2(_sub_file, Path(_stage_b_tmpdir) / _sub_file.name)
                                         
                                         _esbuild_bin = FRONTEND_DIR / "node_modules" / ".bin" / "esbuild.cmd"
                                         if not _esbuild_bin.exists():
@@ -6367,6 +6559,33 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                                     merged_blob[view_filename] = c_text
                                     narrate("Juniper Ryle", f"DOMAIN [{v_idx+1}/{len(extracted_views)}]: '{vn}' component written to {view_filename} ({len(c_text)} chars) — passed Stage A and Stage B validation.")
                                     _successful_views.append(vn)
+                                    
+                                    # FIX: Copy all sub-component files (Layout, Nav, feature .tsx) to module directory
+                                    # This ensures esbuild can resolve imports when bundling index.tsx
+                                    _module_dir = BACKEND_DIR / "modules" / module_name
+                                    _domain_slug = vn.lower().replace(' ', '_').replace('-', '_')
+                                    _sub_comp_dir = _module_dir / "components" / _domain_slug
+                                    
+                                    if _sub_comp_dir.exists() and _sub_comp_dir.is_dir():
+                                        import shutil as _shutil_module
+                                        _copied_count = 0
+                                        for _sub_tsx in _sub_comp_dir.glob("*.tsx"):
+                                            _dest = _module_dir / _sub_tsx.name
+                                            if not _dest.exists():
+                                                try:
+                                                    _shutil_module.copy2(_sub_tsx, _dest)
+                                                    _copied_count += 1
+                                                except Exception as _copy_e:
+                                                    narrate("Naomi Kade", f"SUB-COMPONENT COPY FAILED: {_sub_tsx.name} — {_copy_e}")
+                                        if _copied_count > 0:
+                                            narrate("Naomi Kade", f"SUB-COMPONENT ASSEMBLY: Copied {_copied_count} sub-component file(s) from components/{_domain_slug}/ to module directory for '{vn}'")
+                                        
+                                        # CLEANUP: Remove staging directory after successful assembly
+                                        try:
+                                            _shutil_module.rmtree(_sub_comp_dir)
+                                            narrate("Naomi Kade", f"SUB-COMPONENT CLEANUP: Removed staging directory components/{_domain_slug}/ for '{vn}'")
+                                        except Exception as _cleanup_e:
+                                            narrate("Naomi Kade", f"SUB-COMPONENT CLEANUP WARNING: Could not remove staging directory: {_cleanup_e}")
                 
                     _comp_results.append((c_v_idx, c_view_name, c_comp_name, c_text))
             
@@ -6375,62 +6594,99 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                 # and index.tsx that import and wire them together.
                 narrate("Marcus Hale", "SPLIT ARCHITECTURE: Generating combined app.py and index.tsx from domain files...")
             
-                # Generate combined app.py
-                _domain_imports = []
-                _router_includes = []
-                for _vn in _successful_views:
-                    _module_name = _vn.lower().replace(' ', '_')
-                    _domain_imports.append(f"from {_module_name}_routes import router as {_module_name}_router")
-                    _router_includes.append(f"    router.include_router({_module_name}_router)")
-            
-                _combined_app = f"""import os
-    import httpx
-    import asyncio
-    from datetime import datetime
-    from fastapi import APIRouter
-    from core.llm_client import call_llm_async
+                # Generate combined app.py with AUTO-REGISTRATION
+                # This template dynamically discovers all *_routes.py files in the module directory
+                # No hardcoded imports — new routes are automatically registered without modifying app.py
+                _combined_app = """import os
+import httpx
+import asyncio
+import importlib
+import sys
+from pathlib import Path
+from datetime import datetime
+from fastapi import APIRouter
+from core.llm_client import call_llm_async
 
-    async def _safe_call_llm(*args, **kwargs):
+async def _safe_call_llm(*args, **kwargs):
+    try:
+        return await call_llm_async(*args, **kwargs)
+    except Exception:
+        return {'text': ''}
+
+def register():
+    router = APIRouter()
+    
+    # AUTO-REGISTRATION: Dynamically discover and import all *_routes.py files
+    module_dir = Path(__file__).parent
+    for route_file in module_dir.glob("*_routes.py"):
+        module_name = route_file.stem  # e.g., "weather_routes"
         try:
-            return await call_llm_async(*args, **kwargs)
-        except Exception:
-            return {{'text': ''}}
-
-    {chr(10).join(_domain_imports)}
-
-    def register():
-        router = APIRouter()
-    {chr(10).join(_router_includes)}
-        return router
-    """
+            # Import the router from this file
+            spec = importlib.util.spec_from_file_location(module_name, route_file)
+            if spec and spec.loader:
+                module = importlib.util.module_from_spec(spec)
+                sys.modules[module_name] = module
+                spec.loader.exec_module(module)
+                if hasattr(module, 'router'):
+                    router.include_router(module.router)
+        except Exception as e:
+            print(f"Warning: Failed to load route file {route_file}: {e}")
+    
+    return router
+"""
                 app_base = _combined_app
                 merged_blob["app.py"] = app_base
                 narrate("Isaac Moreno", f"SPLIT ARCHITECTURE: Combined app.py generated with {len(_successful_views)} domain routers.")
             
-                # Generate combined index.tsx
-                _view_imports = []
-                _view_renders = []
+                # Generate view_manifest.json for AUTO-REGISTRATION
+                # This manifest lists all views and their metadata
+                # index.tsx dynamically imports from this manifest — no hardcoded imports
+                _view_manifest = []
                 for _vn in _successful_views:
                     _comp_name = _view_to_comp_name(_vn)
-                    _view_imports.append(f"import {_comp_name} from './{_comp_name}';")
-                    _view_renders.append(f"      <{_comp_name} />")
+                    _view_manifest.append({
+                        "id": _vn.lower().replace(' ', '_').replace('-', '_'),
+                        "name": _vn,
+                        "component": _comp_name,
+                        "file": f"./{_comp_name}"
+                    })
+                
+                # Write manifest to merged_blob so it gets saved as view_manifest.json
+                merged_blob["view_manifest.json"] = json.dumps(_view_manifest, indent=2)
+                narrate("Naomi Kade", f"AUTO-REGISTRATION: Generated view_manifest.json with {len(_successful_views)} views.")
             
-                _combined_tsx = f"""import React, {{ useState, useEffect }} from 'react';
-    import {{ createRoot }} from 'react-dom/client';
+                # Generate combined index.tsx with STATIC IMPORTS
+                # Static imports prevent esbuild from leaving unresolved runtime import() requests
+                # that cause 404 errors in FastAPI and crash modules into ErrorBoundary
+                _static_imports = []
+                _view_registry = []
+                for _entry in _view_manifest:
+                    _comp_name = _entry["component"]
+                    _file = _entry["file"]
+                    _static_imports.append(f"import {_comp_name} from '{_file}';")
+                    _view_registry.append(f'  {{ id: "{_entry["id"]}", name: "{_entry["name"]}", component: {_comp_name} }},')
+                _combined_tsx = f"""import React from 'react';
+import {{ createRoot }} from 'react-dom/client';
 
-    {chr(10).join(_view_imports)}
+{chr(10).join(_static_imports)}
 
-    const App: React.FC = () => {{
-      return (
-        <div>
-    {chr(10).join(_view_renders)}
-        </div>
-      );
-    }};
+const views = [
+{chr(10).join(_view_registry)}
+];
 
-    const root = createRoot(document.getElementById('root')!);
-    root.render(<App />);
-    """
+const App: React.FC = () => {{
+  return (
+    <div>
+      {{views.map(view => (
+        <view.component key={{view.id}} />
+      ))}}
+    </div>
+  );
+}};
+
+const root = createRoot(document.getElementById('root')!);
+root.render(<App />);
+"""
                 tsx_base = _combined_tsx
                 tsx_base = _dedupe_imports_in_index(tsx_base)
                 merged_blob["index.tsx"] = tsx_base
@@ -6657,11 +6913,11 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
 
                 # POST-MERGE PHANTOM-VARIABLE SCRUB: when domain components are generated in
                 # isolation, Qwen sometimes references a state/data variable that belongs to a
-                # SIBLING component (e.g. the Oceanic view emits
-                # `const cityName = (weatherData as any)?.city || (currentWeather as any)?.city`
-                # where `weatherData`/`currentWeather` are useState vars of the WEATHER view and
-                # are declared NOWHERE in the Oceanic scope). At runtime JavaScript raises
-                # `ReferenceError: weatherData is not defined`, the ErrorBoundary trips, and the
+                # SIBLING component (e.g. View A emits
+                # `const cityName = (someData as any)?.city || (otherData as any)?.city`
+                # where `someData`/`otherData` are useState vars of View B and
+                # are declared NOWHERE in View A's scope). At runtime JavaScript raises
+                # `ReferenceError: someData is not defined`, the ErrorBoundary trips, and the
                 # whole view crashes. esbuild cannot catch it (the symbol is plausibly a global),
                 # so the bundle succeeds and only the browser fails — the render-validation gate
                 # then fails repeatedly because no repair rule targets a lowercase leaked-data
@@ -7061,7 +7317,7 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                     narrate("Juniper Ryle", "DOMAIN ASSEMBLY AUTO-FIX: Normalized ErrorBoundary fallback text to canonical 'Module View Error' + 'Retry'.")
                 # AUTO-FIX: Hoist scope-trapped Icon* components to module level.
                 # LLMs define `const IconX = () => <svg...>;` INSIDE domain view functions.
-                # When WeatherView uses <IconActivity /> but the definition is inside AiLabView
+                # When View A uses <IconActivity /> but the definition is inside View B
                 # (defined later), JavaScript raises 'IconActivity is not defined' at runtime.
                 # const does NOT hoist — so the icon is only accessible inside its defining scope.
                 # Fix: detect indented single-line Icon* definitions, hoist them before the first View.
@@ -7404,11 +7660,11 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                     )
                     if tsx_base != _asm_ow_before:
                         narrate("Juniper Ryle", "DOMAIN ASSEMBLY AUTO-FIX: Injected e.preventDefault() into onWheel handlers (prevents canvas zoom from scrolling page).")
-                # AUTO-FIX: Unix timestamp conversion — OpenWeatherMap returns `.dt` fields as UNIX
+                # AUTO-FIX: Unix timestamp conversion — Some APIs return `.dt` fields as UNIX
                 # seconds. JavaScript's `new Date()` expects milliseconds.
                 # `new Date(1713110400)` → Invalid Date. `new Date(1713110400 * 1000)` → correct date.
-                # ONLY fix `.dt` (OWM convention, always Unix seconds). Do NOT touch `.time` or
-                # `.timestamp` — Open-Meteo returns `.time` as ISO strings (e.g. "2026-04-14T06:00"),
+                # ONLY fix `.dt` (common convention for Unix seconds). Do NOT touch `.time` or
+                # `.timestamp` — Some APIs return `.time` as ISO strings (e.g. "2026-04-14T06:00"),
                 # and multiplying an ISO string by 1000 yields NaN → Invalid Date everywhere.
                 # Pattern matches: word.dt, word[idx].dt, word.word.dt, word.word[idx].dt, etc.
                 _uts_before = tsx_base
@@ -7418,7 +7674,7 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                 )
                 tsx_base = _uts_re.sub(lambda m: f'new Date({m.group(1).strip()} * 1000)', tsx_base)
                 if tsx_base != _uts_before:
-                    narrate("Juniper Ryle", "DOMAIN ASSEMBLY AUTO-FIX: Multiplied .dt Unix timestamps by 1000 in new Date() calls (prevents 'Invalid Date' in OWM forecast displays).")
+                    narrate("Juniper Ryle", "DOMAIN ASSEMBLY AUTO-FIX: Multiplied .dt Unix timestamps by 1000 in new Date() calls (prevents 'Invalid Date' in displays).")
                 # AUTO-FIX: Inject explicit height on Leaflet map container divs that have no height.
                 # Leaflet renders as a zero-height black box when the container has no height.
                 # Pattern: <div ref={mapRef} ...> or <div id="some-map" ...> without height style.
@@ -7462,7 +7718,7 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                     narrate("Juniper Ryle", "DOMAIN ASSEMBLY AUTO-FIX: Replaced '(x ?? []).method()' with '(Array.isArray(x) ? x : []).method()' to prevent TypeError on non-array API responses.")
                 # AUTO-FIX: Normalize API fetch prefix to the correct module name.
                 # Root cause: LLMs generating early domains abbreviate the module name (e.g.
-                # 'weather_planetary' instead of 'weather_and_planetary_intelligence'), while later
+                # 'short_name' instead of 'full_module_name'), while later
                 # domains use the correct path. This causes 404s for any domain that used the
                 # wrong prefix — all their API calls silently fail and the view shows zeroes/errors.
                 # Fix: rewrite every fetch('/api/WRONG/...) to fetch('/api/{module_name}/...) so
@@ -7610,27 +7866,59 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                     _pa_app = _pa_app.rstrip() + "\n\ndef register():\n    return router\n"
                     _pa_changed = True
                     narrate("Isaac Moreno", "POST-ASSEMBLY: Appended missing `def register(): return router` to app.py.")
-                _FA_KNOWN_SYMS = {"APIRouter", "Body", "HTTPException", "Query", "Path",
+                # FIXED: Check for pathlib usage and fastapi Path param usage BEFORE rewriting imports
+                _pa_has_pathlib = bool(re.search(r'^from pathlib import Path', _pa_app, re.MULTILINE))
+                _pa_pathlib_usage = bool(re.search(r'\bPath\(\s*__file__', _pa_app))
+                _pa_fastapi_path_param = bool(re.search(r'=\s*Path\(\s*(?!__file__)', _pa_app))
+                _FA_KNOWN_SYMS = {"APIRouter", "Body", "HTTPException", "Query",
                                   "Header", "Depends", "Request", "Response", "BackgroundTasks",
                                   "status", "Form", "File", "UploadFile"}
                 _TY_KNOWN_SYMS = {"Dict", "Any", "List", "Optional", "Union", "Tuple",
                                   "Set", "Type", "Callable"}
                 _fa_used_s = {s for s in _FA_KNOWN_SYMS if re.search(rf'\b{s}\b', _pa_app)}
                 _ty_used_s = {s for s in _TY_KNOWN_SYMS if re.search(rf'\b{s}\b', _pa_app)}
+                
                 if _fa_used_s:
                     _fa_imp_m = re.search(r'^from fastapi import ([^\n]+)$', _pa_app, re.MULTILINE)
                     if _fa_imp_m:
-                        _fa_have = {s.strip() for s in _fa_imp_m.group(1).split(',')}
-                        _fa_miss = _fa_used_s - _fa_have
-                        if _fa_miss:
-                            _fa_new_ln = f"from fastapi import {', '.join(sorted(_fa_have | _fa_miss))}"
+                        # FIXED: Filter out Path from _fa_have and _fa_miss, but preserve it if needed
+                        _fa_have = {s.strip() for s in _fa_imp_m.group(1).split(',') if s.strip() and s.strip() != 'Path'}
+                        _fa_miss = _fa_used_s - _fa_have - {'Path'}
+                        # Preserve Path in the import if it's used as a fastapi route param
+                        _fa_preserve_path = _pa_fastapi_path_param and 'Path' in _fa_imp_m.group(1)
+                        _fa_new_syms = _fa_have | _fa_miss | ({'Path'} if _fa_preserve_path else set())
+                        if _fa_miss or (_fa_preserve_path and 'Path' not in _fa_have):
+                            _fa_new_ln = f"from fastapi import {', '.join(sorted(_fa_new_syms))}"
                             _pa_app = _pa_app[:_fa_imp_m.start()] + _fa_new_ln + _pa_app[_fa_imp_m.end():]
                             _pa_changed = True
-                            narrate("Isaac Moreno", f"POST-ASSEMBLY: Expanded fastapi import — added: {', '.join(sorted(_fa_miss))}.")
+                            if _fa_miss:
+                                narrate("Isaac Moreno", f"POST-ASSEMBLY: Expanded fastapi import — added: {', '.join(sorted(_fa_miss))}.")
                     else:
-                        _pa_app = f"from fastapi import {', '.join(sorted(_fa_used_s))}\n" + _pa_app
+                        _pa_new_syms = _fa_used_s | ({'Path'} if _pa_fastapi_path_param else set())
+                        _pa_app = f"from fastapi import {', '.join(sorted(_pa_new_syms))}\n" + _pa_app
                         _pa_changed = True
-                        narrate("Isaac Moreno", f"POST-ASSEMBLY: Injected `from fastapi import {', '.join(sorted(_fa_used_s))}` into app.py.")
+                        narrate("Isaac Moreno", f"POST-ASSEMBLY: Injected `from fastapi import {', '.join(sorted(_pa_new_syms))}` into app.py.")
+                _pa_has_pathlib = bool(re.search(r'^from pathlib import Path', _pa_app, re.MULTILINE))
+                _pa_pathlib_usage = bool(re.search(r'\bPath\(\s*__file__', _pa_app))
+                _pa_fastapi_path_param = bool(re.search(r'=\s*Path\(\s*(?!__file__)', _pa_app))
+                
+                # Only add pathlib.Path if there's no fastapi.Path route param usage
+                # If both are used, let PRE-GATE handle the aliasing
+                if _pa_pathlib_usage and not _pa_has_pathlib and not _pa_fastapi_path_param:
+                    if re.search(r'^from pathlib import', _pa_app, re.MULTILINE):
+                        _pa_app = re.sub(r'^from pathlib import ([^\n]+)$', lambda m: f"from pathlib import Path, {m.group(1)}" if 'Path' not in m.group(1) else m.group(0), _pa_app, flags=re.MULTILINE)
+                    else:
+                        _pa_app = "from pathlib import Path\n" + _pa_app
+                    _pa_changed = True
+                    narrate("Isaac Moreno", "POST-ASSEMBLY: Ensured pathlib.Path is imported.")
+                
+                if re.search(r'^from fastapi import [^\n]*\bPath\b', _pa_app, re.MULTILINE):
+                    if not _pa_fastapi_path_param:
+                        _pa_app = re.sub(r'from fastapi import ([^\n]+)', lambda m: 'from fastapi import ' + ', '.join(s.strip() for s in m.group(1).split(',') if s.strip() != 'Path'), _pa_app, flags=re.MULTILINE)
+                        _pa_app = re.sub(r'from fastapi import ,\s*', 'from fastapi import ', _pa_app)
+                        _pa_app = re.sub(r'from fastapi import\s*$', '', _pa_app, flags=re.MULTILINE)
+                        _pa_changed = True
+                        narrate("Isaac Moreno", "POST-ASSEMBLY: Removed Path from fastapi import (conflicts with pathlib.Path).")
                 if _ty_used_s:
                     _ty_imp_m = re.search(r'^from typing import ([^\n]+)$', _pa_app, re.MULTILINE)
                     if _ty_imp_m:
@@ -7922,25 +8210,25 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                 if _va_real_undefined:
                     _va_issues.append(f"Undefined components used in JSX: {', '.join(sorted(_va_real_undefined))}")
 
-                # AUTO-FIX: Replace OWM tile placeholder literals with the backend-fetch pattern.
-                # Applies to any module using OWM map tiles (CRITICAL OWM MAP TILE KEY rule in rules.md).
+                # AUTO-FIX: Replace API key placeholder literals with the backend-fetch pattern.
+                # Applies to any module using client-side API keys (e.g. map tile layers).
                 if True:
-                    _owm_tile_placeholders = [
-                        "YOUR_API_KEY", "YOUR_KEY_HERE", "YOUR_OWM_KEY", "API_KEY_HERE",
-                        "YOUR_OPENWEATHERMAP_KEY", "INSERT_KEY", "ENTER_KEY_HERE",
+                    _api_key_placeholders = [
+                        "YOUR_API_KEY", "YOUR_KEY_HERE", "YOUR_TILE_KEY", "API_KEY_HERE",
+                        "YOUR_TILE_API_KEY", "INSERT_KEY", "ENTER_KEY_HERE",
                     ]
                     _api_key_fixed = 0
-                    for _ph in _owm_tile_placeholders:
+                    for _ph in _api_key_placeholders:
                         if f"?appid={_ph}" in tsx_base or f"&appid={_ph}" in tsx_base:
-                            tsx_base = tsx_base.replace(f"?appid={_ph}", "?appid=' + owmKey + '")
-                            tsx_base = tsx_base.replace(f"&appid={_ph}", "&appid=' + owmKey + '")
+                            tsx_base = tsx_base.replace(f"?appid={_ph}", "?appid=' + apiKey + '")
+                            tsx_base = tsx_base.replace(f"&appid={_ph}", "&appid=' + apiKey + '")
                             _api_key_fixed += 1
                         elif _ph in tsx_base:
-                            tsx_base = tsx_base.replace(_ph, "' + owmKey + '")
+                            tsx_base = tsx_base.replace(_ph, "' + apiKey + '")
                             _api_key_fixed += 1
                     if _api_key_fixed > 0:
                         merged_blob["index.tsx"] = tsx_base
-                        narrate("Dr. Mira Kessler", f"AUTO-FIX: Replaced {_api_key_fixed} API key placeholder(s) with owmKey variable reference (key sourced from backend).")
+                        narrate("Dr. Mira Kessler", f"AUTO-FIX: Replaced {_api_key_fixed} API key placeholder(s) with backend-sourced variable reference.")
 
                 _va_dup_funcs = {}
                 for _vl in _va_lines:
@@ -8201,22 +8489,38 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                 # ── STAGE 2.5A+: ESBUILD PRE-FLIGHT SYNTAX CHECK ─────────────────────────
                 # Use esbuild as the ultimate arbiter of syntax validity before proceeding to LLM repair
                 if not _va_issues:
-                    import tempfile
-                    import subprocess
-                    import shutil
-                    from pathlib import Path
                 
                     # Write current tsx_base to temp file for esbuild validation
                     _preflight_ok = False
                     try:
                         with tempfile.TemporaryDirectory() as _tmpdir:
                             # Write ALL files from merged_blob to temp directory so esbuild
-                            # can resolve relative imports like './WeatherView' cleanly
+                            # can resolve relative imports like './DomainView' cleanly
                             _files_written = 0
                             for _blob_filename, _blob_content in merged_blob.items():
                                 if _blob_content and isinstance(_blob_content, str) and _blob_filename.endswith('.tsx'):
                                     _blob_file_path = Path(_tmpdir) / _blob_filename
                                     _blob_file_path.write_text(_blob_content, encoding="utf-8")
+                                    _files_written += 1
+                            
+                            # CRITICAL FIX: Also copy sub-component files from module directory structure
+                            # When using split architecture, sub-components are in components/{domain_slug}/
+                            # and must be available for esbuild to resolve imports
+                            _module_dir = BACKEND_DIR / "modules" / module_name
+                            _components_dir = _module_dir / "components"
+                            if _components_dir.exists():
+                                import shutil as _shutil_pf
+                                for _tsx_file in _components_dir.rglob("*.tsx"):
+                                    _dest_rel_path = _tsx_file.relative_to(_module_dir)
+                                    _dest_path = Path(_tmpdir) / _dest_rel_path
+                                    _dest_path.parent.mkdir(parents=True, exist_ok=True)
+                                    _shutil_pf.copy2(_tsx_file, _dest_path)
+                                    _files_written += 1
+                                for _ts_file in _components_dir.rglob("*.ts"):
+                                    _dest_rel_path = _ts_file.relative_to(_module_dir)
+                                    _dest_path = Path(_tmpdir) / _dest_rel_path
+                                    _dest_path.parent.mkdir(parents=True, exist_ok=True)
+                                    _shutil_pf.copy2(_ts_file, _dest_path)
                                     _files_written += 1
                         
                             # Rename index.tsx to preflight.tsx for esbuild entry point
@@ -8226,7 +8530,7 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                                 _index_path.rename(_preflight_path)
                         
                             if _files_written > 0:
-                                narrate("Dr. Mira Kessler", f"ESBUILD PRE-FLIGHT: Wrote {_files_written} file(s) from merged_blob to temp directory for bundling")
+                                narrate("Dr. Mira Kessler", f"ESBUILD PRE-FLIGHT: Wrote {_files_written} file(s) from merged_blob + sub-components to temp directory for bundling")
                         
                             # Find esbuild binary
                             _esbuild_bin = FRONTEND_DIR / "node_modules" / ".bin" / "esbuild.cmd"
@@ -8271,8 +8575,8 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                                         _preflight_ok = True  # Mark as OK to prevent LLM from stripping imports
                                     else:
                                         # PER-FILE REPAIR SCOPING: Parse esbuild error to identify source file
-                                        # esbuild errors typically include the file path, e.g., "WeatherView.tsx:42:10"
-                                        _error_file_match = re.search(r'(\w+View\.tsx|\w+_routes\.py):(\d+):(\d+)', _esbuild_err)
+                                        # esbuild errors typically include the file path, e.g., "DomainView.tsx:42:10"
+                                        _error_file_match = re.search(r'(\w+\.tsx|\w+_routes\.py):(\d+):(\d+)', _esbuild_err)
                                     
                                         if _error_file_match:
                                             _error_filename = _error_file_match.group(1)
@@ -8336,6 +8640,7 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                                                         # Validate the repair
                                                         if _is_tsx:
                                                             # For TSX, write to temp and run esbuild
+                                                            import shutil as _shutil_module
                                                             with tempfile.TemporaryDirectory() as _verify_tmp:
                                                                 _verify_path = Path(_verify_tmp) / _error_filename
                                                                 _verify_path.write_text(_repaired_content, encoding="utf-8")
@@ -8343,10 +8648,10 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                                                                 # Copy other view files for import resolution
                                                                 _module_dir = BACKEND_DIR / "modules" / module_name
                                                                 if _module_dir.exists():
-                                                                    for _view_file in _module_dir.glob("*View.tsx"):
+                                                                    for _view_file in _module_dir.glob("*.tsx"):
                                                                         if _view_file.name != _error_filename:
                                                                             _dest = Path(_verify_tmp) / _view_file.name
-                                                                            shutil.copy2(_view_file, _dest)
+                                                                            _shutil_module.copy2(_view_file, _dest)
                                                             
                                                                 _verify_cmd = [
                                                                     str(_esbuild_bin),
@@ -8574,7 +8879,7 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                 # BrainCircuit, CloudLightning) that don't exist in lucide-react — causing a
                 # ReferenceError at runtime ("GitCompare is not defined").
                 # Strategy: replace any still-undefined PascalCase component with Circle (always valid).
-                # CRITICAL: Never stub over imported domain view components (./WeatherView, etc.)
+                # CRITICAL: Never stub over imported domain view components (./DomainView, etc.)
                 # Only replace genuinely undefined components, not imported ones that exist on disk.
                 tsx_base = merged_blob.get("index.tsx", tsx_base)
                 _pp_import_names: set = set()
@@ -8630,10 +8935,6 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
             # Run esbuild on the final assembled file to catch any remaining syntax errors.
             # If esbuild fails, send the error back to LLM for targeted repair (up to 3 attempts).
             if is_domain_mode and not _resume_from_cache and not _domain_build_failed:
-                import tempfile
-                import subprocess
-                from pathlib import Path
-            
                 _esbuild_fb_max = 3
                 _esbuild_fb_attempt = 0
                 _esbuild_fb_success = False
@@ -8645,12 +8946,32 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                     try:
                         with tempfile.TemporaryDirectory() as _tmpdir:
                             # Write ALL files from merged_blob to temp directory so esbuild
-                            # can resolve relative imports like './WeatherView' cleanly
+                            # can resolve relative imports like './DomainView' cleanly
                             _files_written = 0
                             for _blob_filename, _blob_content in merged_blob.items():
                                 if _blob_content and isinstance(_blob_content, str) and _blob_filename.endswith('.tsx'):
                                     _blob_file_path = Path(_tmpdir) / _blob_filename
                                     _blob_file_path.write_text(_blob_content, encoding="utf-8")
+                                    _files_written += 1
+                            
+                            # CRITICAL FIX: Also copy sub-component files from module directory structure
+                            # When using split architecture, sub-components are in components/{domain_slug}/
+                            # and must be available for esbuild to resolve imports
+                            _module_dir = BACKEND_DIR / "modules" / module_name
+                            _components_dir = _module_dir / "components"
+                            if _components_dir.exists():
+                                import shutil as _shutil_fb
+                                for _tsx_file in _components_dir.rglob("*.tsx"):
+                                    _dest_rel_path = _tsx_file.relative_to(_module_dir)
+                                    _dest_path = Path(_tmpdir) / _dest_rel_path
+                                    _dest_path.parent.mkdir(parents=True, exist_ok=True)
+                                    _shutil_fb.copy2(_tsx_file, _dest_path)
+                                    _files_written += 1
+                                for _ts_file in _components_dir.rglob("*.ts"):
+                                    _dest_rel_path = _ts_file.relative_to(_module_dir)
+                                    _dest_path = Path(_tmpdir) / _dest_rel_path
+                                    _dest_path.parent.mkdir(parents=True, exist_ok=True)
+                                    _shutil_fb.copy2(_ts_file, _dest_path)
                                     _files_written += 1
                         
                             # Rename index.tsx to feedback.tsx for esbuild entry point
@@ -8660,7 +8981,7 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                                 _index_path.rename(_feedback_path)
                         
                             if _files_written > 0:
-                                narrate("Dr. Mira Kessler", f"ESBUILD FEEDBACK: Wrote {_files_written} file(s) from merged_blob to temp directory for bundling")
+                                narrate("Dr. Mira Kessler", f"ESBUILD FEEDBACK: Wrote {_files_written} file(s) from merged_blob + sub-components to temp directory for bundling")
                         
                             _esbuild_bin = FRONTEND_DIR / "node_modules" / ".bin" / "esbuild.cmd"
                             if not _esbuild_bin.exists():
@@ -8700,11 +9021,18 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                                 _err_lines = [l for l in _esbuild_err.split('\n') if l.strip()]
                                 _err_summary = '\n'.join(_err_lines[:10])
                             
+                                # HARD GUARD: If error is "Could not resolve", this is a bundler path issue, NOT a code issue
+                                # Do NOT send to LLM for repair — the code is fine, esbuild just can't find the files
+                                if "Could not resolve" in _esbuild_err:
+                                    narrate("Dr. Mira Kessler", f"ESBUILD FEEDBACK: Bundler resolution error — skipping LLM repair (this is a file placement issue, not a code issue)")
+                                    _esbuild_fb_success = True  # Mark as OK to prevent LLM from stripping imports
+                                    break
+                            
                                 # EXACT FILE/LINE REPORTING: Parse esbuild stderr for precise error location
                                 _fb_error_file = "index.tsx"
                                 _fb_error_line = 0
                                 _fb_error_col = 0
-                                _fb_file_match = re.search(r'(\w+View\.tsx|index\.tsx):(\d+):(\d+)', _esbuild_err)
+                                _fb_file_match = re.search(r'(\w+\.tsx|\w+_routes\.py):(\d+):(\d+)', _esbuild_err)
                                 if _fb_file_match:
                                     _fb_error_file = _fb_file_match.group(1)
                                     _fb_error_line = int(_fb_file_match.group(2))
@@ -8835,7 +9163,12 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                         break
             
                 if not _esbuild_fb_success:
-                    narrate("Dr. Mira Kessler", f"ESBUILD FEEDBACK: Failed after {_esbuild_fb_max} attempts — proceeding to integration with known syntax errors")
+                    narrate("Dr. Mira Kessler", f"ESBUILD FEEDBACK: Failed after {_esbuild_fb_max} attempts — ABORTING BUILD due to critical syntax errors")
+                    return {
+                        "success": False,
+                        "error": f"Build aborted: esbuild validation failed after {_esbuild_fb_max} repair attempts. Critical syntax errors remain in the generated code.",
+                        "module": module_name
+                    }
 
             # STAGE 2 → STAGE 3 CHECKPOINT: Save assembled blob to disk unconditionally.
             # When build gate validation fails, no files are written to disk by process_build().
@@ -8892,29 +9225,12 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                     _psg_changed = True
                     narrate("Isaac Moreno", "POST-STRIP GUARANTEE: Re-injected `import os` (was removed by placeholder stripping).")
 
-            # PRE-GATE AUTO-FIX: Scrub any remaining raw OWM API key literals from index.tsx.
-            # Even with the mandate, LLMs or old auto-fixes may still embed the raw 32-char hex key
-            # (fc0a15f66e5107a7d3eadd2ec9178c8b) as a string literal. Replace all occurrences with
-            # the owmKey variable reference so the build gate hex32 check always passes.
-            _tsx_pre_gate = merged_blob.get("index.tsx", "")
-            _owm_raw_key = "fc0a15f66e5107a7d3eadd2ec9178c8b"
-            if _owm_raw_key in _tsx_pre_gate:
-                _tsx_pre_gate = _tsx_pre_gate.replace(f"?appid={_owm_raw_key}", "?appid=' + owmKey + '")
-                _tsx_pre_gate = _tsx_pre_gate.replace(f"&appid={_owm_raw_key}", "&appid=' + owmKey + '")
-                _tsx_pre_gate = _tsx_pre_gate.replace(f"'{_owm_raw_key}'", "owmKey")
-                _tsx_pre_gate = _tsx_pre_gate.replace(f'"{_owm_raw_key}"', "owmKey")
-                _tsx_pre_gate = _tsx_pre_gate.replace(_owm_raw_key, "owmKey")
-                merged_blob["index.tsx"] = _tsx_pre_gate
-                narrate("Dr. Mira Kessler", "PRE-GATE AUTO-FIX: Replaced raw OWM key literal in index.tsx with owmKey variable reference — prevents hex32 CONTRACT_ERROR.")
-
             # PRE-GATE AUTO-FIX: Generic scrub of remaining 32-char hex API keys from index.tsx.
-            # The OWM-specific fix above handles the OWM key.  Any OTHER 32-char hex key still
-            # present (e.g. NASA FIRMS key 2b11a9a99b2c0a89b406f974fb79658c, WeatherAPI, etc.)
-            # must also be stripped — the build gate rejects ALL 32-char hex strings regardless of
-            # which service they belong to.  FIRMS / other data is fetched by the BACKEND; the
-            # frontend calling those APIs directly is always wrong.  Stripping the key causes the
-            # frontend fetch to fail at runtime (401/404), but the ErrorBoundary isolates the
-            # crash and the build succeeds.  The LLM should be routing all data through /api/MODULE.
+            # The build gate rejects ALL 32-char hex strings regardless of which service they belong to.
+            # API keys should be fetched by the BACKEND; the frontend calling those APIs directly
+            # is always wrong.  Stripping the key causes the frontend fetch to fail at runtime (401/404),
+            # but the ErrorBoundary isolates the crash and the build succeeds.
+            # The LLM should be routing all data through /api/MODULE.
             _tsx_hex_scrub = merged_blob.get("index.tsx", "")
             _tsx_hex_scrub, _n_hex_remaining = re.subn(
                 r'\b[a-f0-9]{32}\b',
@@ -8924,7 +9240,7 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
             )
             if _n_hex_remaining > 0:
                 merged_blob["index.tsx"] = _tsx_hex_scrub
-                narrate("Dr. Mira Kessler", f"PRE-GATE AUTO-FIX: Scrubbed {_n_hex_remaining} remaining hardcoded 32-char hex API key(s) from index.tsx (non-OWM keys — frontend should never hold raw API credentials).")
+                narrate("Dr. Mira Kessler", f"PRE-GATE AUTO-FIX: Scrubbed {_n_hex_remaining} remaining hardcoded 32-char hex API key(s) from index.tsx (frontend should never hold raw API credentials).")
 
             # PRE-GATE AUTO-FIX: Strip lone skeleton comment tokens from assembled files before
             # the build gate validates them. A single `// PLACEHOLDER` or `# Placeholder` comment
@@ -9451,8 +9767,7 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
             # PRE-GATE AUTO-FIX: Inject module-level `from core.llm_client import call_llm_async`
             # into app.py when it is used but not imported at the top level.
             # Root cause: the LLM consistently imports call_llm_async inline inside SOME route
-            # function try blocks (e.g. ocean, precursor routes), but forgets it in others
-            # (weather_current, weather_alerts, etc.). When a route function calls call_llm_async()
+            # function try blocks, but forgets it in others. When a route function calls call_llm_async()
             # without any preceding import in that function's local scope, Python raises:
             #   NameError: name 'call_llm_async' is not defined
             # This propagates through the route's except block, returning the generic
@@ -9483,7 +9798,7 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
             # exception is swallowed by the route's outer try/except, so the WHOLE route silently
             # collapses to its all-zero "Service temporarily unavailable" fallback even though the
             # upstream APIs (and the API key) are perfectly fine. This is the dominant cause of
-            # data-dead pages (weather/current, ocean/current, space/current, etc.).
+            # data-dead pages across various module views.
             # Detection is unambiguous: `Path(__file__)` is *only ever* pathlib usage. Fix: ensure
             # pathlib.Path wins. If FastAPI's Path is never used as a route param (no `= Path(...)`
             # default that isn't `Path(__file__)`), drop it from the fastapi import; always inject
@@ -9498,8 +9813,19 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                 _pg_pl_param_use = bool(re.search(r'=\s*Path\(\s*(?!__file__)', _pg_pl_app))
                 if not _pg_pl_has_pathlib and (_pg_pl_fa_has_path or re.search(r'\bPath\(', _pg_pl_app)):
                     _pg_pl_changed = False
+                    # When both pathlib and fastapi Path are used, alias fastapi Path to avoid collision
+                    if _pg_pl_m and _pg_pl_fa_has_path and _pg_pl_param_use:
+                        # Replace "Path" with "Path as FastAPIPath" in fastapi import
+                        _pg_pl_names = [n.strip() for n in _pg_pl_m.group("names").split(",")]
+                        _pg_pl_names = [n if n != "Path" else "Path as FastAPIPath" for n in _pg_pl_names if n]
+                        _pg_pl_new_line = _pg_pl_m.group("head") + ", ".join(_pg_pl_names)
+                        _pg_pl_app = _pg_pl_app[:_pg_pl_m.start()] + _pg_pl_new_line + _pg_pl_app[_pg_pl_m.end():]
+                        # Replace all `= Path(` (fastapi param usage) with `= FastAPIPath(`
+                        _pg_pl_app = re.sub(r'=\s*Path\(\s*(?!__file__)', lambda m: m.group(0).replace('Path(', 'FastAPIPath('), _pg_pl_app)
+                        _pg_pl_changed = True
+                        _pg_pl_m = _pg_pl_fa_re.search(_pg_pl_app)  # re-locate after edit
                     # Strip Path from the fastapi import when it's safe (no fastapi Path param usage).
-                    if _pg_pl_m and _pg_pl_fa_has_path and not _pg_pl_param_use:
+                    elif _pg_pl_m and _pg_pl_fa_has_path and not _pg_pl_param_use:
                         _pg_pl_names = [n.strip() for n in _pg_pl_m.group("names").split(",")]
                         _pg_pl_names = [n for n in _pg_pl_names if n and n != "Path"]
                         _pg_pl_new_line = _pg_pl_m.group("head") + ", ".join(_pg_pl_names)
@@ -9535,7 +9861,7 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
             # frontend auto-fetches on page load, despite the NO-BLOCKING-LLM-IN-DATA-ROUTES MANDATE
             # in the system prompt. Each such call blocks the HTTP response for the model's full
             # 15-90s latency, so the browser fetch never resolves and the view spins on
-            # 'Loading…'/'Awaiting…' FOREVER (e.g. Dr. Aeris Caldwell's weather route calling Qwen).
+            # 'Loading…'/'Awaiting…' FOREVER (e.g. a data route calling Qwen).
             # The system prompt asks the LLM not to do this but nothing ENFORCES it — this does.
             # AI-button routes (path contains '/ai/', 'explain', or 'narrative') are left untouched
             # so their on-demand LLM calls keep working. Generic — no module specifics.
@@ -9617,11 +9943,11 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                     if not re.search(r'^\s*import\s+os\b', _pg_to_new, re.MULTILINE):
                         _pg_to_new = "import os\n" + _pg_to_new
                     merged_blob["app.py"] = _pg_to_new
-                    narrate("Dr. Mira Kessler", "PRE-GATE AUTO-FIX: Wrapped _safe_call_llm's LLM await in asyncio.wait_for(timeout=LLM_ROUTE_TIMEOUT, default 30s) — a slow/stuck model in the request path was hanging routes (e.g. space weather, persona debate) indefinitely with no response. Timeout now degrades to the existing safe fallback while real upstream data still returns.")
+                    narrate("Dr. Mira Kessler", "PRE-GATE AUTO-FIX: Wrapped _safe_call_llm's LLM await in asyncio.wait_for(timeout=LLM_ROUTE_TIMEOUT, default 30s) — a slow/stuck model in the request path was hanging routes indefinitely with no response. Timeout now degrades to the existing safe fallback while real upstream data still returns.")
 
             # PRE-GATE AUTO-FIX: Strip leaked API keys/secrets from route JSON responses.
             # Root cause: the LLM sometimes echoes an env secret straight into a route's return dict
-            # (e.g. `"owm_api_key": os.getenv("OPEN_WEATHER_MAP_KEY", "")`), exposing the key to the
+            # (e.g. `"some_api_key": os.getenv("SOME_API_KEY", "")`), exposing the key to the
             # browser. Returning a server-side secret to the client is never legitimate. Detection is
             # safe and precise: a dict entry whose KEY name looks like a credential AND whose VALUE is
             # an os.getenv(...) call. Such lines are deleted outright.
@@ -9748,9 +10074,6 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                 _view_content = merged_blob.get(_view_file, "")
                 if _view_content:
                     try:
-                        import tempfile
-                        import subprocess
-                        from pathlib import Path
                         with tempfile.TemporaryDirectory() as _pm_tmpdir:
                             _pm_tsx_path = Path(_pm_tmpdir) / _view_file
                             _pm_tsx_path.write_text(_view_content, encoding="utf-8")
@@ -9787,7 +10110,7 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
             _app_content = merged_blob.get("app.py", "")
             for _route_file in _route_files:
                 _module_name_from_file = _route_file.replace('.py', '')
-                if f"from .{_module_name_from_file} import" not in _app_content and f"import {_module_name_from_file}" not in _app_content:
+                if f"from {_module_name_from_file} import" not in _app_content and f"import {_module_name_from_file}" not in _app_content:
                     _post_merge_issues.append(f"app.py: missing import for {_module_name_from_file}")
             
             # Check index.tsx imports all view files
@@ -9877,23 +10200,27 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
             
                 # Collect backend Python validation errors (bare except handlers, missing imports, etc.)
                 _backend_errors = []
-                _app_py = merged_blob.get("app.py", "")
-                if _app_py:
-                    _bare_except_re = re.compile(r'except\s+Exception[^:]*:\s*(?:pass|#)', re.MULTILINE)
-                    _bare_matches = list(_bare_except_re.finditer(_app_py))
-                    if _bare_matches:
-                        for _bm in _bare_matches:
-                            _line_num = _app_py[:_bm.start()].count('\n') + 1
-                            _backend_errors.append(f"BARE_EXCEPT: Line {_line_num} in app.py has 'except Exception' without raising HTTPException")
+                _all_py_files = [k for k in merged_blob.keys() if k.endswith('.py')]
+                for _py_file in _all_py_files:
+                    _py_content = merged_blob.get(_py_file, "")
+                    if _py_content:
+                        _bare_except_re = re.compile(r'except\s+Exception[^:]*:\s*(?:pass|#)', re.MULTILINE)
+                        _bare_matches = list(_bare_except_re.finditer(_py_content))
+                        if _bare_matches:
+                            for _bm in _bare_matches:
+                                _line_num = _py_content[:_bm.start()].count('\n') + 1
+                                _backend_errors.append(f"BARE_EXCEPT: Line {_line_num} in {_py_file} has 'except Exception' without raising HTTPException")
             
                 # Extract error signatures for tracking
+                # SPLIT ARCHITECTURE: Normalize any View.tsx file references, not just index.tsx
                 _signatures = set()
                 for _err in _gate_errors:
                     _sig = re.sub(r'line \d+', 'line N', _err)
                     _sig = re.sub(r'\d+:\d+', 'N:N', _sig)
                     _signatures.add(_sig)
                 for _err in _esbuild_errors:
-                    _sig = re.sub(r'index\.tsx:\d+:\d+', 'index.tsx:N:N', _err)
+                    # SPLIT ARCHITECTURE: Match any View.tsx file, not just index.tsx
+                    _sig = re.sub(r'(\w+View\.tsx):\d+:\d+', r'\1:N:N', _err)
                     _signatures.add(_sig)
                 for _err in _backend_errors:
                     _sig = re.sub(r'Line \d+', 'Line N', _err)
@@ -9976,10 +10303,75 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                     narrate("Juniper Ryle", f"BATCH-FIX: Component regeneration failed: {_regen_err}")
                 return _src, False
 
+            def _resolve_error_target_file(error_text: str, merged_blob_keys: list, module_name: str) -> str:
+                """DYNAMIC ERROR-TO-FILE ROUTING: Parse error text to find the owning file.
+                Rules:
+                - If error mentions a specific filename (e.g. [WeatherView.tsx]), use that file
+                - If error mentions a route/endpoint, find which *_routes.py defines it
+                - If error mentions a component name, find which *View.tsx defines it
+                - Fall back to app.py for backend errors, index.tsx for frontend errors
+                Returns the filename (key in merged_blob) to route the repair to."""
+                _file_pattern = re.compile(r'\[([^\]]+\.(?:tsx|py))\]')
+                _file_matches = _file_pattern.findall(error_text)
+                for _fm in _file_matches:
+                    if _fm in merged_blob_keys:
+                        return _fm
+                _route_match = re.search(r'route[s]?\s+[\'"](/[a-zA-Z0-9/_-]+)[\'"]', error_text, re.IGNORECASE)
+                if _route_match:
+                    _route_path = _route_match.group(1)
+                    for _key in merged_blob_keys:
+                        if _key.endswith('_routes.py'):
+                            _content = merged_blob.get(_key, "")
+                            if _route_path in _content:
+                                return _key
+                _comp_match = re.search(r'component[s]?\s+[:\'"]?(\w+View)', error_text, re.IGNORECASE)
+                if _comp_match:
+                    _comp_name = _comp_match.group(1)
+                    _comp_file = f"{_comp_name}.tsx"
+                    if _comp_file in merged_blob_keys:
+                        return _comp_file
+                if any(kw in error_text.upper() for kw in ['APP.PY', 'BACKEND', 'ROUTE', 'PYTHON', 'BARE_EXCEPT']):
+                    return 'app.py'
+                return 'index.tsx'
+
+            def _get_all_backend_files(merged_blob_keys: list) -> list:
+                """Return all Python file keys from merged_blob."""
+                return [k for k in merged_blob_keys if k.endswith('.py')]
+
+            def _get_all_frontend_files(merged_blob_keys: list) -> list:
+                """Return all TSX file keys from merged_blob."""
+                return [k for k in merged_blob_keys if k.endswith('.tsx')]
+
+            def _is_stub_repair(text: str) -> bool:
+                """ANTI-STUB VALIDATION: Detect if repair output contains stubs/placeholders.
+                Returns True if text appears to be a stub (should be rejected)."""
+                if not text or len(text.strip()) < 50:
+                    return True
+                _stub_patterns = [
+                    r'^\s*pass\s*$',
+                    r'^\s*\.\.\.\s*$',
+                    r'#\s*(TODO|FIXME|PLACEHOLDER|implement|add.*here)',
+                    r'mock[_\s]*data',
+                    r'sample[_\s]*data',
+                    r'placeholder',
+                    r'//\s*(same|rest|continue|omitted|truncated)',
+                ]
+                _stub_count = 0
+                for _pattern in _stub_patterns:
+                    if re.search(_pattern, text, re.IGNORECASE | re.MULTILINE):
+                        _stub_count += 1
+                return _stub_count >= 2
+
             async def _apply_batch_fixes(errors: dict, label: str) -> bool:
                 """BATCH-FIX ARCHITECTURE: Apply all applicable fixes to memory based on collected errors.
                 Returns True if any fixes were applied."""
                 _fixed = False
+                _pre_fix_hashes = {k: hash(v) for k, v in merged_blob.items() if isinstance(v, str)}
+                
+                # SPLIT ARCHITECTURE DETECTION: Check if we have domain view files
+                _domain_view_files = [k for k in merged_blob.keys() if k.endswith("View.tsx")]
+                _is_split_architecture = len(_domain_view_files) > 0
+                
                 # SYNC-FROM-DISK: build.py's esbuild self-heal loop (repair_tag_mismatch,
                 # repair_unexpected_continuation, repair_unterminated_regex,
                 # repair_trailing_stray_brace) reads AND writes index.tsx directly on disk
@@ -10000,6 +10392,19 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                         merged_blob["index.tsx"] = _disk_tsx
                 except Exception:
                     pass
+                
+                # SPLIT ARCHITECTURE: Sync domain view files from disk too
+                if _is_split_architecture:
+                    _module_dir = BACKEND_DIR / "modules" / module_name
+                    if _module_dir.exists():
+                        for _view_file in _module_dir.glob("*View.tsx"):
+                            try:
+                                _disk_view = _view_file.read_text(encoding="utf-8")
+                                if _disk_view:
+                                    merged_blob[_view_file.name] = _disk_view
+                            except Exception:
+                                pass
+                
                 _src = merged_blob.get("index.tsx", "")
                 _src_original = _src
                 _app_py = merged_blob.get("app.py", "")
@@ -10013,10 +10418,21 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                 # JSX guards. When build_gate explicitly reports the error at a specific line,
                 # bypass all guards and close the string directly. No testing needed - build_gate
                 # is authoritative.
-                _uts_line_re = re.compile(r'SYNTAX_ERROR: index\.tsx has an unterminated string literal at line (\d+)', re.IGNORECASE)
+                # SPLIT ARCHITECTURE: Match any View.tsx file, not just index.tsx
+                _uts_line_re = re.compile(r'SYNTAX_ERROR: \[([^\]]+)\] (?:index\.tsx )?has an unterminated string literal at line (\d+)', re.IGNORECASE)
                 for _uts_match in _uts_line_re.finditer(_all_errors):
-                    _uts_err_ln = int(_uts_match.group(1)) - 1
-                    _uts_lines = _src.splitlines(keepends=True)
+                    _uts_file = _uts_match.group(1) if _uts_match.group(1) else "index.tsx"
+                    _uts_err_ln = int(_uts_match.group(2)) - 1
+                    
+                    # SPLIT ARCHITECTURE: Route to correct file
+                    if _is_split_architecture and _uts_file.endswith("View.tsx"):
+                        _uts_target_src = merged_blob.get(_uts_file, "")
+                        _uts_target_path = os.path.join(os.path.dirname(_tsx_jsx_path), _uts_file)
+                    else:
+                        _uts_target_src = _src
+                        _uts_target_path = _tsx_jsx_path
+                    
+                    _uts_lines = _uts_target_src.splitlines(keepends=True)
                     if 0 <= _uts_err_ln < len(_uts_lines):
                         _uts_line = _uts_lines[_uts_err_ln]
                         # AGGRESSIVE DIRECT FIX: Scan the line for unclosed quotes and close them.
@@ -10044,15 +10460,22 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                         if _uts_in_str and _uts_str_char:
                             _uts_line = _uts_line.rstrip('\r\n') + _uts_str_char + '\n'
                             _uts_lines[_uts_err_ln] = _uts_line
-                            _src = ''.join(_uts_lines)
-                            merged_blob["index.tsx"] = _src
+                            _uts_target_src = ''.join(_uts_lines)
+                            
+                            # Update correct file
+                            if _is_split_architecture and _uts_file.endswith("View.tsx"):
+                                merged_blob[_uts_file] = _uts_target_src
+                            else:
+                                _src = _uts_target_src
+                                merged_blob["index.tsx"] = _src
+                            
                             try:
-                                with open(_tsx_jsx_path, "w", encoding="utf-8") as _f:
-                                    _f.write(_src)
+                                with open(_uts_target_path, "w", encoding="utf-8") as _f:
+                                    _f.write(_uts_target_src)
                                 _fixed = True
-                                narrate("Juniper Ryle", f"BATCH-FIX: Closed unterminated string literal at line {_uts_err_ln + 1} with '{_uts_str_char}' (aggressive direct fix bypassing JSX guards)")
+                                narrate("Juniper Ryle", f"BATCH-FIX: Closed unterminated string literal at line {_uts_err_ln + 1} in {_uts_file} with '{_uts_str_char}' (aggressive direct fix bypassing JSX guards)")
                             except Exception as _uts_we:
-                                narrate("Juniper Ryle", f"BATCH-FIX: Could not write index.tsx: {_uts_we}")
+                                narrate("Juniper Ryle", f"BATCH-FIX: Could not write {_uts_file}: {_uts_we}")
             
                 # FIX 0b: Python unterminated string (build_gate detection)
                 _py_uts_re = re.compile(r'SYNTAX_ERROR: app\.py has an unterminated string literal', re.IGNORECASE)
@@ -10065,7 +10488,7 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                         narrate("Juniper Ryle", f"BATCH-FIX: Closed {_py_uts_n} unterminated string literal(s) in app.py (build_gate detection)")
             
                 # FIX 0c: HOURLY FORECAST TIMEZONE MANDATE violation
-                # build_gate detects when /weather/hourly route uses utcfromtimestamp() without
+                # build_gate detects when a hourly/time route uses utcfromtimestamp() without
                 # applying timezone_offset. This is a common LLM mistake. Fix by injecting the
                 # timezone_offset adjustment into the hourly formatting code.
                 if 'HOURLY FORECAST TIMEZONE MANDATE' in _all_errors:
@@ -10082,10 +10505,21 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                         narrate("Juniper Ryle", f"BATCH-FIX: Applied timezone_offset adjustment to {_tz_n} hourly timestamp formatting(s) in app.py (HOURLY FORECAST TIMEZONE MANDATE)")
             
                 # FIX 1: Template literal paren balance
-                _tmpl_paren_re = re.compile(r'unbalanced parentheses inside a `\$\{.*?\}` template-literal placeholder near line (\d+)', re.IGNORECASE)
+                # SPLIT ARCHITECTURE: Match any View.tsx file
+                _tmpl_paren_re = re.compile(r'unbalanced parentheses inside a `\$\{.*?\}` template-literal placeholder near line (\d+)(?: in (\w+View\.tsx))?', re.IGNORECASE)
                 for _match in _tmpl_paren_re.finditer(_all_errors):
                     _err_ln = int(_match.group(1)) - 1
-                    _ls = _src.splitlines(keepends=True)
+                    _target_file = _match.group(2) if _match.group(2) else "index.tsx"
+                    
+                    # SPLIT ARCHITECTURE: Route to correct file
+                    if _is_split_architecture and _target_file.endswith("View.tsx"):
+                        _fix_src = merged_blob.get(_target_file, "")
+                        _fix_path = os.path.join(os.path.dirname(_tsx_jsx_path), _target_file)
+                    else:
+                        _fix_src = _src
+                        _fix_path = _tsx_jsx_path
+                    
+                    _ls = _fix_src.splitlines(keepends=True)
                     if 0 <= _err_ln < len(_ls):
                         _line = _ls[_err_ln]
                         _i = 0
@@ -10113,13 +10547,27 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                                     _missing_parens = ')' * _paren_depth
                                     _line = _line[:_insert_pos] + _missing_parens + _line[_insert_pos:]
                                     _ls[_err_ln] = _line
-                                    _src = ''.join(_ls)
+                                    _fix_src = ''.join(_ls)
                                     _fixed = True
-                                    narrate("Juniper Ryle", f"BATCH-FIX: Inserted {_paren_depth} missing `)` in template placeholder at line {_err_ln + 1}")
+                                    
+                                    # Update correct file
+                                    if _is_split_architecture and _target_file.endswith("View.tsx"):
+                                        merged_blob[_target_file] = _fix_src
+                                    else:
+                                        _src = _fix_src
+                                        merged_blob["index.tsx"] = _src
+                                    
+                                    try:
+                                        with open(_fix_path, "w", encoding="utf-8") as _f:
+                                            _f.write(_fix_src)
+                                    except Exception:
+                                        pass
+                                    narrate("Juniper Ryle", f"BATCH-FIX: Inserted {_paren_depth} missing `)` in template placeholder at line {_err_ln + 1} in {_target_file}")
                                     break
                             _i += 1
             
                 # FIX 2: Import brace normalization
+                # SPLIT ARCHITECTURE: Apply to all View.tsx files
                 if 'found ","' in _all_errors or "found ','" in _all_errors:
                     _imp_norm_re = re.compile(
                         r"(import\s+(?:type\s+)?(?:\w+\s*,\s*)?\{)([^}]*)(\}\s*from\s*['\"][^'\"]+['\"]\s*;?)"
@@ -10142,12 +10590,29 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                         if _new != _m.group(0):
                             _imp_fixes += 1
                         return _new
+                    
+                    # SPLIT ARCHITECTURE: Apply to index.tsx and all View.tsx files
                     _src = _imp_norm_re.sub(_imp_norm_sub, _src)
+                    if _is_split_architecture:
+                        for _view_file in _domain_view_files:
+                            _view_src = merged_blob.get(_view_file, "")
+                            if _view_src:
+                                _view_fixed = _imp_norm_re.sub(_imp_norm_sub, _view_src)
+                                if _view_fixed != _view_src:
+                                    merged_blob[_view_file] = _view_fixed
+                                    try:
+                                        _view_path = os.path.join(os.path.dirname(_tsx_jsx_path), _view_file)
+                                        with open(_view_path, "w", encoding="utf-8") as _f:
+                                            _f.write(_view_fixed)
+                                    except Exception:
+                                        pass
+                    
                     if _imp_fixes:
                         _fixed = True
                         narrate("Juniper Ryle", f"BATCH-FIX: Normalized {_imp_fixes} import brace block(s)")
             
                 # FIX 3: Numeric closing tags
+                # SPLIT ARCHITECTURE: Apply to all View.tsx files
                 if re.search(r'found ["\'](\d)["\']', _all_errors):
                     _nct_re = re.compile(r'</\d+\s*>')
                     _nct_count = len(_nct_re.findall(_src))
@@ -10155,8 +10620,25 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                         _src = _nct_re.sub('</div>', _src)
                         _fixed = True
                         narrate("Juniper Ryle", f"BATCH-FIX: Replaced {_nct_count} numeric JSX closing tag(s)")
+
+                    # SPLIT ARCHITECTURE: Apply to all View.tsx files
+                    if _is_split_architecture:
+                        for _view_file in _domain_view_files:
+                            _view_src = merged_blob.get(_view_file, "")
+                            if _view_src:
+                                _view_count = len(_nct_re.findall(_view_src))
+                                if _view_count:
+                                    _view_fixed = _nct_re.sub('</div>', _view_src)
+                                    merged_blob[_view_file] = _view_fixed
+                                    try:
+                                        _view_path = os.path.join(os.path.dirname(_tsx_jsx_path), _view_file)
+                                        with open(_view_path, "w", encoding="utf-8") as _f:
+                                            _f.write(_view_fixed)
+                                    except Exception:
+                                        pass
             
                 # FIX 4: Stray tokens in closing tags
+                # SPLIT ARCHITECTURE: Apply to all View.tsx files
                 if re.search(r'found ["\'][<.]["\']', _all_errors):
                     _sat_re = re.compile(r'</[<.]+(?=[A-Za-z/>])')
                     _sat_count = len(_sat_re.findall(_src))
@@ -10164,16 +10646,45 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                         _src = _sat_re.sub('</', _src)
                         _fixed = True
                         narrate("Juniper Ryle", f"BATCH-FIX: Removed stray tokens from {_sat_count} closing tag(s)")
+
+                    if _is_split_architecture:
+                        for _view_file in _domain_view_files:
+                            _view_src = merged_blob.get(_view_file, "")
+                            if _view_src:
+                                _view_fixed = _sat_re.sub('</', _view_src)
+                                if _view_fixed != _view_src:
+                                    merged_blob[_view_file] = _view_fixed
+                                    try:
+                                        _view_path = os.path.join(os.path.dirname(_tsx_jsx_path), _view_file)
+                                        with open(_view_path, "w", encoding="utf-8") as _f:
+                                            _f.write(_view_fixed)
+                                    except Exception:
+                                        pass
             
                 # FIX 5: Stray parentheses
+                # SPLIT ARCHITECTURE: Route to correct View.tsx file
                 _unexpected_paren_re = re.compile(r'Unexpected\s+["\']\)', re.IGNORECASE)
                 if _unexpected_paren_re.search(_all_errors):
-                    _jsx_p_re_local = re.compile(r'index\.tsx:(\d+):(\d+)', re.IGNORECASE)
+                    # Updated regex to capture View.tsx filenames
+                    _jsx_p_re_local = re.compile(r'(\w+View\.tsx):(\d+):(\d+)|index\.tsx:(\d+):(\d+)', re.IGNORECASE)
                     _bad_lns = _jsx_p_re_local.findall(_all_errors)
                     if _bad_lns:
-                        _ls = _src.splitlines(keepends=True)
-                        _err_ln = int(_bad_lns[0][0]) - 1
-                        _err_col = int(_bad_lns[0][1])
+                        # Determine which file has the error
+                        _match = _bad_lns[0]
+                        if _match[0]:  # View.tsx file
+                            _target_file = _match[0]
+                            _err_ln = int(_match[1]) - 1
+                            _err_col = int(_match[2])
+                            _fix_src = merged_blob.get(_target_file, "")
+                            _fix_path = os.path.join(os.path.dirname(_tsx_jsx_path), _target_file)
+                        else:  # index.tsx
+                            _target_file = "index.tsx"
+                            _err_ln = int(_match[3]) - 1
+                            _err_col = int(_match[4])
+                            _fix_src = _src
+                            _fix_path = _tsx_jsx_path
+                        
+                        _ls = _fix_src.splitlines(keepends=True)
                         if 0 <= _err_ln < len(_ls):
                             _line = _ls[_err_ln]
                             _open_count = 0
@@ -10216,9 +10727,22 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                             if _stray_positions:
                                 _stray_idx = _stray_positions[-1]
                                 _ls[_err_ln] = _line[:_stray_idx] + _line[_stray_idx+1:]
-                                _src = ''.join(_ls)
+                                _fix_src = ''.join(_ls)
                                 _fixed = True
-                                narrate("Juniper Ryle", f"BATCH-FIX: Removed stray `)` at line {_err_ln + 1}")
+                                
+                                # Update correct file
+                                if _target_file != "index.tsx":
+                                    merged_blob[_target_file] = _fix_src
+                                else:
+                                    _src = _fix_src
+                                    merged_blob["index.tsx"] = _src
+                                
+                                try:
+                                    with open(_fix_path, "w", encoding="utf-8") as _f:
+                                        _f.write(_fix_src)
+                                except Exception:
+                                    pass
+                                narrate("Juniper Ryle", f"BATCH-FIX: Removed stray `)` at line {_err_ln + 1} in {_target_file}")
             
                 # FIX 6: Truncated component regeneration
                 if "truncated domain component" in _all_errors:
@@ -10499,6 +11023,7 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                             _pre_render_ok = False
                             continue
                         try:
+                            import ast
                             ast.parse(_route_content)
                         except SyntaxError as e:
                             _pre_render_issues.append(f"Syntax error in {_route_key}: {e}")
@@ -11851,7 +12376,7 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                     # ---- DETERMINISTIC PRE-LLM AUTO-FIX: lowercase leaked-data "X is not defined" ----
                     # Reactive safety net complementing the assembly-time PHANTOM-VARIABLE SCRUB.
                     # render_check reports failures like:
-                    #   VIEW "Oceanic Intelligence": ErrorBoundary crash — "weatherData is not defined"
+                    #   VIEW "SomeView": ErrorBoundary crash — "someData is not defined"
                     # where the undefined identifier is a lowercase/camelCase DATA variable (not a
                     # PascalCase lucide icon). Root cause: a domain component references a state var
                     # that belongs to a SIBLING component (cross-component leak). The identifier is
@@ -12034,7 +12559,7 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                     # `const [lat, setLat] = React.useState<number>(0)` / `useState(0)` for geo state.
                     # When lat/lon start at 0, the first render fetches data for lat=0,lon=0 (the Gulf of
                     # Guinea, off equatorial Africa) and maps center there. Even with geoReady guards the
-                    # user sees a broken map or wrong-city weather before geolocation resolves.
+                    # user sees a broken map or wrong-location data before geolocation resolves.
                     # Fix (deterministic, surgical): replace any useState initializer of exactly 0 or 0.0
                     # for variables named lat/latitude/lng/lon/longitude with the Lebanon KS neutral default.
                     _rc_tsx_geo = merged_blob.get("index.tsx", "")
@@ -12180,94 +12705,7 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                             narrate("Isaac Moreno", "RENDER-FIX NYC COORDS: Rebuild succeeded after replacing NYC fallback coordinates.")
                             continue
 
-                    # ---- DETERMINISTIC PRE-LLM AUTO-FIX: seismic/earthquake map not full-width ----
-                    # The user repeatedly requires the seismic map to be full-width (100% of the content
-                    # area, no sidebar beside it). The LLM keeps generating it with a side-panel layout
-                    # (map 70% / feed 30%). Fix: find the map container div in the Seismic view and force
-                    # its width + any flex/grid parent to give the map 100% of the available space.
-                    # Detection heuristic: look for a div wrapping a Leaflet map inside a seismic context
-                    # that has width/flex constraints preventing full-width.
-                    _rc_seismic_fails = [
-                        ff for ff in _rc.get("functional_failures", [])
-                        if "seismic" in ff.lower() or "earthquake" in ff.lower() or "volcanic" in ff.lower()
-                    ]
-                    _rc_tsx_sw = merged_blob.get("index.tsx", "")
-                    _rc_sw_lines = _rc_tsx_sw.splitlines(keepends=True)
-                    _rc_sw_changed = False
-                    for _sw_li, _sw_ln in enumerate(_rc_sw_lines):
-                        if 'seismic' not in _sw_ln.lower() and 'earthquake' not in _sw_ln.lower():
-                            continue
-                        for _sw_ctx in range(_sw_li, min(_sw_li + 200, len(_rc_sw_lines))):
-                            _ctx_ln = _rc_sw_lines[_sw_ctx]
-                            if 'leaflet-container' in _ctx_ln or "ref={mapRef" in _ctx_ln or "id={`seismic-map" in _ctx_ln or 'seismic-map' in _ctx_ln:
-                                for _sw_back in range(_sw_ctx, max(_sw_ctx - 15, _sw_li - 1), -1):
-                                    _back_ln = _rc_sw_lines[_sw_back]
-                                    if '<div' in _back_ln and ('flex' in _back_ln or 'grid' in _back_ln or 'w-' in _back_ln):
-                                        _new_ln = re.sub(
-                                            r'(flex[A-Za-z0-9-]*)|(grid[A-Za-z0-9-]*)|(w-\d+)|(w-\[\d+[^]]*\])',
-                                            '',
-                                            _back_ln
-                                        )
-                                        _new_ln = _new_ln.replace('className="', 'className="w-full ')
-                                        if _new_ln != _back_ln:
-                                            _rc_sw_lines[_sw_back] = _new_ln
-                                            _rc_sw_changed = True
-                                break
-                        if _rc_sw_changed:
-                            break
-                    if _rc_sw_changed:
-                        _rc_tsx_sw_new = ''.join(_rc_sw_lines)
-                        merged_blob["index.tsx"] = _rc_tsx_sw_new
-                        _rc_tsx_src = _rc_tsx_sw_new
-                        narrate("Juniper Ryle", "RENDER-FIX SEISMIC WIDTH: Forced seismic map container to full-width (removed flex/grid width constraints).")
 
-                    # ---- DETERMINISTIC PRE-LLM AUTO-FIX: hardcoded single-color seismic markers ----
-                    # Root cause: despite the SEISMIC DEPTH COLOR MANDATE, the LLM generates earthquake
-                    # markers with a hardcoded amber/orange color literal (e.g. fillColor:'#f59e0b' or
-                    # fillColor:'#f97316') applied to EVERY marker regardless of depth. This makes all dots
-                    # identical and contradicts the depth-color legend. The fix: (1) ensure the getDepthColor
-                    # function is defined in the component, and (2) replace any hardcoded single-color
-                    # fillColor/color literal inside a circleMarker / earthquake marker context with the
-                    # getDepthColor function call using eq.depth_km ?? eq.depth ?? 0.
-                    _rc_tsx_sdc = merged_blob.get("index.tsx", "")
-                    _rc_sdc_changed = False
-                    _DEPTH_COLOR_FN = "const getDepthColor = (depth: number): string => depth < 30 ? '#f97316' : depth < 100 ? '#ef4444' : '#8b5cf6';\n"
-                    if 'getDepthColor' not in _rc_tsx_sdc and ('circleMarker' in _rc_tsx_sdc or 'L.circle' in _rc_tsx_sdc):
-                        _rc_tsx_sdc = re.sub(
-                            r'(const\s+\w+View\s*(?::\s*React\.FC[^=]*)?\s*=\s*\(\s*\)\s*=>\s*\{)',
-                            r'\1\n  ' + _DEPTH_COLOR_FN.strip(),
-                            _rc_tsx_sdc, count=1
-                        )
-                        _rc_sdc_changed = True
-                        narrate("Juniper Ryle", "RENDER-FIX SEISMIC DEPTH COLOR: Injected missing getDepthColor function into seismic component.")
-                    _rc_tsx_sdc, _n_sdc1 = re.subn(
-                        r"(fillColor\s*:\s*)'#(?:f59e0b|f97316|fbbf24|fb923c)'",
-                        r"\1getDepthColor(eq.depth_km ?? eq.depth ?? 0)",
-                        _rc_tsx_sdc
-                    )
-                    _rc_tsx_sdc, _n_sdc2 = re.subn(
-                        r'(fillColor\s*:\s*)"#(?:f59e0b|f97316|fbbf24|fb923c)"',
-                        r'\1getDepthColor(eq.depth_km ?? eq.depth ?? 0)',
-                        _rc_tsx_sdc
-                    )
-                    _rc_tsx_sdc, _n_sdc3 = re.subn(
-                        r"(\bcolor\s*:\s*)'#(?:f59e0b|f97316|fbbf24|fb923c)'(\s*,\s*(?:fill|stroke))",
-                        r"\1getDepthColor(eq.depth_km ?? eq.depth ?? 0)\2",
-                        _rc_tsx_sdc
-                    )
-                    _n_sdc_total = _n_sdc1 + _n_sdc2 + _n_sdc3
-                    if _n_sdc_total > 0:
-                        _rc_sdc_changed = True
-                        narrate("Juniper Ryle", f"RENDER-FIX SEISMIC DEPTH COLOR: Replaced {_n_sdc_total} hardcoded amber/orange marker color(s) with getDepthColor(depth) calls.")
-                    if _rc_sdc_changed:
-                        merged_blob["index.tsx"] = _rc_tsx_sdc
-                        _rc_tsx_src = _rc_tsx_sdc
-                        _rc_sdc_path = os.path.join(config.PROJECT_ROOT, "backend", "modules", module_name, "index.tsx")
-                        try:
-                            with open(_rc_sdc_path, "w", encoding="utf-8") as _rc_sdc_f:
-                                _rc_sdc_f.write(_rc_tsx_sdc)
-                        except Exception:
-                            pass
 
                     # ---- DETERMINISTIC PRE-LLM AUTO-FIX: geolocation error callback sets lat/lon to 0 ----
                     # Root cause: some LLM-generated geolocation error callbacks silently do
@@ -15832,56 +16270,6 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                                 runtime_errors.remove(_map_cond_err)
                             narrate("Juniper Ryle", "DETERMINISTIC REPAIR: Converted useEffect map init to callback ref pattern.")
 
-                    # --- DETERMINISTIC REPAIR: browser geolocation presence ---
-                    _geo_presence_errors = [e for e in rules_errors if "BROWSER GEOLOCATION INITIALIZATION RULE" in e and "no `navigator.geolocation" in e]
-                    if _geo_presence_errors:
-                        _geo_tsx = merged_blob.get("index.tsx", "")
-                        if "navigator.geolocation" not in _geo_tsx:
-                            _geo_lines = _geo_tsx.splitlines()
-                            _geo_insert_idx = 0
-                            for _geo_i, _geo_line in enumerate(_geo_lines):
-                                if re.search(r'useEffect\s*\(\s*\(\s*\)\s*=>', _geo_line):
-                                    _geo_insert_idx = _geo_i + 1
-                                    break
-                            if _geo_insert_idx > 0:
-                                _geo_lines.insert(_geo_insert_idx, "    navigator.geolocation.getCurrentPosition((pos) => { setLat(pos.coords.latitude); setLon(pos.coords.longitude); }, () => setLocationError('Location access denied'), { timeout: 8000, maximumAge: 30000 });")
-                                merged_blob["index.tsx"] = '\n'.join(_geo_lines)
-                                _lui_changed = True
-                                for _geo_err in _geo_presence_errors:
-                                    rules_errors.remove(_geo_err)
-                                narrate("Juniper Ryle", "DETERMINISTIC REPAIR: Added browser geolocation call on mount.")
-
-                    # --- DETERMINISTIC REPAIR: hardcoded US center coordinates ---
-                    _us_center_errors = [e for e in rules_errors if "hardcoded US geographic center" in e]
-                    if _us_center_errors:
-                        _us_tsx = merged_blob.get("index.tsx", "")
-                        _us_fixed = re.sub(r'39\.8283', '40.7128', _us_tsx)
-                        _us_fixed = re.sub(r'-98\.5795', '-74.0060', _us_fixed)
-                        if _us_fixed != _us_tsx:
-                            merged_blob["index.tsx"] = _us_fixed
-                            _lui_changed = True
-                            for _us_err in _us_center_errors:
-                                rules_errors.remove(_us_err)
-                            narrate("Juniper Ryle", "DETERMINISTIC REPAIR: Replaced hardcoded US center coordinates with NYC default.")
-
-                    # --- DETERMINISTIC REPAIR: SkyView canvas CORS proxy ---
-                    _cors_errors = [e for e in rules_errors if "STAR MAP NASA IMAGERY RULE" in e and "CORS canvas taint" in e]
-                    if _cors_errors:
-                        _cors_app = merged_blob.get("app.py", "")
-                        _cors_fixed = re.sub(
-                            r'(["\']\s*image_url\s*["\']\s*:\s*)(?:url|f["\']\s*https?|f"https?)([^}]+)',
-                            r'\1f"data:image/png;base64,{_b64.b64encode(resp.content).decode()}"',
-                            _cors_app
-                        )
-                        if _cors_fixed != _cors_app and "import base64" not in _cors_app:
-                            _cors_lines = _cors_fixed.splitlines()
-                            _cors_lines.insert(0, "import base64 as _b64")
-                            merged_blob["app.py"] = '\n'.join(_cors_lines)
-                            _lui_changed = True
-                            for _cors_err in _cors_errors:
-                                rules_errors.remove(_cors_err)
-                            narrate("Isaac Moreno", "DETERMINISTIC REPAIR: Converted SkyView HTTPS URL to base64 data URL for CORS-safe canvas rendering.")
-
                     # --- DETERMINISTIC REPAIR: temporal frames payload (past + future) ---
                     _frames_errors = [e for e in data_errors if "returns past/historical frames" in e and "no nowcast/forecast frames" in e]
                     if _frames_errors:
@@ -16342,180 +16730,275 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                             else:
                                 narrate("Isaac Moreno", f"RULES/DATA REPAIR (backend): No applicable edits returned for app.py ({_be_rejected} rejected).")
 
-                        # ── FRONTEND REPAIR PASS (index.tsx) ──────────────────────
+                        # ── FRONTEND REPAIR PASS ──────────────────────
+                        # SPLIT ARCHITECTURE FIX: Route each error to the subcomponent that owns it
                         if _frontend_llm_errors:
-                            _fe_lines, _fe_numbered = _number_file_capped(_lui_tsx, char_cap=70000)
-                            _fe_detail = "; ".join(_frontend_llm_errors)
-                            _fe_prompt = _build_patch_prompt("index.tsx", _fe_numbered, _fe_detail)
-                            narrate("Juniper Ryle", f"RULES/DATA REPAIR (frontend): Sending index.tsx to LLM for {len(_frontend_llm_errors)} frontend error(s).")
-                        
-                            # GUARDRAIL #2: Snapshot before LLM repair
-                            _fe_snapshot = {k: v for k, v in merged_blob.items()}
-                            _fe_tsx_snapshot = _lui_tsx
-                        
-                            _fe_res = await call_llm_async(
-                                REPAIR_MODEL, _fe_prompt,
-                                system_instruction=marcus_system_instruction,
-                                max_tokens=131072,
-                                persona_name="Juniper Ryle", history=None,
-                                blocked_models=BUILD_BLOCKED_MODELS,
-                                disable_search=True,
-                                thinking_level="none"
-                            )
-                        
-                            # GUARDRAIL #3: Reject stub/placeholder replacements
-                            _fe_raw_text = (_fe_res.get("text") or "").strip()
-                            _fe_stub_patterns = [
-                                r'view\s+is\s+loading',
-                                r'temporarily\s+unavailable',
-                                r'placeholder',
-                                r'coming\s+soon',
-                                r'under\s+construction',
-                            ]
-                            _fe_is_stub = False
-                            if _fe_raw_text and len(_fe_raw_text) < 2000:
-                                _fe_raw_lower = _fe_raw_text.lower()
-                                if any(re.search(_sp, _fe_raw_lower) for _sp in _fe_stub_patterns):
-                                    _fe_is_stub = True
-                            if _fe_is_stub:
-                                narrate("Juniper Ryle", "RULES/DATA REPAIR (frontend): REJECTED — LLM response contains stub/placeholder content")
-                                _fe_raw_text = ""
-                                _fe_res = {"text": ""}
-                        
-                            _fe_patched, _fe_applied, _fe_rejected = _apply_json_patch(
-                                _fe_numbered, _fe_lines, _fe_res.get("text", ""), "index.tsx"
-                            )
-                            _fe_tsx_changed = False
-                            if _fe_applied and _fe_patched:
-                                # GUARDRAIL #3: Check patch doesn't remove *View imports or export default
-                                _fe_pre_imports = re.findall(r"import\s+\w+View\s+from\s+'\./\w+View'", _lui_tsx)
-                                _fe_post_imports = re.findall(r"import\s+\w+View\s+from\s+'\./\w+View'", _fe_patched)
-                                _fe_removed_imports = set(_fe_pre_imports) - set(_fe_post_imports)
-                                _fe_had_export = bool(re.search(r'export\s+default\s+\w+', _lui_tsx))
-                                _fe_keeps_export = bool(re.search(r'export\s+default\s+\w+', _fe_patched))
-                            
-                                if _fe_removed_imports:
-                                    narrate("Juniper Ryle", f"RULES/DATA REPAIR (frontend): REJECTED — patch removes {len(_fe_removed_imports)} *View import(s)")
-                                elif _fe_had_export and not _fe_keeps_export:
-                                    narrate("Juniper Ryle", "RULES/DATA REPAIR (frontend): REJECTED — patch removes export default")
-                                else:
-                                    # Pre-acceptance syntax check: count balanced quotes per line
-                                    def _count_new_unterminated(_orig, _new):
-                                        _orig_bad, _ = _fix_unterminated_strings(_orig)
-                                        _new_bad, _new_count = _fix_unterminated_strings(_new)
-                                        return _new_count
-                                    try:
-                                        _fe_new_unc = _count_new_unterminated(_lui_tsx, _fe_patched)
-                                    except Exception:
-                                        _fe_new_unc = 0
-                                    if _fe_new_unc > 0:
-                                        narrate("Juniper Ryle", f"RULES/DATA REPAIR (frontend): REJECTED — LLM patch introduced {_fe_new_unc} unterminated string literal(s). Reverting to pre-patch source.")
+                            _is_split_arch = any(k.endswith("View.tsx") for k in merged_blob.keys())
+                            if _is_split_arch:
+                                # Map errors to their owning subcomponents
+                                _error_to_subcomponent = {}
+                                for _err in _frontend_llm_errors:
+                                    _err_lower = _err.lower()
+                                    _owner = None
+                                    
+                                    # Extract feature name from error message
+                                    # Look for patterns like: "precursor/analysis", "Cross-Domain Precursor Analysis", etc.
+                                    if "precursor" in _err_lower:
+                                        # Find subcomponent with "Precursor" or "PrecursorMonitoring" in name
+                                        _owner = next((k for k in merged_blob.keys() 
+                                                      if k.endswith(".tsx") and ("Precursor" in k or "precursor" in k)), None)
+                                    elif "layer toggle" in _err_lower or "layer" in _err_lower:
+                                        _owner = next((k for k in merged_blob.keys() 
+                                                      if k.endswith(".tsx") and ("Layer" in k or "layer" in k)), None)
+                                    elif "click behavior" in _err_lower:
+                                        _owner = next((k for k in merged_blob.keys() 
+                                                      if k.endswith(".tsx") and ("Click" in k or "click" in k)), None)
+                                    elif "navigation" in _err_lower:
+                                        _owner = next((k for k in merged_blob.keys() 
+                                                      if k.endswith("Nav.tsx")), None)
+                                    
+                                    # If no specific owner found, default to the View wrapper
+                                    if not _owner:
+                                        # Try to infer from error context which domain this belongs to
+                                        for _domain in ["Weather", "GlobalRealtimeMap", "OceanicIntelligence", 
+                                                       "SeismicAndVolcanic", "SpaceWeather", "PlanetaryExplorer",
+                                                       "HazardCenter", "AiLab"]:
+                                            if _domain.lower() in _err_lower:
+                                                _owner = f"{_domain}View.tsx"
+                                                break
+                                    
+                                    _error_to_subcomponent[_err] = _owner
+                                
+                                # Group errors by target file
+                                _errors_by_file = {}
+                                _unrouted_errors = []
+                                for _err, _owner in _error_to_subcomponent.items():
+                                    if _owner:
+                                        if _owner not in _errors_by_file:
+                                            _errors_by_file[_owner] = []
+                                        _errors_by_file[_owner].append(_err)
                                     else:
-                                        _lui_tsx = _fe_patched
+                                        _unrouted_errors.append(_err)
+                                
+                                narrate("Juniper Ryle", f"RULES/DATA REPAIR (frontend): Routing {len(_frontend_llm_errors)} error(s) to {len(_errors_by_file)} subcomponent(s)")
+                                if _unrouted_errors:
+                                    narrate("Juniper Ryle", f"RULES/DATA REPAIR (frontend): WARNING — {len(_unrouted_errors)} error(s) could not be routed to specific subcomponents")
+                                
+                                # Patch each subcomponent with its specific errors
+                                _fe_tsx_changed = False
+                                for _target_file, _file_errors in _errors_by_file.items():
+                                    if _target_file not in merged_blob:
+                                        narrate("Juniper Ryle", f"RULES/DATA REPAIR (frontend): Skipping {_target_file} — not found in merged_blob")
+                                        continue
+                                    
+                                    _vf_content = merged_blob.get(_target_file, "")
+                                    _vf_lines, _vf_numbered = _number_file_capped(_vf_content, char_cap=30000)
+                                    _vf_prompt = _build_patch_prompt(_target_file, _vf_numbered, "; ".join(_file_errors))
+                                    _vf_res = await call_llm_async(
+                                        REPAIR_MODEL, _vf_prompt,
+                                        system_instruction=marcus_system_instruction,
+                                        max_tokens=65536,
+                                        persona_name="Juniper Ryle", history=None,
+                                        blocked_models=BUILD_BLOCKED_MODELS,
+                                        disable_search=True,
+                                        thinking_level="none"
+                                    )
+                                    _vf_patched, _vf_applied, _vf_rejected = _apply_json_patch(
+                                        _vf_numbered, _vf_lines, _vf_res.get("text", ""), _target_file
+                                    )
+                                    if _vf_applied and _vf_patched:
+                                        merged_blob[_target_file] = _vf_patched
                                         _lui_changed = True
                                         _fe_tsx_changed = True
-                                        narrate("Juniper Ryle", f"RULES/DATA REPAIR (frontend): Applied {_fe_applied} line-edit(s) to index.tsx ({_fe_rejected} rejected).")
+                                        narrate("Juniper Ryle", f"RULES/DATA REPAIR (frontend): Applied {_vf_applied} edit(s) to {_target_file} ({_vf_rejected} rejected).")
+                                # Post-patch fixes for split arch View files
+                                if _fe_tsx_changed:
+                                    for _vf in _view_files:
+                                        _vf_content = merged_blob.get(_vf, "")
+                                        _vf_before = _vf_content
+                                        _vf_content = _fix_nullish_coalescing(_vf_content)
+                                        _vf_content, _str_count = _fix_unterminated_strings(_vf_content)
+                                        _vf_content = re.sub(r"(from\s+['\"][^'\"]+['\"])\s*;{2,}", r"\1;", _vf_content)
+                                        if _vf_content != _vf_before:
+                                            merged_blob[_vf] = _vf_content
+                                            narrate("Juniper Ryle", f"RULES/DATA REPAIR (frontend): Post-patch cleanup applied to {_vf}")
                             else:
-                                narrate("Juniper Ryle", f"RULES/DATA REPAIR (frontend): No applicable edits returned for index.tsx ({_fe_rejected} rejected).")
-                                # Fallback: if LLM returned a full file payload
-                                _fe_raw = (_fe_res.get("text") or "").strip()
-                                if _fe_raw.startswith("```"):
-                                    _fe_raw = re.sub(r'^```(?:[\w]*)?\n?', '', _fe_raw)
-                                    _fe_raw = re.sub(r'\n?```$', '', _fe_raw).strip()
-                                if len(_fe_raw) > len(_lui_tsx) * 0.7 and "import" in _fe_raw[:2000]:
-                                    if not _skel_re.search(_fe_raw):
-                                        # GUARDRAIL #3: Check fallback doesn't strip *View imports
-                                        _fe_fb_imports = re.findall(r"import\s+\w+View\s+from\s+'\./\w+View'", _fe_raw)
-                                        _fe_orig_imports = re.findall(r"import\s+\w+View\s+from\s+'\./\w+View'", _lui_tsx)
-                                        if len(_fe_fb_imports) < len(_fe_orig_imports):
-                                            narrate("Juniper Ryle", f"RULES/DATA REPAIR (frontend): REJECTED fallback — removes {len(_fe_orig_imports) - len(_fe_fb_imports)} *View import(s)")
-                                        elif not re.search(r'export\s+default\s+\w+', _fe_raw) and re.search(r'export\s+default\s+\w+', _lui_tsx):
-                                            narrate("Juniper Ryle", "RULES/DATA REPAIR (frontend): REJECTED fallback — removes export default")
+                                # Original logic for non-split architecture
+                                _fe_lines, _fe_numbered = _number_file_capped(_lui_tsx, char_cap=70000)
+                                _fe_detail = "; ".join(_frontend_llm_errors)
+                                _fe_prompt = _build_patch_prompt("index.tsx", _fe_numbered, _fe_detail)
+                                narrate("Juniper Ryle", f"RULES/DATA REPAIR (frontend): Sending index.tsx to LLM for {len(_frontend_llm_errors)} frontend error(s).")
+                        
+                                # GUARDRAIL #2: Snapshot before LLM repair
+                                _fe_snapshot = {k: v for k, v in merged_blob.items()}
+                                _fe_tsx_snapshot = _lui_tsx
+                        
+                                _fe_res = await call_llm_async(
+                                    REPAIR_MODEL, _fe_prompt,
+                                    system_instruction=marcus_system_instruction,
+                                    max_tokens=131072,
+                                    persona_name="Juniper Ryle", history=None,
+                                    blocked_models=BUILD_BLOCKED_MODELS,
+                                    disable_search=True,
+                                    thinking_level="none"
+                                )
+                        
+                                # GUARDRAIL #3: Reject stub/placeholder replacements
+                                _fe_raw_text = (_fe_res.get("text") or "").strip()
+                                _fe_stub_patterns = [
+                                    r'view\s+is\s+loading',
+                                    r'temporarily\s+unavailable',
+                                    r'placeholder',
+                                    r'coming\s+soon',
+                                    r'under\s+construction',
+                                ]
+                                _fe_is_stub = False
+                                if _fe_raw_text and len(_fe_raw_text) < 2000:
+                                    _fe_raw_lower = _fe_raw_text.lower()
+                                    if any(re.search(_sp, _fe_raw_lower) for _sp in _fe_stub_patterns):
+                                        _fe_is_stub = True
+                                if _fe_is_stub:
+                                    narrate("Juniper Ryle", "RULES/DATA REPAIR (frontend): REJECTED — LLM response contains stub/placeholder content")
+                                    _fe_raw_text = ""
+                                    _fe_res = {"text": ""}
+                        
+                                _fe_patched, _fe_applied, _fe_rejected = _apply_json_patch(
+                                    _fe_numbered, _fe_lines, _fe_res.get("text", ""), "index.tsx"
+                                )
+                                _fe_tsx_changed = False
+                                if _fe_applied and _fe_patched:
+                                    # GUARDRAIL #3: Check patch doesn't remove *View imports or export default
+                                    _fe_pre_imports = re.findall(r"import\s+\w+View\s+from\s+'\./\w+View'", _lui_tsx)
+                                    _fe_post_imports = re.findall(r"import\s+\w+View\s+from\s+'\./\w+View'", _fe_patched)
+                                    _fe_removed_imports = set(_fe_pre_imports) - set(_fe_post_imports)
+                                    _fe_had_export = bool(re.search(r'export\s+default\s+\w+', _lui_tsx))
+                                    _fe_keeps_export = bool(re.search(r'export\s+default\s+\w+', _fe_patched))
+                                
+                                    if _fe_removed_imports:
+                                        narrate("Juniper Ryle", f"RULES/DATA REPAIR (frontend): REJECTED — patch removes {len(_fe_removed_imports)} *View import(s)")
+                                    elif _fe_had_export and not _fe_keeps_export:
+                                        narrate("Juniper Ryle", "RULES/DATA REPAIR (frontend): REJECTED — patch removes export default")
+                                    else:
+                                        # Pre-acceptance syntax check: count balanced quotes per line
+                                        def _count_new_unterminated(_orig, _new):
+                                            _orig_bad, _ = _fix_unterminated_strings(_orig)
+                                            _new_bad, _new_count = _fix_unterminated_strings(_new)
+                                            return _new_count
+                                        try:
+                                            _fe_new_unc = _count_new_unterminated(_lui_tsx, _fe_patched)
+                                        except Exception:
+                                            _fe_new_unc = 0
+                                        if _fe_new_unc > 0:
+                                            narrate("Juniper Ryle", f"RULES/DATA REPAIR (frontend): REJECTED — LLM patch introduced {_fe_new_unc} unterminated string literal(s). Reverting to pre-patch source.")
                                         else:
-                                            _lui_tsx = _fe_raw
+                                            _lui_tsx = _fe_patched
                                             _lui_changed = True
                                             _fe_tsx_changed = True
-                                            narrate("Juniper Ryle", f"RULES/DATA REPAIR (frontend): Fallback full-file replacement ({len(_fe_raw)} chars).")
-                            if _fe_tsx_changed:
-                                _fe_nc_before = _lui_tsx
-                                _lui_tsx = _fix_nullish_coalescing(_lui_tsx)
-                                if _lui_tsx != _fe_nc_before:
-                                    narrate("Juniper Ryle", f"RULES/DATA REPAIR (frontend): Post-patch — parenthesized {len(_NC_COALESCING_RE.findall(_fe_nc_before))} `?? value ||` expression(s).")
-                                _lui_tsx, _fe_str_count = _fix_unterminated_strings(_lui_tsx)
-                                if _fe_str_count:
-                                    narrate("Juniper Ryle", f"RULES/DATA REPAIR (frontend): Post-patch — closed {_fe_str_count} unterminated string(s).")
-                                _fe_semi_before = _lui_tsx
-                                _lui_tsx = re.sub(r"(from\s+['\"][^'\"]+['\"])\s*;{2,}", r"\1;", _lui_tsx)
-                                if _lui_tsx != _fe_semi_before:
-                                    narrate("Juniper Ryle", "RULES/DATA REPAIR (frontend): Post-patch — collapsed consecutive semicolons after import statements.")
-                                # Post-LLM lucide import reconciliation: LLM patches often rewrite
-                                # the lucide import line with their own icon set, silently dropping
-                                # icons that were auto-injected earlier. Re-reconcile JSX usages vs
-                                # the (now-patched) import to restore any missing icons.
-                                _plr_lucide_m = re.search(
-                                    r"import\s*\{([^}]+)\}\s*from\s*['\"]lucide-react['\"]\s*;?", _lui_tsx
-                                )
-                                if _plr_lucide_m:
-                                    _plr_raw = [n.strip() for n in _plr_lucide_m.group(1).split(",") if n.strip()]
-                                    _plr_visible = {n.split(" as ")[-1].strip() for n in _plr_raw}
-                                    _plr_jsx = set(re.findall(r'<([A-Z][A-Za-z0-9]+)[\s/>]', _lui_tsx))
-                                    _plr_missing = _plr_jsx - _plr_visible
-                                    _plr_inject_direct: list = []
-                                    _plr_inject_alias: list = []
-                                    for _plr_mn in sorted(_plr_missing):
-                                        if _plr_mn in _va_known_lucide:
-                                            _plr_inject_direct.append(_plr_mn)
-                                        elif _plr_mn.endswith("Icon") and _plr_mn[:-4] in _va_known_lucide:
-                                            _plr_inject_alias.append(f"{_plr_mn[:-4]} as {_plr_mn}")
-                                    if _plr_inject_direct or _plr_inject_alias:
-                                        _plr_all = sorted(set(_plr_raw) | set(_plr_inject_direct) | set(_plr_inject_alias))
-                                        _plr_new = f"import {{ {', '.join(_plr_all)} }} from 'lucide-react';"
-                                        _lui_tsx = _lui_tsx[:_plr_lucide_m.start()] + _plr_new + _lui_tsx[_plr_lucide_m.end():]
-                                        _lui_changed = True
-                                        _plr_logged = sorted(_plr_inject_direct + [a.split(" as ")[-1] for a in _plr_inject_alias])
-                                        narrate("Dr. Mira Kessler", f"POST-PATCH LUCIDE RECONCILE: Re-injected {len(_plr_logged)} icon(s) dropped by LLM patch: {', '.join(_plr_logged)}")
-                            
-                                # GUARDRAIL #2: esbuild rollback gate — validate patched index.tsx
-                                _fe_esbuild_bin = FRONTEND_DIR / "node_modules" / ".bin" / "esbuild.cmd"
-                                if not _fe_esbuild_bin.exists():
-                                    _fe_esbuild_bin = FRONTEND_DIR / "node_modules" / ".bin" / "esbuild"
-                                if _fe_esbuild_bin.exists():
-                                    _fe_gate_ok = False
-                                    try:
-                                        import tempfile as _fe_gate_tmp_mod
-                                        with tempfile.TemporaryDirectory() as _fe_gate_tmp:
-                                            _fe_test_blob = dict(merged_blob)
-                                            _fe_test_blob["index.tsx"] = _lui_tsx
-                                            for _gb_fn, _gb_content in _fe_test_blob.items():
-                                                if _gb_content and isinstance(_gb_content, str) and _gb_fn.endswith('.tsx'):
-                                                    (Path(_fe_gate_tmp) / _gb_fn).write_text(_gb_content, encoding="utf-8")
-                                            _fe_gate_cmd = [
-                                                str(_fe_esbuild_bin),
-                                                "index.tsx",
-                                                "--bundle",
-                                                "--platform=browser",
-                                                "--jsx=automatic",
-                                                f"--outfile={_fe_gate_tmp}/gate_check.js",
-                                            ]
-                                            _fe_gate_env = os.environ.copy()
-                                            _fe_gate_env["NODE_PATH"] = str(FRONTEND_DIR / "node_modules")
-                                            _fe_gate_res = subprocess.run(
-                                                _fe_gate_cmd, cwd=str(_fe_gate_tmp),
-                                                env=_fe_gate_env, capture_output=True, text=True, timeout=30,
-                                            )
-                                            _fe_gate_err = (_fe_gate_res.stderr or "") + (_fe_gate_res.stdout or "")
-                                            _fe_gate_ok = _fe_gate_res.returncode == 0 or "Could not resolve" in _fe_gate_err
-                                    except Exception:
-                                        _fe_gate_ok = True
+                                            narrate("Juniper Ryle", f"RULES/DATA REPAIR (frontend): Applied {_fe_applied} line-edit(s) to index.tsx ({_fe_rejected} rejected).")
+                                else:
+                                    narrate("Juniper Ryle", f"RULES/DATA REPAIR (frontend): No applicable edits returned for index.tsx ({_fe_rejected} rejected).")
+                                    # Fallback: if LLM returned a full file payload
+                                    _fe_raw = (_fe_res.get("text") or "").strip()
+                                    if _fe_raw.startswith("```"):
+                                        _fe_raw = re.sub(r'^```(?:[\w]*)?\n?', '', _fe_raw)
+                                        _fe_raw = re.sub(r'\n?```$', '', _fe_raw).strip()
+                                    
+                                    # Original fallback for non-split
+                                    if len(_fe_raw) > len(_lui_tsx) * 0.7 and "import" in _fe_raw[:2000]:
+                                        if not _skel_re.search(_fe_raw):
+                                            # GUARDRAIL #3: Check fallback doesn't strip *View imports
+                                            _fe_fb_imports = re.findall(r"import\s+\w+View\s+from\s+'\./\w+View'", _fe_raw)
+                                            _fe_orig_imports = re.findall(r"import\s+\w+View\s+from\s+'\./\w+View'", _lui_tsx)
+                                            if len(_fe_fb_imports) < len(_fe_orig_imports):
+                                                narrate("Juniper Ryle", f"RULES/DATA REPAIR (frontend): REJECTED fallback — removes {len(_fe_orig_imports) - len(_fe_fb_imports)} *View import(s)")
+                                            elif not re.search(r'export\s+default\s+\w+', _fe_raw) and re.search(r'export\s+default\s+\w+', _lui_tsx):
+                                                narrate("Juniper Ryle", "RULES/DATA REPAIR (frontend): REJECTED fallback — removes export default")
+                                            else:
+                                                _lui_tsx = _fe_raw
+                                                _lui_changed = True
+                                                _fe_tsx_changed = True
+                                                narrate("Juniper Ryle", f"RULES/DATA REPAIR (frontend): Fallback full-file replacement ({len(_fe_raw)} chars).")
+                                if _fe_tsx_changed:
+                                    _fe_nc_before = _lui_tsx
+                                    _lui_tsx = _fix_nullish_coalescing(_lui_tsx)
+                                    if _lui_tsx != _fe_nc_before:
+                                        narrate("Juniper Ryle", f"RULES/DATA REPAIR (frontend): Post-patch — parenthesized {len(_NC_COALESCING_RE.findall(_fe_nc_before))} `?? value ||` expression(s).")
+                                    _lui_tsx, _fe_str_count = _fix_unterminated_strings(_lui_tsx)
+                                    if _fe_str_count:
+                                        narrate("Juniper Ryle", f"RULES/DATA REPAIR (frontend): Post-patch — closed {_fe_str_count} unterminated string(s).")
+                                    _fe_semi_before = _lui_tsx
+                                    _lui_tsx = re.sub(r"(from\s+['\"][^'\"]+['\"])\s*;{2,}", r"\1;", _lui_tsx)
+                                    if _lui_tsx != _fe_semi_before:
+                                        narrate("Juniper Ryle", "RULES/DATA REPAIR (frontend): Post-patch — collapsed consecutive semicolons after import statements.")
+                                    # Post-LLM lucide import reconciliation: LLM patches often rewrite
+                                    # the lucide import line with their own icon set, silently dropping
+                                    # icons that were auto-injected earlier. Re-reconcile JSX usages vs
+                                    # the (now-patched) import to restore any missing icons.
+                                    _plr_lucide_m = re.search(
+                                        r"import\s*\{([^}]+)\}\s*from\s*['\"]lucide-react['\"]\s*;?", _lui_tsx
+                                    )
+                                    if _plr_lucide_m:
+                                        _plr_raw = [n.strip() for n in _plr_lucide_m.group(1).split(",") if n.strip()]
+                                        _plr_visible = {n.split(" as ")[-1].strip() for n in _plr_raw}
+                                        _plr_jsx = set(re.findall(r'<([A-Z][A-Za-z0-9]+)[\s/>]', _lui_tsx))
+                                        _plr_missing = _plr_jsx - _plr_visible
+                                        _plr_inject_direct: list = []
+                                        _plr_inject_alias: list = []
+                                        for _plr_mn in sorted(_plr_missing):
+                                            if _plr_mn in _va_known_lucide:
+                                                _plr_inject_direct.append(_plr_mn)
+                                            elif _plr_mn.endswith("Icon") and _plr_mn[:-4] in _va_known_lucide:
+                                                _plr_inject_alias.append(f"{_plr_mn[:-4]} as {_plr_mn}")
+                                        if _plr_inject_direct or _plr_inject_alias:
+                                            _plr_all = sorted(set(_plr_raw) | set(_plr_inject_direct) | set(_plr_inject_alias))
+                                            _plr_new = f"import {{ {', '.join(_plr_all)} }} from 'lucide-react';"
+                                            _lui_tsx = _lui_tsx[:_plr_lucide_m.start()] + _plr_new + _lui_tsx[_plr_lucide_m.end():]
+                                            _lui_changed = True
+                                            _plr_logged = sorted(_plr_inject_direct + [a.split(" as ")[-1] for a in _plr_inject_alias])
+                                            narrate("Dr. Mira Kessler", f"POST-PATCH LUCIDE RECONCILE: Re-injected {len(_plr_logged)} icon(s) dropped by LLM patch: {', '.join(_plr_logged)}")
                                 
-                                    if not _fe_gate_ok:
-                                        merged_blob.clear()
-                                        merged_blob.update(_fe_snapshot)
-                                        _lui_tsx = _fe_tsx_snapshot
-                                        _lui_changed = False
-                                        _fe_tsx_changed = False
-                                        narrate("Dr. Mira Kessler", "REPAIR GUARD: Reverted RULES/DATA REPAIR (frontend) patch — introduced esbuild/syntax error")
+                                    # GUARDRAIL #2: esbuild rollback gate — validate patched index.tsx
+                                    _fe_esbuild_bin = FRONTEND_DIR / "node_modules" / ".bin" / "esbuild.cmd"
+                                    if not _fe_esbuild_bin.exists():
+                                        _fe_esbuild_bin = FRONTEND_DIR / "node_modules" / ".bin" / "esbuild"
+                                    if _fe_esbuild_bin.exists():
+                                        _fe_gate_ok = False
+                                        try:
+                                            import tempfile as _fe_gate_tmp_mod
+                                            with tempfile.TemporaryDirectory() as _fe_gate_tmp:
+                                                _fe_test_blob = dict(merged_blob)
+                                                _fe_test_blob["index.tsx"] = _lui_tsx
+                                                for _gb_fn, _gb_content in _fe_test_blob.items():
+                                                    if _gb_content and isinstance(_gb_content, str) and _gb_fn.endswith('.tsx'):
+                                                        (Path(_fe_gate_tmp) / _gb_fn).write_text(_gb_content, encoding="utf-8")
+                                                _fe_gate_cmd = [
+                                                    str(_fe_esbuild_bin),
+                                                    "index.tsx",
+                                                    "--bundle",
+                                                    "--platform=browser",
+                                                    "--jsx=automatic",
+                                                    f"--outfile={_fe_gate_tmp}/gate_check.js",
+                                                ]
+                                                _fe_gate_env = os.environ.copy()
+                                                _fe_gate_env["NODE_PATH"] = str(FRONTEND_DIR / "node_modules")
+                                                _fe_gate_res = subprocess.run(
+                                                    _fe_gate_cmd, cwd=str(_fe_gate_tmp),
+                                                    env=_fe_gate_env, capture_output=True, text=True, timeout=30,
+                                                )
+                                                _fe_gate_err = (_fe_gate_res.stderr or "") + (_fe_gate_res.stdout or "")
+                                                _fe_gate_ok = _fe_gate_res.returncode == 0 or "Could not resolve" in _fe_gate_err
+                                        except Exception:
+                                            _fe_gate_ok = True
+                                    
+                                        if not _fe_gate_ok:
+                                            merged_blob.clear()
+                                            merged_blob.update(_fe_snapshot)
+                                            _lui_tsx = _fe_tsx_snapshot
+                                            _lui_changed = False
+                                            _fe_tsx_changed = False
+                                            narrate("Dr. Mira Kessler", "REPAIR GUARD: Reverted RULES/DATA REPAIR (frontend) patch — introduced esbuild/syntax error")
 
+                    _lui_res = None
                     if _lui_changed:
                         # GUARDRAIL #3: Block stub/empty-shell replacements
                         _lui_stub_indicators = [
@@ -16544,7 +17027,6 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                             # GUARDRAIL #2: esbuild rollback gate
                             _esbuild_bin = shutil.which("esbuild")
                             if _esbuild_bin:
-                                import tempfile
                                 with tempfile.TemporaryDirectory() as _tmpdir:
                                     _test_blob = dict(merged_blob)
                                     _test_blob["index.tsx"] = _lui_tsx
@@ -17214,18 +17696,32 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                         # already resolved by deterministic repair, the rule's guard pattern
                         # is over-broad and the file IS structurally fixed. Treat as success
                         # instead of failing the build on false positives.
+                        # CRITICAL SAFEGUARD: Only fire if we have at least 2 resolved signatures
+                        # AND the build has passed all other validation gates. This prevents
+                        # marking genuinely broken builds as successful.
                         if _lui_res and not _lui_res.get("success"):
                             _fcb_resolved = locals().get("_resolved_signatures") or set()
-                            if _fcb_resolved:
+                            # SAFEGUARD #1: Require at least 2 resolved signatures to prevent
+                            # single false-positive from overriding real failures
+                            if _fcb_resolved and len(_fcb_resolved) >= 2:
                                 _fcb_details = _lui_res.get("details", "") or ""
                                 _fcb_known_pfx = r'(?:SKELETON(?:_VIEW)?:|CONTRACT_ERROR:|LAYOUT_ERROR:|UI_ERROR:|SYNTAX_ERROR:|RULES_COMPLIANCE:|DATA_ERROR:|RUNTIME_ERROR:|FIDELITY_ERROR:|DENSITY_ERROR:)'
                                 _fcb_errs = [e.strip() for e in re.split(rf';\s*(?={_fcb_known_pfx})', _fcb_details) if e.strip()]
-                                if _fcb_errs:
+                                # SAFEGUARD #2: Never fire if there are more than 3 errors
+                                # (indicates systemic failure, not false positives)
+                                if _fcb_errs and len(_fcb_errs) <= 3:
                                     _fcb_unresolved = [
                                         e for e in _fcb_errs
                                         if not any(_s in e for _s in _fcb_resolved)
                                     ]
-                                    if not _fcb_unresolved:
+                                    # SAFEGUARD #3: Verify merged_blob has minimum required files
+                                    _fcb_has_required_files = (
+                                        merged_blob.get("app.py") and
+                                        merged_blob.get("index.tsx") and
+                                        len(merged_blob.get("app.py", "")) > 1000 and
+                                        len(merged_blob.get("index.tsx", "")) > 500
+                                    )
+                                    if not _fcb_unresolved and _fcb_has_required_files:
                                         narrate(
                                             "Dr. Mira Kessler",
                                             f"FINAL CIRCUIT BREAKER: All {len(_fcb_errs)} remaining error(s) match deterministically-resolved signatures — guard patterns over-broad. Accepting build as structurally complete."

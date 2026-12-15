@@ -1,4 +1,3 @@
-import os
 from pathlib import Path
 
 def write_to_disk(path_str: str, content: str):
