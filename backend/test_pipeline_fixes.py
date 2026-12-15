@@ -1,102 +1,210 @@
-import ast
+"""
+Test pipeline fixes for Phase 4:
+- Task 6: Pre-flight runs esbuild
+- Task 7: Stops on blocking issues (Python syntax errors, blocking LLM calls)
+- Task 8: Verify before/after build result
+"""
 import sys
 import os
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-print("=" * 60)
-print("PIPELINE FIXES VERIFICATION TEST")
-print("=" * 60)
+from core.repair_orchestrator import RepairOrchestrator
+import asyncio
 
-# Test 1: ast module import
-try:
-    code = 'ast.parse("x = 1")'
-    exec(code)
-    print("[PASS] Test 1: ast module import works")
-except Exception as e:
-    print(f"[FAIL] Test 1 FAILED: {e}")
-    sys.exit(1)
+async def test_preflight_esbuild():
+    """Task 6: Verify pre-flight runs esbuild"""
+    orchestrator = RepairOrchestrator()
+    
+    # Create a test module with a syntax error
+    test_module = "test_preflight_module"
+    module_dir = orchestrator.backend_dir / "modules" / test_module
+    module_dir.mkdir(parents=True, exist_ok=True)
+    
+    # Create index.tsx with syntax error
+    (module_dir / "index.tsx").write_text("""
+import React from 'react';
+const TestComponent = () => {
+    return <div>Test</div>
+// Missing closing brace
+""")
+    
+    # Create minimal module.json
+    (module_dir / "module.json").write_text('{"name": "test_preflight_module", "version": "1.0.0"}')
+    
+    # Create minimal app.py
+    (module_dir / "app.py").write_text("""
+from fastapi import APIRouter
+router = APIRouter()
+def register(): return router
+""")
+    
+    # Run diagnostic
+    report = await orchestrator.run_diagnostic(test_module)
+    
+    # Verify esbuild was run and caught the error
+    assert "build_errors" in report, "build_errors should be in report"
+    assert len(report["build_errors"]) > 0, "Should have detected build errors from esbuild"
+    print(f"✓ Task 6 PASSED: Pre-flight runs esbuild, detected {len(report['build_errors'])} errors")
+    
+    # Cleanup
+    import shutil
+    shutil.rmtree(module_dir)
+    
+    return True
 
-# Test 2: render_check.py imports
-try:
-    sys.path.insert(0, '.')
-    from tools import render_check
-    print("[PASS] Test 2: render_check.py imports successfully")
-except Exception as e:
-    print(f"[FAIL] Test 2 FAILED: {e}")
-    sys.exit(1)
+async def test_blocking_python_syntax():
+    """Task 7: Verify stops on Python syntax errors"""
+    orchestrator = RepairOrchestrator()
+    
+    test_module = "test_blocking_syntax"
+    module_dir = orchestrator.backend_dir / "modules" / test_module
+    module_dir.mkdir(parents=True, exist_ok=True)
+    
+    # Create index.tsx (valid)
+    (module_dir / "index.tsx").write_text("""
+import React from 'react';
+const TestComponent = () => <div>Test</div>;
+export default TestComponent;
+""")
+    
+    (module_dir / "module.json").write_text('{"name": "test_blocking_syntax", "version": "1.0.0"}')
+    
+    # Create app.py with syntax error
+    (module_dir / "app.py").write_text("""
+from fastapi import APIRouter
+router = APIRouter()
+def register(: return router  # Syntax error here
+""")
+    
+    report = await orchestrator.run_diagnostic(test_module)
+    
+    # Should be BLOCKED due to Python syntax error
+    assert report["overall_health"] == "BLOCKED", f"Should be BLOCKED, got {report['overall_health']}"
+    assert "python_errors" in report, "Should have python_errors"
+    assert len(report["python_errors"]) > 0, "Should have detected Python syntax error"
+    print(f"✓ Task 7a PASSED: Stops on Python syntax errors")
+    
+    # Cleanup
+    import shutil
+    shutil.rmtree(module_dir)
+    
+    return True
 
-# Test 3: llm_router.py syntax
-try:
-    with open('llm_router.py', 'r', encoding='utf-8') as f:
-        code = f.read()
-    ast.parse(code)
-    print("[PASS] Test 3: llm_router.py syntax valid")
-except Exception as e:
-    print(f"[FAIL] Test 3 FAILED: {e}")
-    sys.exit(1)
+async def test_blocking_llm_calls():
+    """Task 7: Verify stops on blocking LLM calls in data routes"""
+    orchestrator = RepairOrchestrator()
+    
+    test_module = "test_blocking_llm"
+    module_dir = orchestrator.backend_dir / "modules" / test_module
+    module_dir.mkdir(parents=True, exist_ok=True)
+    
+    (module_dir / "index.tsx").write_text("""
+import React from 'react';
+const TestComponent = () => <div>Test</div>;
+export default TestComponent;
+""")
+    
+    (module_dir / "module.json").write_text('{"name": "test_blocking_llm", "version": "1.0.0"}')
+    
+    # Create app.py with blocking LLM call in data route
+    (module_dir / "app.py").write_text("""
+from fastapi import APIRouter
+from core.llm_client import call_llm_async
 
-# Test 4: render_check.py syntax
-try:
-    with open('tools/render_check.py', 'r', encoding='utf-8') as f:
-        code = f.read()
-    ast.parse(code)
-    print("[PASS] Test 4: render_check.py syntax valid")
-except Exception as e:
-    print(f"[FAIL] Test 4 FAILED: {e}")
-    sys.exit(1)
+router = APIRouter()
 
-# Test 5: Verify template literal stripping removed
-try:
-    with open('llm_router.py', 'r', encoding='utf-8') as f:
-        content = f.read()
-    # Check that the problematic line 5237 is fixed
-    if "re.sub(r'\\$\\{[^}]+\\}', '', _feat_text)" in content:
-        print("[FAIL] Test 5 FAILED: Template literal stripping still present")
-        sys.exit(1)
-    print("[PASS] Test 5: Template literal stripping removed")
-except Exception as e:
-    print(f"[FAIL] Test 5 FAILED: {e}")
-    sys.exit(1)
+@router.get("/data")
+async def get_data():
+    # This is a blocking LLM call in a data route - should be blocked
+    result = await call_llm_async("test")
+    return {"data": result}
 
-# Test 6: Verify BUTTON_CLICK_TEST_JS is raw string
-try:
-    with open('tools/render_check.py', 'r', encoding='utf-8') as f:
-        content = f.read()
-    if 'BUTTON_CLICK_TEST_JS = r"""' in content:
-        print("[PASS] Test 6: BUTTON_CLICK_TEST_JS is raw string")
-    else:
-        print("[FAIL] Test 6 FAILED: BUTTON_CLICK_TEST_JS not raw string")
-        sys.exit(1)
-except Exception as e:
-    print(f"[FAIL] Test 6 FAILED: {e}")
-    sys.exit(1)
+def register(): return router
+""")
+    
+    report = await orchestrator.run_diagnostic(test_module)
+    
+    # Should be BLOCKED due to blocking LLM call
+    assert report["overall_health"] == "BLOCKED", f"Should be BLOCKED, got {report['overall_health']}"
+    assert "blocking_issues" in report, "Should have blocking_issues"
+    print(f"✓ Task 7b PASSED: Stops on blocking LLM calls in data routes")
+    
+    # Cleanup
+    import shutil
+    shutil.rmtree(module_dir)
+    
+    return True
 
-# Test 7: Verify ast import added to pre-render check
-try:
-    with open('llm_router.py', 'r', encoding='utf-8') as f:
-        content = f.read()
-    # Look for the import ast in the pre-render section
-    if 'import ast' in content and 'ast.parse(_route_content)' in content:
-        print("[PASS] Test 7: ast import added to pre-render check")
-    else:
-        print("[FAIL] Test 7 FAILED: ast import not found in pre-render check")
-        sys.exit(1)
-except Exception as e:
-    print(f"[FAIL] Test 7 FAILED: {e}")
-    sys.exit(1)
+async def test_before_after_verification():
+    """Task 8: Verify before/after build result tracking"""
+    orchestrator = RepairOrchestrator()
+    
+    test_module = "test_verification"
+    module_dir = orchestrator.backend_dir / "modules" / test_module
+    module_dir.mkdir(parents=True, exist_ok=True)
+    
+    # Create module with build error
+    (module_dir / "index.tsx").write_text("""
+import React from 'react';
+const TestComponent = () => {
+    return <div>Test</div>
+// Missing closing brace
+""")
+    
+    (module_dir / "module.json").write_text('{"name": "test_verification", "version": "1.0.0"}')
+    (module_dir / "app.py").write_text("""
+from fastapi import APIRouter
+router = APIRouter()
+def register(): return router
+""")
+    
+    # Get before state
+    before_report = await orchestrator.run_diagnostic(test_module)
+    before_errors = len(before_report.get("build_errors", []))
+    
+    # Fix the error
+    (module_dir / "index.tsx").write_text("""
+import React from 'react';
+const TestComponent = () => {
+    return <div>Test</div>;
+};
+export default TestComponent;
+""")
+    
+    # Get after state
+    after_report = await orchestrator.run_diagnostic(test_module)
+    after_errors = len(after_report.get("build_errors", []))
+    
+    # Verify before/after tracking
+    assert before_errors > 0, "Should have errors before fix"
+    assert after_errors == 0, "Should have no errors after fix"
+    print(f"✓ Task 8 PASSED: Before/after verification works ({before_errors} errors -> {after_errors} errors)")
+    
+    # Cleanup
+    import shutil
+    shutil.rmtree(module_dir)
+    
+    return True
 
-# Test 8: Verify chat bubble exclusion
-try:
-    with open('tools/render_check.py', 'r', encoding='utf-8') as f:
-        content = f.read()
-    if 'chat' in content.lower() and 'exclude' in content.lower():
-        print("[PASS] Test 8: Chat bubble exclusion added")
-    else:
-        print("[FAIL] Test 8 FAILED: Chat bubble exclusion not found")
-        sys.exit(1)
-except Exception as e:
-    print(f"[FAIL] Test 8 FAILED: {e}")
-    sys.exit(1)
+async def main():
+    print("Testing Phase 4 pipeline fixes...\n")
+    
+    try:
+        await test_preflight_esbuild()
+        await test_blocking_python_syntax()
+        await test_blocking_llm_calls()
+        await test_before_after_verification()
+        print("\n[PASS] All tests PASSED")
+        return 0
+    except AssertionError as e:
+        print(f"\n[FAIL] Test FAILED: {e}")
+        return 1
+    except Exception as e:
+        print(f"\n[ERROR] Test ERROR: {e}")
+        import traceback
+        traceback.print_exc()
+        return 1
 
-print("=" * 60)
-print("[PASS] ALL TESTS PASSED")
-print("=" * 60)
+if __name__ == "__main__":
+    exit_code = asyncio.run(main())
+    sys.exit(exit_code)

@@ -973,6 +973,83 @@ class RepairOrchestrator:
                 except Exception as _norm_err:
                     narrate("Dr. Mira Kessler", f"  Issue {idx} import normalization failed: {_norm_err} — falling through to LLM repair")
 
+            # FIX 5: Handle syntax errors in subcomponents by checking if the error is in a split file
+            if item["category"] == "build" and item["file"] != "index.tsx":
+                # This is a syntax error in a subcomponent file
+                # Check if the file actually has a syntax error by trying to parse it
+                try:
+                    content = file_path.read_text(encoding="utf-8", errors="ignore")
+                    # Look for common syntax issues: incomplete objects, missing semicolons, etc.
+                    # If the error mentions "Expected ';' but found ':'", it's likely an incomplete object literal
+                    if "Expected" in item["text"] and "but found" in item["text"]:
+                        # Try to find and fix the specific line
+                        lines = content.split('\n')
+                        error_line_match = _re.search(r':(\d+):', item["text"])
+                        if error_line_match:
+                            error_line_num = int(error_line_match.group(1)) - 1
+                            if 0 <= error_line_num < len(lines):
+                                # Check if this line has an incomplete object property
+                                line = lines[error_line_num]
+                                # If line ends with property definition but no proper termination
+                                if _re.search(r':\s*\w+\s*$', line) and not line.strip().endswith((',', '}', ';')):
+                                    # Add missing comma or semicolon
+                                    lines[error_line_num] = line.rstrip() + ','
+                                    file_path.write_text('\n'.join(lines), encoding="utf-8")
+                                    narrate("Dr. Mira Kessler", f"  Issue {idx} FIXED via syntax repair (added missing comma at line {error_line_num + 1})")
+                                    item["status"] = "fixed"
+                                    item["error"] = None
+                                    fixed_count += 1
+                                    continue
+                except Exception as _syntax_err:
+                    narrate("Dr. Mira Kessler", f"  Issue {idx} syntax repair failed: {_syntax_err} — falling through to LLM repair")
+
+            # FIX 6: Add missing lucide icon imports via tsc, not LLM
+            if item["category"] == "build" and "is not exported from" in item["text"] and "lucide-react" in item["text"]:
+                try:
+                    import subprocess
+                    # Find missing icon name from error
+                    icon_match = _re.search(r'"(\w+)"\s+is not exported from', item["text"])
+                    if icon_match:
+                        missing_icon = icon_match.group(1)
+                        # Run tsc to get all missing exports
+                        tsc_result = subprocess.run(
+                            ["npx", "tsc", "--noEmit"],
+                            cwd=str(module_dir),
+                            capture_output=True,
+                            text=True,
+                            timeout=30
+                        )
+                        # Extract all missing lucide icons
+                        missing_icons = set()
+                        for line in tsc_result.stdout.split('\n'):
+                            if 'is not exported from' in line and 'lucide-react' in line:
+                                m = _re.search(r'"(\w+)"\s+is not exported from', line)
+                                if m:
+                                    missing_icons.add(m.group(1))
+                        
+                        if missing_icons:
+                            # Add missing imports to the file
+                            content = file_path.read_text(encoding="utf-8", errors="ignore")
+                            # Find or create lucide-react import
+                            lucide_import_match = _re.search(r'import\s*\{([^}]*)\}\s*from\s*[\'"]lucide-react[\'"]', content)
+                            if lucide_import_match:
+                                existing_imports = lucide_import_match.group(1)
+                                new_imports = existing_imports + ', ' + ', '.join(sorted(missing_icons))
+                                content = content.replace(lucide_import_match.group(0), 
+                                    f'import {{{new_imports}}} from \'lucide-react\'')
+                            else:
+                                # Add new import at top
+                                content = f'import {{ {", ".join(sorted(missing_icons))} }} from \'lucide-react\';\n' + content
+                            
+                            file_path.write_text(content, encoding="utf-8")
+                            narrate("Dr. Mira Kessler", f"  Issue {idx} FIXED via tsc lucide import repair (added {len(missing_icons)} icon(s))")
+                            item["status"] = "fixed"
+                            item["error"] = None
+                            fixed_count += 1
+                            continue
+                except Exception as _tsc_err:
+                    narrate("Dr. Mira Kessler", f"  Issue {idx} tsc lucide repair failed: {_tsc_err} — falling through to LLM repair")
+
             patch_result = await loop.run_in_executor(
                 None,
                 lambda _item=item: RUN_SINGLE_ISSUE_PATCH(target, _item["file"], _item["text"], str(module_dir)),
@@ -1245,14 +1322,8 @@ class RepairOrchestrator:
             if fp.exists():
                 report["source_sizes"][f] = fp.stat().st_size
 
-        # Python SyntaxError in app.py is invisible to esbuild (TSX-only) and to the
-        # render check (routes never mount if app.py can't even be imported) — check
-        # it directly so it becomes a real, actionable repair-todo item instead of a
-        # dead end. See _check_python_syntax docstring for the full failure chain.
-        _py_err = self._check_python_syntax(module_dir / "app.py")
-        if _py_err:
-            report["python_errors"] = [_py_err]
-
+        # TASK 6: Pre-flight must really run esbuild, not skip.
+        # Run esbuild FIRST to capture build errors before any other checks.
         loop = asyncio.get_running_loop()
         build_out = await loop.run_in_executor(None, lambda: RUN_BUILD_SCRIPT(module_name=module_name))
         report["build_errors"] = _extract_esbuild_error_blocks(build_out)
@@ -1262,6 +1333,39 @@ class RepairOrchestrator:
             # marker) — fall back to the tail, where esbuild emits the real failure.
             report["build_errors"] = [build_out.strip()[-2000:]]
         report["build_errors"] = report["build_errors"][:20]
+        
+        # TASK 7: Stop proceeding past BLOCKING LLM CALL and app.py import issues.
+        # Check for Python syntax errors in app.py FIRST - if app.py can't be imported,
+        # there's no point in repairing frontend issues.
+        _py_err = self._check_python_syntax(module_dir / "app.py")
+        if _py_err:
+            report["python_errors"] = [_py_err]
+            # If there's a Python syntax error, stop here - don't proceed with other checks
+            report["overall_health"] = "BLOCKED"
+            report["summary"] = f"BLOCKED: {len(report['python_errors'])} Python syntax error(s) in app.py. Cannot proceed with repair until app.py can be imported."
+            return report
+        
+        # Check for BLOCKING LLM CALL issues in app.py
+        _app_py_path = module_dir / "app.py"
+        if _app_py_path.exists():
+            try:
+                _app_content = _app_py_path.read_text(encoding="utf-8", errors="ignore")
+                # Look for blocking LLM calls in data routes (not AI button routes)
+                # Blocking pattern: call_llm_async or call_llm in a data route (not /ai/ or /explain)
+                import re as _re_app
+                _blocking_llm_pattern = _re_app.compile(
+                    r'@(?:router|app)\.(?:get|post|put|delete)\s*\(\s*["\']/(?!ai/|explain/)[^"\']*["\'][^)]*\)[^}]*?'
+                    r'(?:call_llm_async|call_llm)\s*\(',
+                    _re_app.DOTALL | _re_app.IGNORECASE
+                )
+                _blocking_matches = _blocking_llm_pattern.findall(_app_content)
+                if _blocking_matches:
+                    report["blocking_issues"] = [f"BLOCKING LLM CALL found in data route(s): {len(_blocking_matches)} instance(s). LLM calls should only be in AI button routes (/ai/* or /explain/*), not in data routes."]
+                    report["overall_health"] = "BLOCKED"
+                    report["summary"] = f"BLOCKED: {len(report['blocking_issues'])} blocking LLM call(s) in data route(s). Cannot proceed with repair until LLM calls are moved to AI button routes."
+                    return report
+            except Exception as _app_e:
+                pass  # Non-fatal - continue with other checks
 
         render_result = await self._run_render_check(module_name)
         report["environment_error"] = render_result.get("environment_error", False)
