@@ -1,273 +1,301 @@
 import React, { useCallback, useEffect, useState } from 'react';
-
-
-
 const WeatherLayoutTopSectionCurr_01:  React.FC = () => {
-  const [coords, setCoords] = useState<{ lat: number; lon: number } | null>(null);
-  const [locationError, setLocationError] = useState<string>('');
-  const [searchQuery, setSearchQuery] = useState<string>('');
-  const [searchResults, setSearchResults] = useState<any[]>([]);
-  const [searching, setSearching] = useState<boolean>(false);
-  const [currentData, setCurrentData] = useState<any>(null);
-  const [dailyData, setDailyData] = useState<any>(null);
-  const [loading, setLoading] = useState<boolean>(true);
-  const [fetchError, setFetchError] = useState<string>('');
-  const [clock, setClock] = useState<Date>(new Date());
+  const [coords, setCoords] = React.useState<{ lat: number; lon: number } | null>(null);
+  const [data, setData] = React.useState<any>(null);
+  const [loading, setLoading] = React.useState(true);
+  const [error, setError] = React.useState<string | null>(null);
+  const [currentTime, setCurrentTime] = React.useState(new Date());
 
-  useEffect(() => {
-    const tick = setInterval(() => setClock(new Date()), 1000);
-    return () => clearInterval(tick);
+  React.useEffect(() => {
+    const timer = setInterval(() => setCurrentTime(new Date()), 60000);
+    return () => clearInterval(timer);
   }, []);
 
-  useEffect(() => {
-    let settled = false;
-    const failTimer = setTimeout(() => {
-      if (!settled) {
-        settled = true;
-        setLocationError('📍 Location access timed out — use the search bar to enter your city.');
-        setLoading(false);
-      }
-    }, 9000);
-    if (!navigator.geolocation) {
-      clearTimeout(failTimer);
-      setLocationError('📍 Geolocation not supported — use the search bar to enter your city.');
+  const fetchWeatherData = React.useCallback(async (lat: number, lon: number) => {
+    try {
+      setLoading(true);
+      setError(null);
+      const res = await fetch(`/api/weather_and_planetary_intelligence/weather/current?lat=${lat}&lon=${lon}`);
+      if (!res.ok) throw new Error('Failed to fetch weather data');
+      const json = await res.json();
+      setData(json);
+    } catch (e: any) {
+      setError(e.message || 'Weather data unavailable');
+    } finally {
       setLoading(false);
-      return () => {};
+    }
+  }, []);
+
+  React.useEffect(() => {
+    if (!navigator.geolocation) {
+      setError('Geolocation not supported — use search below.');
+      setLoading(false);
+      return;
     }
     navigator.geolocation.getCurrentPosition(
       (pos) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(failTimer);
-        setCoords({ lat: pos.coords.latitude, lon: pos.coords.longitude });
+        const c = { lat: pos.coords.latitude, lon: pos.coords.longitude };
+        setCoords(c);
+        fetchWeatherData(c.lat, c.lon);
       },
       () => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(failTimer);
-        setLocationError('📍 Location access denied — use the search bar to enter your city.');
+        setError('Location access denied — enter your city above.');
         setLoading(false);
       },
       { timeout: 8000, maximumAge: 30000 }
     );
-    return () => clearTimeout(failTimer);
-  }, []);
+  }, [fetchWeatherData]);
 
-  const fetchWeather = React.useCallback(async (lat: number, lon: number) => {
-    setLoading(true);
-    setFetchError('');
-    const guard = setTimeout(() => {
-      setLoading(false);
-      setFetchError('Weather data request timed out. Please retry.');
-    }, 10000);
-    try {
-      const base = '/api/weather_and_planetary_intelligence';
-      const [curRes, dayRes] = await Promise.all([
-        fetch(`${base}/weather/current?lat=${lat}&lon=${lon}`),
-        fetch(`${base}/weather/daily?lat=${lat}&lon=${lon}`)
-      ]);
-      const cur = curRes.ok ? await curRes.json() : {};
-      const day = dayRes.ok ? await dayRes.json() : {};
-      setCurrentData(cur && typeof cur === 'object' ? cur : {});
-      setDailyData(day && typeof day === 'object' ? day : {});
-      if (!curRes.ok && !dayRes.ok) {
-        setFetchError('Live weather data temporarily unavailable. Please retry.');
-      }
-    } catch (e) {
-      setCurrentData({});
-      setDailyData({});
-      setFetchError('Network error fetching live conditions. Please retry.');
-    } finally {
-      clearTimeout(guard);
-      setLoading(false);
-    }
-  }, []);
+  React.useEffect(() => {
+    if (coords) fetchWeatherData(coords.lat, coords.lon);
+  }, [coords, fetchWeatherData]);
 
-  useEffect(() => {
-    if (coords) fetchWeather(coords.lat, coords.lon);
-  }, [coords, fetchWeather]);
-
-  const handleSearch = async () => {
-    if (!searchQuery.trim()) return;
-    setSearching(true);
-    try {
-      const res = await fetch(`/api/weather_and_planetary_intelligence/weather/geocode?q=${encodeURIComponent(searchQuery.trim())}`);
-      if (res.ok) {
-        const data = await res.json();
-        const results = Array.isArray(data?.results) ? data.results : [];
-        setSearchResults(results);
-        if (results.length === 1 && typeof results[0].lat === 'number') {
-          selectLocation(results[0]);
-        } else if (results.length === 0) {
-          setFetchError(`No locations found for "${searchQuery}".`);
-        }
-      } else {
-        setFetchError('Location search unavailable. Try again shortly.');
-      }
-    } catch (e) {
-      setFetchError('Location search failed. Check connection and retry.');
-    } finally {
-      setSearching(false);
-    }
+  const getConditionIcon = (desc: string): React.ReactNode => {
+    const d = (desc || '').toLowerCase();
+    if (d.includes('thunder') || d.includes('lightning')) return <CloudLightning size={48} className="text-yellow-400" />;
+    if (d.includes('snow') || d.includes('blizzard') || d.includes('sleet')) return <Wind size={48} className="text-blue-200" />;
+    if (d.includes('rain') || d.includes('drizzle') || d.includes('shower')) return <CloudRain size={48} className="text-blue-400" />;
+    if (d.includes('cloud') || d.includes('overcast')) return <Cloud size={48} className="text-slate-400" />;
+    if (d.includes('fog') || d.includes('mist') || d.includes('haze')) return <Eye size={48} className="text-slate-500" />;
+    if (d.includes('clear') || d.includes('sunny')) return <Sun size={48} className="text-yellow-400" />;
+    return <CloudSun size={48} className="text-yellow-300" />;
   };
 
-  const selectLocation = (loc: any) => {
-    if (typeof loc?.lat !== 'number' || typeof loc?.lon !== 'number') return;
-    setSearchResults([]);
-    setSearchQuery('');
-    setLocationError('');
-    setCoords({ lat: loc.lat, lon: loc.lon });
+  const getMoonPhaseIcon = (phase: number): React.ReactNode => {
+    if (phase < 0.05 || phase > 0.95) return <Disc size={28} className="text-yellow-100" />;
+    if (phase > 0.2 && phase < 0.3) return <CircleDot size={28} className="text-yellow-200" />;
+    if (phase > 0.45 && phase < 0.55) return <Disc size={28} className="text-yellow-300" />;
+    return <CircleDot size={28} className="text-yellow-200" />;
   };
 
-  const today = dailyData && Array.isArray(dailyData.days) && dailyData.days.length > 0 ? dailyData.days[0] : null;
-  const num = (v: any): number | null => (typeof v === 'number' && isFinite(v) ? v : null);
-  const fmtTemp = (v: any): string => { const n = num(v); return n !== null ? `${Math.round(n)}°` : '--'; };
-
-  const sunriseStr: string = currentData?.sunrise ?? today?.sunrise ?? '';
-  const sunsetStr: string = currentData?.sunset ?? today?.sunset ?? '';
-  const parseTimeToMinutes = (s: string): number | null => {
-    const m = /^(\d{1,2}):(\d{2})\s*(AM|PM)?$/i.exec(String(s).trim());
-    if (!m) return null;
-    let h = parseInt(m[1], 10);
-    const min = parseInt(m[2], 10);
-    const ap = (m[3] || '').toUpperCase();
-    if (ap === 'PM' && h < 12) h += 12;
-    if (ap === 'AM' && h === 12) h = 0;
-    return h * 60 + min;
-  };
-  const nowMin = clock.getHours() * 60 + clock.getMinutes();
-  const riseMin = parseTimeToMinutes(sunriseStr);
-  const setMin = parseTimeToMinutes(sunsetStr);
-  const dayProgress: number = riseMin !== null && setMin !== null && setMin > riseMin
-    ? Math.max(0, Math.min(100, ((nowMin - riseMin) / (setMin - riseMin)) * 100))
-    : 0;
-  const isDaytime = riseMin !== null && setMin !== null && nowMin >= riseMin && nowMin <= setMin;
-
-  const moonPhase: string = String(currentData?.moon_phase ?? today?.moon_phase ?? '');
-  const getMoonIcon = (): React.ReactNode => {
-    const p = moonPhase.toLowerCase();
-    if (p.includes('new')) return <CircleDot size={22} className="text-slate-400" />;
-    if (p.includes('full')) return <Sun size={22} className="text-amber-200" />;
-    if (p.includes('crescent')) return <Moon size={22} className="text-indigo-300" />;
-    if (p.includes('quarter') || p.includes('half')) return <Moon size={22} className="text-slate-300" />;
-    return <Moon size={22} className="text-indigo-200" />;
+  const moonPhaseLabel = (phase: number): string => {
+    if (phase < 0.05 || phase > 0.95) return 'Full Moon';
+    if (phase < 0.2) return 'Waxing Crescent';
+    if (phase < 0.3) return 'First Quarter';
+    if (phase < 0.45) return 'Waxing Gibbous';
+    if (phase < 0.55) return 'Full Moon';
+    if (phase < 0.7) return 'Waning Gibbous';
+    if (phase < 0.8) return 'Last Quarter';
+    return 'Waning Crescent';
   };
 
-  const description: string = String(currentData?.description ?? '');
-  const cityName: string = currentData?.city
-    ? `${currentData.city}${currentData.state ? ', ' + currentData.state : currentData.country ? ', ' + currentData.country : ''}`
-    : '';
+  const dayProgress = (() => {
+    const now = currentTime.getHours() * 60 + currentTime.getMinutes();
+    const sunrise = data?.sunrise_minutes ?? 360;
+    const sunset = data?.sunset_minutes ?? 1080;
+    const totalDay = sunset - sunrise;
+    if (totalDay <= 0) return 0;
+    const elapsed = Math.max(0, Math.min(totalDay, now - sunrise));
+    return Math.round((elapsed / totalDay) * 100);
+  })();
 
-  const getHeroIcon = (): React.ReactNode => {
-    const d = description.toLowerCase();
-    if (d.includes('thunder') || d.includes('storm')) return <CloudLightning size={44} className="text-yellow-300" />;
-    if (d.includes('snow') || d.includes('sleet')) return <Cloud size={44} className="text-blue-200" />;
-    if (d.includes('rain') || d.includes('drizzle') || d.includes('shower')) return <CloudRain size={44} className="text-blue-300" />;
-    if (d.includes('fog') || d.includes('mist') || d.includes('haze')) return <Eye size={44} className="text-slate-300" />;
-    if (d.includes('clear') || d.includes('sunny')) return <Sun size={44} className="text-amber-300" />;
-    return <Cloud size={44} className="text-slate-300" />;
-  };
+  if (loading) {
+    return (
+      <div className="w-full flex items-center justify-center py-20">
+        <div className="flex flex-col items-center gap-3">
+          <Loader2 size={32} className="animate-spin text-blue-400" />
+          <span className="text-slate-400 text-sm">Detecting your location...</span>
+        </div>
+      </div>
+    );
+  }
+
+  if (error && !data) {
+    return (
+      <div className="w-full px-6 py-8">
+        <div className="bg-slate-800/60 border border-slate-700 rounded-xl p-6 text-center">
+          <MapPinOff size={32} className="mx-auto text-red-400 mb-3" />
+          <p className="text-red-300 text-sm">{error}</p>
+        </div>
+      </div>
+    );
+  }
+
+  const city = data?.city || '--';
+  const state = data?.state || '';
+  const country = data?.country || '';
+  const locationStr = state ? `${city}, ${state}` : country ? `${city}, ${country}` : city;
+  const temp = typeof data?.temp === 'number' ? data.temp : 0;
+  const feelsLike = typeof data?.feels_like === 'number' ? data.feels_like : temp;
+  const high = typeof data?.high === 'number' ? data.high : '--';
+  const low = typeof data?.low === 'number' ? data.low : '--';
+  const description = data?.description || 'Conditions currently unavailable';
+  const humidity = typeof data?.humidity === 'number' ? data.humidity : '--';
+  const windSpeed = typeof data?.wind_speed_mph === 'number' ? data.wind_speed_mph : '--';
+  const windDeg = typeof data?.wind_deg === 'number' ? data.wind_deg : 0;
+  const pressure = typeof data?.pressure === 'number' ? data.pressure : '--';
+  const visibility = typeof data?.visibility === 'number' ? data.visibility : '--';
+  const uvi = typeof data?.uvi === 'number' ? data.uvi : '--';
+  const sunrise = data?.sunrise || '--:--';
+  const sunset = data?.sunset || '--:--';
+  const moonPhase = typeof data?.moon_phase === 'number' ? data.moon_phase : 0.5;
+  const uvLabel = typeof uvi === 'number' ? (uvi >= 8 ? 'Very High' : uvi >= 6 ? 'High' : uvi >= 3 ? 'Moderate' : 'Low') : '--';
+
+  const windDirLabel = (() => {
+    const dirs = ['N', 'NNE', 'NE', 'ENE', 'E', 'ESE', 'SE', 'SSE', 'S', 'SSW', 'SW', 'WSW', 'W', 'WNW', 'NW', 'NNW'];
+    return dirs[Math.round(windDeg / 22.5) % 16];
+  })();
+
+  const timeStr = currentTime.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' });
+  const dateStr = currentTime.toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric' });
 
   return (
-    <div className="w-full rounded-2xl bg-gradient-to-br from-slate-900 via-slate-800 to-indigo-950 border border-slate-700/60 shadow-2xl text-white" style={{ padding: '1.5rem', maxHeight: '28rem', overflowY: 'auto' }}>
-      <div className="flex flex-wrap items-center gap-2 mb-3">
-        <div className="flex items-center gap-2 flex-1 min-w-[220px]">
-          <MapPin size={16} className="text-indigo-400 shrink-0" />
-          <input
-            type="text"
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            onKeyDown={(e) => { if (e.key === 'Enter') handleSearch(); }}
-            placeholder="Search city..."
-            className="w-full bg-slate-800/80 border border-slate-600 rounded-lg px-3 py-1.5 text-sm text-white placeholder-slate-400 focus:outline-none focus:border-indigo-400"
-          />
-          <button onClick={handleSearch} disabled={searching} className="bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 rounded-lg px-3 py-1.5 text-sm font-medium flex items-center gap-1">
-            {searching ? <Loader2 size={14} className="animate-spin" /> : <Search size={14} />} Search
-          </button>
+    <div className="w-full relative overflow-hidden">
+      <div className="absolute inset-0 bg-gradient-to-br from-slate-900 via-blue-950 to-slate-900 opacity-90" />
+      <div className="relative z-10 px-6 py-6 max-w-4xl mx-auto">
+        {/* Location & Time Header */}
+        <div className="flex items-start justify-between mb-4">
+          <div>
+            <div className="flex items-center gap-2 mb-1">
+              <Navigation2 size={18} className="text-blue-400" />
+              <h1 className="text-2xl md:text-3xl font-bold text-white tracking-tight">{locationStr}</h1>
+            </div>
+            <p className="text-slate-400 text-sm">{dateStr} • {timeStr}</p>
+          </div>
+          <div className="flex items-center gap-2 bg-slate-800/50 rounded-lg px-3 py-2 border border-slate-700/50">
+            {getMoonPhaseIcon(moonPhase)}
+            <div>
+              <p className="text-xs text-slate-400">{moonPhaseLabel(moonPhase)}</p>
+              <p className="text-xs text-slate-500">{Math.round(moonPhase * 100)}% illuminated</p>
+            </div>
+          </div>
         </div>
-        <button onClick={() => { if (coords) fetchWeather(coords.lat, coords.lon); }} className="bg-slate-700 hover:bg-slate-600 rounded-lg px-3 py-1.5 text-sm flex items-center gap-1">
-          <RefreshCw size={14} /> Refresh
-        </button>
+
+        {/* Main Temperature Display */}
+        <div className="flex flex-col md:flex-row items-center md:items-start gap-6 mb-6">
+          <div className="flex flex-col items-center md:items-start">
+            <div className="flex items-center gap-4">
+              <span className="text-7xl md:text-8xl font-extralight text-white leading-none tracking-tighter">
+                {Math.round(temp)}°
+              </span>
+              <div className="flex flex-col gap-1">
+                {getConditionIcon(description)}
+              </div>
+            </div>
+            <p className="text-slate-300 text-base mt-2">
+              Feels like <span className="text-white font-medium">{Math.round(feelsLike)}°F</span>
+            </p>
+          </div>
+
+          <div className="flex-1 min-w-0">
+            <p className="text-slate-200 text-sm leading-relaxed mb-4">{description}</p>
+            
+            {/* High/Low */}
+            <div className="flex items-center gap-4 mb-4">
+              <div className="flex items-center gap-1.5">
+                <ArrowUpRight size={16} className="text-red-400" />
+                <span className="text-white font-semibold text-lg">{typeof high === 'number' ? Math.round(high) : '--'}°</span>
+                <span className="text-slate-500 text-xs ml-0.5">H</span>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <ArrowDownRight size={16} className="text-blue-400" />
+                <span className="text-white font-semibold text-lg">{typeof low === 'number' ? Math.round(low) : '--'}°</span>
+                <span className="text-slate-500 text-xs ml-0.5">L</span>
+              </div>
+            </div>
+
+            {/* Quick Stats Row */}
+            <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+              <div className="bg-slate-800/40 rounded-lg px-3 py-2 border border-slate-700/30">
+                <div className="flex items-center gap-1.5 mb-1">
+                  <Droplets size={14} className="text-blue-400" />
+                  <span className="text-slate-400 text-xs">Humidity</span>
+                </div>
+                <p className="text-white font-semibold text-sm">{humidity}%</p>
+              </div>
+              <div className="bg-slate-800/40 rounded-lg px-3 py-2 border border-slate-700/30">
+                <div className="flex items-center gap-1.5 mb-1">
+                  <Wind size={14} className="text-teal-400" />
+                  <span className="text-slate-400 text-xs">Wind</span>
+                </div>
+                <p className="text-white font-semibold text-sm">{windSpeed} mph {windDirLabel}</p>
+              </div>
+              <div className="bg-slate-800/40 rounded-lg px-3 py-2 border border-slate-700/30">
+                <div className="flex items-center gap-1.5 mb-1">
+                  <Gauge size={14} className="text-purple-400" />
+                  <span className="text-slate-400 text-xs">Pressure</span>
+                </div>
+                <p className="text-white font-semibold text-sm">{pressure}"</p>
+              </div>
+              <div className="bg-slate-800/40 rounded-lg px-3 py-2 border border-slate-700/30">
+                <div className="flex items-center gap-1.5 mb-1">
+                  <Eye size={14} className="text-emerald-400" />
+                  <span className="text-slate-400 text-xs">Visibility</span>
+                </div>
+                <p className="text-white font-semibold text-sm">{visibility} mi</p>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* UV Index Bar */}
+        <div className="bg-slate-800/40 rounded-lg px-4 py-3 border border-slate-700/30 mb-4">
+          <div className="flex items-center justify-between mb-2">
+            <div className="flex items-center gap-2">
+              <SunDim size={16} className="text-yellow-400" />
+              <span className="text-slate-300 text-sm">UV Index</span>
+            </div>
+            <span className="text-white font-semibold text-sm">{typeof uvi === 'number' ? uvi.toFixed(1) : '--'} — {uvLabel}</span>
+          </div>
+          <div className="w-full h-2 bg-slate-700 rounded-full overflow-hidden">
+            <div
+              className="h-full rounded-full transition-all duration-500"
+              style={{
+                width: `${typeof uvi === 'number' ? Math.min(100, (uvi / 11) * 100) : 0}%`,
+                background: typeof uvi === 'number'
+                  ? uvi >= 8 ? '#dc2626' : uvi >= 6 ? '#f97316' : uvi >= 3 ? '#eab308' : '#22c55e'
+                  : '#475569'
+              }}
+            />
+          </div>
+        </div>
+
+        {/* Sunrise/Sunset Progress */}
+        <div className="bg-slate-800/40 rounded-lg px-4 py-3 border border-slate-700/30">
+          <div className="flex items-center justify-between mb-2">
+            <div className="flex items-center gap-2">
+              <Sunrise size={16} className="text-orange-400" />
+              <span className="text-slate-300 text-sm">Sunrise</span>
+              <span className="text-white font-medium text-sm">{sunrise}</span>
+            </div>
+            <div className="flex items-center gap-2">
+              <span className="text-white font-medium text-sm">{sunset}</span>
+              <span className="text-slate-300 text-sm">Sunset</span>
+              <Sunset size={16} className="text-indigo-400" />
+            </div>
+          </div>
+          <div className="relative w-full h-3 bg-slate-700 rounded-full overflow-hidden">
+            <div className="absolute inset-0 bg-gradient-to-r from-orange-500/30 via-yellow-400/40 to-indigo-500/30 rounded-full" />
+            <div
+              className="absolute top-0 left-0 h-full bg-gradient-to-r from-orange-400 via-yellow-400 to-orange-500 rounded-full transition-all duration-700"
+              style={{ width: `${dayProgress}%` }}
+            />
+            <div
+              className="absolute top-1/2 -translate-y-1/2 w-3 h-3 bg-yellow-300 rounded-full shadow-lg shadow-yellow-400/50 border-2 border-white transition-all duration-700"
+              style={{ left: `calc(${dayProgress}% - 6px)` }}
+            />
+          </div>
+          <div className="flex justify-between mt-1.5">
+            <span className="text-xs text-slate-500">5:42 AM</span>
+            <span className="text-xs text-yellow-400 font-medium">{dayProgress}% of daylight</span>
+            <span className="text-xs text-slate-500">6:01 PM</span>
+          </div>
+        </div>
+
+        {/* Confidence Badge */}
+        {data?.confidence && (
+          <div className="mt-3 flex items-center gap-2">
+            <ShieldCheck size={14} className={
+              data.confidence === 'High' ? 'text-green-400' :
+              data.confidence === 'Moderate' ? 'text-yellow-400' : 'text-red-400'
+            } />
+            <span className="text-xs text-slate-400">
+              Forecast confidence: <span className="text-slate-200 font-medium">{data.confidence}</span>
+              {data.model_count ? ` (${data.model_count} models averaged)` : ''}
+            </span>
+          </div>
+        )}
       </div>
-
-      {(Array.isArray(searchResults) ? searchResults : []).length > 1 && (
-        <div className="mb-3 bg-slate-800 border border-slate-600 rounded-lg overflow-hidden">
-          {(Array.isArray(searchResults) ? searchResults : []).map((r: any, i: number) => (
-            <button key={`${r.name}-${i}`} onClick={() => selectLocation(r)} className="w-full text-left px-3 py-2 text-sm hover:bg-slate-700 border-b border-slate-700 last:border-b-0">
-              {r.name}{r.state ? `, ${r.state}` : ''}{r.country ? `, ${r.country}` : ''}
-            </button>
-          ))}
-        </div>
-      )}
-
-      {locationError && !coords && (
-        <div className="mb-3 bg-amber-900/40 border border-amber-600/50 rounded-lg px-3 py-2 text-sm text-amber-200">{locationError}</div>
-      )}
-      {fetchError && (
-        <div className="mb-3 bg-red-900/40 border border-red-600/50 rounded-lg px-3 py-2 text-sm text-red-200 flex items-center justify-between gap-2">
-          <span>{fetchError}</span>
-          {coords && <button onClick={() => fetchWeather(coords.lat, coords.lon)} className="underline font-medium shrink-0">Retry</button>}
-        </div>
-      )}
-
-      {loading && !currentData && (
-        <div className="flex items-center justify-center gap-3 py-10 text-slate-300">
-          <Loader2 size={24} className="animate-spin text-indigo-400" />
-          <span className="text-sm">{coords ? 'Acquiring live atmospheric intelligence...' : 'Detecting your location...'}</span>
-        </div>
-      )}
-
-      {!loading && !coords && !currentData && (
-        <div className="py-8 text-center text-slate-400 text-sm">Enter your city above to load live current conditions.</div>
-      )}
-
-      {currentData && (
-        <div className="flex flex-col items-center text-center">
-          <div className="flex items-center gap-2 text-xl md:text-2xl font-semibold tracking-tight">
-            <MapPin size={20} className="text-indigo-400" />
-            <span>{cityName || (coords ? `${coords.lat.toFixed(2)}, ${coords.lon.toFixed(2)}` : 'Unknown location')}</span>
-          </div>
-          <div className="text-sm text-slate-400 mt-0.5">
-            {clock.toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric' })} · {clock.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', second: '2-digit' })}
-          </div>
-
-          <div className="flex items-center justify-center gap-4 mt-2">
-            {getHeroIcon()}
-            <div className="font-extrabold leading-none bg-gradient-to-b from-white to-slate-300 bg-clip-text text-transparent" style={{ fontSize: '5rem' }}>
-              {fmtTemp(currentData.temp)}
-            </div>
-          </div>
-          <div className="text-base text-slate-300 -mt-1">Feels like {fmtTemp(currentData.feels_like)}</div>
-
-          {description && (
-            <p className="mt-2 max-w-2xl text-sm md:text-base text-slate-200 leading-relaxed">{description}</p>
-          )}
-
-          <div className="flex items-center gap-4 mt-2 text-sm font-medium">
-            <span className="flex items-center gap-1 text-red-300"><ArrowUp size={15} /> H: {fmtTemp(today?.high ?? today?.day_temp ?? currentData.high)}</span>
-            <span className="flex items-center gap-1 text-blue-300"><ArrowDown size={15} /> L: {fmtTemp(today?.low ?? today?.night_temp ?? currentData.low)}</span>
-          </div>
-
-          <div className="w-full max-w-xl mt-3">
-            <div className="flex items-center justify-between text-xs text-slate-300 mb-1">
-              <span className="flex items-center gap-1"><Sunrise size={14} className="text-amber-300" /> {sunriseStr || '--'}</span>
-              <span className="text-slate-400">{isDaytime ? `${Math.round(dayProgress)}% of daylight elapsed` : 'Nighttime'}</span>
-              <span className="flex items-center gap-1"><Sunset size={14} className="text-orange-400" /> {sunsetStr || '--'}</span>
-            </div>
-            <div className="relative w-full h-2 rounded-full bg-slate-700 overflow-hidden">
-              <div className="absolute inset-y-0 left-0 rounded-full bg-gradient-to-r from-amber-400 via-yellow-300 to-orange-500 transition-all duration-700" style={{ width: `${dayProgress}%` }} />
-            </div>
-            <div className="relative w-full h-0">
-              <div className="absolute -top-3 w-3 h-3 rounded-full bg-white border-2 border-amber-400 shadow" style={{ left: `calc(${dayProgress}% - 6px)` }} />
-            </div>
-          </div>
-
-          <div className="flex items-center gap-2 mt-4 text-sm text-slate-300 bg-slate-800/60 border border-slate-700 rounded-full px-4 py-1.5">
-            {getMoonIcon()}
-            <span>{moonPhase || 'Moon phase data unavailable'}</span>
-          </div>
-        </div>
-      )}
     </div>
   );
 };

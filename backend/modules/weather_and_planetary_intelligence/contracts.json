@@ -1,1355 +1,1583 @@
 {
-  "/weather/current": {
-    "method": "GET",
-    "path": "/weather/current",
-    "function": "weather_current",
-    "params": [
-      {
-        "name": "lat",
-        "type": "float",
-        "required": true
+  "views": [
+    {
+      "name": "Weather",
+      "description": "Premium dedicated weather page. Current conditions hero with device geolocation, large city name and local time, massive temperature, feels-like, full-sentence English condition description, today high/low, sunrise/sunset progress bar, moon phase. Eight-card details grid (animated wind compass, humidity/dew point, pressure trend, UV exposure risk, visibility, AirNow AQI with health recommendation, tree/grass/ragweed pollen, precipitation chance and amount). Full-width RainViewer radar over Leaflet with play/pause animation, past+nowcast scrubber initialized at latest observed frame, and Radar/Clouds/Temperature/Wind/Precipitation layer toggles plus a 6-hour model precipitation outlook chart. Horizontal 48-hour labeled hourly strip with condition icons. 14-day forecast of expanded cards that open separate Daytime and Overnight detail panels. Severe alert banner pinned to top when active. AI button 'Explain Today' calls Qwen 7B tool endpoint into a dedicated panel.",
+      "component_filename": "WeatherView.tsx",
+      "routes_file": "weather_routes.py"
+    },
+    {
+      "name": "GlobalMap",
+      "description": "Living real-time map of Earth. Full-screen Leaflet canvas with left sidebar grouped layer toggles (Weather: radar, clouds, temperature gradient, animated wind arrows, precipitation intensity, storm tracks; Earth Systems: NASA FIRMS wildfires, smoke, dust, snow/ice, soil moisture, land surface temperature; Ocean: SST, animated multi-point current vectors, wave height; Hazards: USGS earthquakes sized by magnitude, volcano alert status, tsunami warnings, flood zones; Space: solar activity indicator, aurora oval polygon, live ISS position, planet positions). Right slide-in information panel on any event click showing magnitude/depth/time/impact for quakes, size/containment/wind/threat for fires, intensity/track/timing/impact zone for storms. On-map color legend for every active overlay. AI button 'Explain This Map' calls Qwen 14B narrative endpoint.",
+      "component_filename": "GlobalMapView.tsx",
+      "routes_file": "globalmap_routes.py"
+    },
+    {
+      "name": "Oceanic",
+      "description": "Complete ocean monitoring for mariners, researchers and coastal communities. Named-region selector defaulting to North Atlantic (40.0, -40.0) \u2014 never 0,0. Conditions dashboard: sea surface temperature, wave height and period, swell direction/strength, current speed and direction, 7-day tide highs/lows. Interactive ocean map with OWM SST gradient tile layer plus labels-only overlay and color-scale legend, six-plus basin-specific animated current arrows each rotated to its own direction_deg, wave height overlay, marine warning layer. Flex-wrap 7-day marine forecast tiles auto-loaded on mount showing wave, swell, wind, visibility, temperature. Climate Signals section with ENSO/PDO/AMO status and plain-English global impact explanation. AI button 'Ocean Briefing' calls Qwen 14B synthesis endpoint.",
+      "component_filename": "OceanicView.tsx",
+      "routes_file": "oceanic_routes.py"
+    },
+    {
+      "name": "Seismic",
+      "description": "Real-time earthquake and volcano monitoring with cross-domain precursor detection. Activity summary counting 24h events by magnitude band from the shared USGS 2.5_week feed, active volcanoes by normalized lowercase alert level, most significant 24h event highlighted. Global seismic map plotting every earthquake as a magnitude-sized circleMarker colored by three depth tiers with a matching three-tier on-map legend (orange 0-30km, red 30-100km, purple >100km) plus volcano markers only when alert is not normal/background. Continuously refreshing right-hand live feed with UTC-suffixed timestamps, location, magnitude, depth, distance to major cities. Volcanic status list with aviation color codes, last eruption, activity description, ash tracking. Precursor section auto-loads /precursor/analysis on mount showing swarm detection, historical comparison and quantified risk; refresh button re-runs the pipeline. AI button 'Seismic Risk Narrative' surfaces the 72h synthesis.",
+      "component_filename": "SeismicView.tsx",
+      "routes_file": "seismic_routes.py"
+    },
+    {
+      "name": "SpaceWeather",
+      "description": "Complete space weather monitoring with Earth impact assessment. Status header aggregating real telemetry (never green Normal over zeroed sensors), Kp index with scale, solar wind speed and density parsed from NOAA plasma index [2]/[1], IMF Bt/Bz from mag index [3]/[6], aurora activity level. Fixed-height bounded Leaflet map rendering the computed aurora oval as a 72-point polygon ring at aurora_oval_lat with a -3 degree North American bulge and Kp-driven color. Solar activity panel with X/M/C flare counts and times, CME detections and predicted arrival, sunspot number, F10.7 radio flux, NASA SDO imagery. 72-hour impact timeline with hourly predicted Kp, CME arrival markers, radio blackout probability, satellite drag. Earth impact section covering power grid, GPS accuracy, radio comms and satellite operations. AI button 'Space Weather Impact' calls Qwen 14B endpoint.",
+      "component_filename": "SpaceWeatherView.tsx",
+      "routes_file": "spaceweather_routes.py"
+    },
+    {
+      "name": "SkyMap",
+      "description": "Complete astronomical experience. Tonight summary listing visible planets with best viewing windows, moon phase and rise/set, meteor showers, conjunctions, oppositions and ISS passes. Interactive star map canvas at fixed 500px height inside a scrollable page, background drawn from NASA SkyView base64 PNG via ctx.drawImage with survey selector and debounced pan/zoom refetch, real ESA Gaia DR3 stars projected from RA/Dec, accurate hardcoded constellation stick figures (Orion, Ursa Major, Cassiopeia and more), toggleable lines/names/planet labels/deep-sky objects, night time slider. Planet positions panel with live RA/Dec, distance from Earth, computed rise/set hour-angle times. ISS tracker with 5-second refresh plotted on an inset Leaflet world map plus altitude, speed and crew. Exoplanet browser fed by NASA TAP archive with size/temperature/distance/habitability filters and plain-English descriptions. Graceful degraded banner when imagery is unavailable. AI button 'What Is Interesting Tonight' calls Qwen 7B endpoint.",
+      "component_filename": "SkyMapView.tsx",
+      "routes_file": "skymap_routes.py"
+    },
+    {
+      "name": "Hazards",
+      "description": "All active threats to human life in one place. Threat summary counting active events per category using the same USGS 2.5_week feed as the Seismic page with explicit 7-Day Total labeling. Fixed-height scrollable threat map plotting wildfires, earthquakes, tropical storms from NHC plus GDACS/JTWC, GDACS flood events, non-normal volcanoes and tsunami warnings, each category toggleable with a full on-map color legend and zero-count categories suppressed. Sections for active tropical storms (name, category, location, track, timing), wildfire report (size, containment, community threat), flood warnings (region, severity, timing), drought monitor by region, and lightning density. Continuous persona precursor monitoring panel with confidence-scored alerts, automatic historical comparison and live re-testing of incoming data. Clickable anomaly badges drill down to raw metric, threshold, timestamp, source and explanation. AI button 'Regional Risk Narrative' calls Qwen 14B 7-day regional assessment.",
+      "component_filename": "HazardsView.tsx",
+      "routes_file": "hazards_routes.py"
+    },
+    {
+      "name": "AiLab",
+      "description": "Transparent AI analysis workspace. Model Comparison tab auto-fetches /ailab/models on mount and renders GFS vs ECMWF vs ICON vs GEFS temperature and precipitation divergence charts from comparison_points with agreement in green, disagreement in red with spread and an ensemble confidence score. Persona Debate tab reads the single shared precursorData state and displays all seven domain reports side by side plus Dr. Lena Vance's unified synthesis with a Last Updated timestamp. What-If Scenario Builder lets the user pick location/time and adjust temperature, moisture and wind shear, applying physically divergent model response factors so GFS and ECMWF scenario lines separate over lead time. Pattern Studio renders a radial convergence topology of all seven domainPersonas around a Synthesis Core with live nominal/elevated/anomaly status, keyword-derived signal strength, color-weighted connection lines, convergence count, and clickable nodes opening a portal detail panel with the full domain report. AI button 'Which Model Should I Trust' calls Qwen 14B recommendation endpoint.",
+      "component_filename": "AiLabView.tsx",
+      "routes_file": "ailab_routes.py"
+    }
+  ],
+  "routes": [
+    {
+      "method": "GET",
+      "path": "/api/weather_and_planetary_intelligence/weather/current",
+      "view": "Weather",
+      "upstream_api": "https://api.openweathermap.org/data/3.0/onecall",
+      "query_params": {
+        "lat": "float",
+        "lon": "float"
       },
-      {
-        "name": "lon",
-        "type": "float",
-        "required": true
+      "response_schema": {
+        "city": "str",
+        "state": "str",
+        "country": "str",
+        "local_time": "str_HH_MM_AM",
+        "timezone": "str",
+        "temp": "float",
+        "feels_like": "float",
+        "high": "float",
+        "low": "float",
+        "description": "str_min_15_words",
+        "condition": "str",
+        "humidity": "int",
+        "dew_point": "float",
+        "wind_speed_mph": "float",
+        "wind_gust_mph": "float",
+        "wind_deg": "int",
+        "wind_dir_label": "str",
+        "pressure": "float",
+        "pressure_trend": "str",
+        "uvi": "float",
+        "uv_risk_label": "str",
+        "visibility": "float",
+        "clouds": "int",
+        "sunrise": "str_HH_MM_AM",
+        "sunset": "str_HH_MM_AM",
+        "day_progress_pct": "float_0_to_100",
+        "moon_phase": "float",
+        "moon_phase_label": "str",
+        "moonrise": "str_HH_MM_AM",
+        "moonset": "str_HH_MM_AM",
+        "precip_today_in": "float",
+        "precip_chance": "float_0_to_100",
+        "aqi": "int",
+        "aqi_category": "str",
+        "aqi_recommendation": "str",
+        "pollen_tree": "str",
+        "pollen_grass": "str",
+        "pollen_ragweed": "str",
+        "pollen_risk_label": "str",
+        "ensemble_temp": "float",
+        "spread": "float",
+        "confidence": "str",
+        "model_count": "int",
+        "persona_analysis": "str",
+        "status": "str",
+        "message": "str"
       }
-    ],
-    "response_keys": [
-      "city",
-      "state",
-      "country",
-      "lat",
-      "lon",
-      "time",
-      "date",
-      "temp",
-      "feels_like",
-      "description",
-      "condition",
-      "high",
-      "low",
-      "wind_speed_mph",
-      "wind_gust_mph",
-      "wind_deg",
-      "wind_dir",
-      "wind_compass",
-      "humidity",
-      "dew_point",
-      "pressure",
-      "pressure_trend",
-      "uvi",
-      "uv_label",
-      "visibility",
-      "aqi",
-      "aqi_category",
-      "pollen_tree",
-      "pollen_grass",
-      "pollen_ragweed",
-      "pollen_risk",
-      "precip_chance",
-      "precip_amount",
-      "sunrise",
-      "sunset",
-      "day_progress",
-      "moon_phase",
-      "moon_illumination",
-      "confidence",
-      "model_count",
-      "spread",
-      "cloud_cover",
-      "status",
-      "city",
-      "state",
-      "country",
-      "lat",
-      "lon",
-      "time",
-      "date",
-      "temp",
-      "feels_like",
-      "description",
-      "condition",
-      "high",
-      "low",
-      "wind_speed_mph",
-      "wind_gust_mph",
-      "wind_deg",
-      "wind_dir",
-      "wind_compass",
-      "humidity",
-      "dew_point",
-      "pressure",
-      "pressure_trend",
-      "uvi",
-      "uv_label",
-      "visibility",
-      "aqi",
-      "aqi_category",
-      "pollen_tree",
-      "pollen_grass",
-      "pollen_ragweed",
-      "pollen_risk",
-      "precip_chance",
-      "precip_amount",
-      "sunrise",
-      "sunset",
-      "day_progress",
-      "moon_phase",
-      "moon_illumination",
-      "confidence",
-      "model_count",
-      "spread",
-      "cloud_cover",
-      "status"
-    ]
-  },
-  "/weather/hourly": {
-    "method": "GET",
-    "path": "/weather/hourly",
-    "function": "weather_hourly",
-    "params": [
-      {
-        "name": "lat",
-        "type": "float",
-        "required": true
+    },
+    {
+      "method": "GET",
+      "path": "/api/weather_and_planetary_intelligence/weather/hourly",
+      "view": "Weather",
+      "upstream_api": "https://api.openweathermap.org/data/3.0/onecall",
+      "query_params": {
+        "lat": "float",
+        "lon": "float"
       },
-      {
-        "name": "lon",
-        "type": "float",
-        "required": true
+      "response_schema": {
+        "items": "list[{time: str_HH_MM_AM, temp: float, feels_like: float, description: str, weather_code: int, precip_chance: float_0_to_100, wind_speed: float, wind_dir: int, humidity: int}]",
+        "count": "int",
+        "source": "str",
+        "status": "str",
+        "message": "str"
       }
-    ],
-    "response_keys": [
-      "items",
-      "count",
-      "status",
-      "items",
-      "count",
-      "status"
-    ]
-  },
-  "/weather/daily": {
-    "method": "GET",
-    "path": "/weather/daily",
-    "function": "weather_daily",
-    "params": [
-      {
-        "name": "lat",
-        "type": "float",
-        "required": true
+    },
+    {
+      "method": "GET",
+      "path": "/api/weather_and_planetary_intelligence/weather/daily",
+      "view": "Weather",
+      "upstream_api": "https://api.open-meteo.com/v1/forecast",
+      "query_params": {
+        "lat": "float",
+        "lon": "float"
       },
-      {
-        "name": "lon",
-        "type": "float",
-        "required": true
+      "response_schema": {
+        "days": "list[{date: str_day_mon_date, high: float, low: float, description: str_min_12_words, day_temp: float, night_temp: float, day_description: str_min_12_words, night_description: str_min_12_words, precip_chance: float_0_to_100, day_precip_pct: float_0_to_100, night_precip_pct: float_0_to_100, precip_amount_in: float, wind_speed: float, day_wind_speed: float, night_wind_speed: float, wind_deg: int, wind_dir_label: str, humidity: int, uvi: float, sunrise: str_HH_MM_AM, sunset: str_HH_MM_AM, moon_phase: str, weather_code: int}]",
+        "count": "int",
+        "owm_days": "int",
+        "openmeteo_days": "int",
+        "persona_analysis": "str",
+        "status": "str",
+        "message": "str"
       }
-    ],
-    "response_keys": [
-      "days",
-      "count",
-      "status",
-      "days",
-      "count",
-      "status"
-    ]
-  },
-  "/weather/radar": {
-    "method": "GET",
-    "path": "/weather/radar",
-    "function": "weather_radar",
-    "params": [],
-    "response_keys": [
-      "past_frames",
-      "nowcast_frames",
-      "past_frames",
-      "nowcast_frames"
-    ]
-  },
-  "/weather/alerts": {
-    "method": "GET",
-    "path": "/weather/alerts",
-    "function": "weather_alerts",
-    "params": [
-      {
-        "name": "lat",
-        "type": "float",
-        "required": true
+    },
+    {
+      "method": "GET",
+      "path": "/api/weather_and_planetary_intelligence/weather/radar",
+      "view": "Weather",
+      "upstream_api": "https://api.rainviewer.com/public/weather-maps.json",
+      "query_params": {},
+      "response_schema": {
+        "past_frames": "list[{time: int_unix_s, path: str}]",
+        "nowcast_frames": "list[{time: int_unix_s, path: str}]",
+        "host": "str",
+        "tile_size": "int",
+        "color_scheme": "int",
+        "status": "str",
+        "message": "str"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/weather_and_planetary_intelligence/weather/alerts",
+      "view": "Weather",
+      "upstream_api": "https://api.openweathermap.org/data/3.0/onecall",
+      "query_params": {
+        "lat": "float",
+        "lon": "float"
       },
-      {
-        "name": "lon",
-        "type": "float",
-        "required": true
+      "response_schema": {
+        "alerts": "list[{event: str, severity: str, sender: str, start_str: str, end_str: str, description: str, urgency: str}]",
+        "count": "int",
+        "highest_severity": "str",
+        "persona_analysis": "str",
+        "status": "str",
+        "message": "str"
       }
-    ],
-    "response_keys": [
-      "alerts",
-      "count",
-      "active",
-      "status",
-      "alerts",
-      "count",
-      "active",
-      "status"
-    ]
-  },
-  "/weather/geocode": {
-    "method": "GET",
-    "path": "/weather/geocode",
-    "function": "weather_geocode",
-    "params": [
-      {
-        "name": "q",
+    },
+    {
+      "method": "GET",
+      "path": "/api/weather_and_planetary_intelligence/weather/airquality",
+      "view": "Weather",
+      "upstream_api": "https://www.airnowapi.org/aq/observation/latLong/current/",
+      "query_params": {
+        "lat": "float",
+        "lon": "float",
+        "distance": "int"
+      },
+      "response_schema": {
+        "aqi": "int",
+        "category": "str",
+        "parameter": "str",
+        "reporting_area": "str",
+        "health_recommendation": "str",
+        "pollutants": "list[{name: str, aqi: int, category: str}]",
+        "status": "str",
+        "message": "str"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/weather_and_planetary_intelligence/weather/pollen",
+      "view": "Weather",
+      "upstream_api": "https://api.weatherapi.com/v1/forecast.json",
+      "query_params": {
+        "lat": "float",
+        "lon": "float"
+      },
+      "response_schema": {
+        "pollen_tree": "str",
+        "pollen_grass": "str",
+        "pollen_ragweed": "str",
+        "risk_level": "str",
+        "recommendation": "str",
+        "status": "str",
+        "message": "str"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/weather_and_planetary_intelligence/weather/precip_outlook",
+      "view": "Weather",
+      "upstream_api": "https://api.open-meteo.com/v1/forecast",
+      "query_params": {
+        "lat": "float",
+        "lon": "float"
+      },
+      "response_schema": {
+        "points": "list[{hour_label: str_HH_MM_AM, precip_probability: float_0_to_100, precip_mm: float}]",
+        "hours": "int",
+        "status": "str",
+        "message": "str"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/weather_and_planetary_intelligence/weather/geocode",
+      "view": "Weather",
+      "upstream_api": "https://api.openweathermap.org/geo/1.0/direct",
+      "query_params": {
+        "q": "str"
+      },
+      "response_schema": {
+        "results": "list[{city: str, state: str, country: str, lat: float, lon: float}]",
+        "count": "int",
+        "status": "str",
+        "message": "str"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/weather_and_planetary_intelligence/weather/explain",
+      "view": "Weather",
+      "upstream_api": "/api/chat/chat",
+      "query_params": {
+        "lat": "float",
+        "lon": "float",
+        "model": "str"
+      },
+      "response_schema": {
+        "summary": "str",
+        "model_used": "str",
+        "generated_at": "str_iso_utc",
+        "status": "str",
+        "message": "str"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/weather_and_planetary_intelligence/globalmap/layers",
+      "view": "GlobalMap",
+      "upstream_api": "https://earthquake.usgs.gov/earthquakes/feed/v1.0/summary/2.5_week.geojson",
+      "query_params": {
+        "lat": "float",
+        "lon": "float"
+      },
+      "response_schema": {
+        "earthquakes": "list[{lat: float, lon: float, magnitude: float, depth_km: float, place: str, time_str: str_utc, id: str}]",
+        "earthquake_count": "int",
+        "wildfires": "list[{lat: float, lon: float, brightness: float, frp: float, acq_date: str, confidence: str, daynight: str}]",
+        "wildfire_count": "int",
+        "storms": "list[{lat: float, lon: float, name: str, category: str, intensity_kt: float, movement: str, basin: str}]",
+        "storm_count": "int",
+        "floods": "list[{lat: float, lon: float, name: str, severity: str, date: str}]",
+        "flood_count": "int",
+        "volcanoes": "list[{lat: float, lon: float, name: str, alert_level: str, color_code: str, region: str}]",
+        "volcano_count": "int",
+        "current_vectors": "list[{lat: float, lon: float, speed_kt: float, direction_deg: float}]",
+        "aurora_oval_lat": "float",
+        "iss": "{lat: float, lon: float, altitude_km: float, velocity_kmh: float}",
+        "owm_api_key": "str",
+        "available_layers": "list[str]",
+        "status": "str",
+        "message": "str"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/weather_and_planetary_intelligence/globalmap/wind",
+      "view": "GlobalMap",
+      "upstream_api": "https://api.open-meteo.com/v1/forecast",
+      "query_params": {
+        "lat": "float",
+        "lon": "float"
+      },
+      "response_schema": {
+        "wind_vectors": "list[{lat: float, lon: float, speed_mph: float, direction_deg: float, gust_mph: float}]",
+        "count": "int",
+        "status": "str",
+        "message": "str"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/weather_and_planetary_intelligence/globalmap/earthsystems",
+      "view": "GlobalMap",
+      "upstream_api": "https://api.open-meteo.com/v1/forecast",
+      "query_params": {
+        "lat": "float",
+        "lon": "float"
+      },
+      "response_schema": {
+        "soil_moisture_points": "list[{lat: float, lon: float, soil_moisture_m3m3: float, soil_temp_f: float}]",
+        "land_surface_temp_points": "list[{lat: float, lon: float, lst_f: float}]",
+        "snow_cover_points": "list[{lat: float, lon: float, snow_depth_cm: float}]",
+        "dust_regions": "list[{lat: float, lon: float, name: str, intensity: str}]",
+        "smoke_plumes": "list[{lat: float, lon: float, frp: float, drift_deg: float, extent_km: float}]",
+        "persona_analysis": "str",
+        "status": "str",
+        "message": "str"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/weather_and_planetary_intelligence/globalmap/event",
+      "view": "GlobalMap",
+      "upstream_api": "https://earthquake.usgs.gov/earthquakes/feed/v1.0/summary/2.5_week.geojson",
+      "query_params": {
         "type": "str",
-        "required": true
+        "id": "str",
+        "lat": "float",
+        "lon": "float"
+      },
+      "response_schema": {
+        "event_type": "str",
+        "title": "str",
+        "lat": "float",
+        "lon": "float",
+        "magnitude": "float",
+        "depth_km": "float",
+        "time_str": "str_utc",
+        "severity": "str",
+        "impact_assessment": "str",
+        "nearest_city": "str",
+        "distance_km": "float",
+        "wind_direction_label": "str",
+        "containment_pct": "float_0_to_100",
+        "track": "list[{lat: float, lon: float, time_str: str, intensity: str}]",
+        "persona_analysis": "str",
+        "status": "str",
+        "message": "str"
       }
-    ],
-    "response_keys": [
-      "results",
-      "count",
-      "status",
-      "results",
-      "count",
-      "status"
-    ]
-  },
-  "/weather/ai/explain": {
-    "method": "POST",
-    "path": "/weather/ai/explain",
-    "function": "weather_ai_explain",
-    "params": [
-      {
-        "name": "lat",
-        "type": "float",
-        "required": true
+    },
+    {
+      "method": "POST",
+      "path": "/api/weather_and_planetary_intelligence/globalmap/explain",
+      "view": "GlobalMap",
+      "upstream_api": "/api/chat/chat",
+      "query_params": {
+        "model": "str"
       },
-      {
-        "name": "lon",
-        "type": "float",
-        "required": true
+      "response_schema": {
+        "narrative": "str",
+        "significant_events": "list[str]",
+        "model_used": "str",
+        "generated_at": "str_iso_utc",
+        "status": "str",
+        "message": "str"
       }
-    ],
-    "response_keys": [
-      "summary",
-      "persona",
-      "location",
-      "summary",
-      "persona",
-      "location",
-      "generated_at",
-      "model_count",
-      "confidence",
-      "status"
-    ]
-  },
-  "/map/layers": {
-    "method": "GET",
-    "path": "/map/layers",
-    "function": "map_layers",
-    "params": [],
-    "response_keys": [
-      "owm_api_key",
-      "radar_host",
-      "firms_available",
-      "aurora_oval_lat",
-      "layers",
-      "id",
-      "group",
-      "label",
-      "kind",
-      "url",
-      "owm_api_key",
-      "radar_host",
-      "firms_available",
-      "aurora_oval_lat",
-      "layers",
-      "status"
-    ]
-  },
-  "/weather/wind": {
-    "method": "GET",
-    "path": "/weather/wind",
-    "function": "weather_wind",
-    "params": [],
-    "response_keys": [
-      "lat",
-      "lon",
-      "speed_mph",
-      "direction_deg",
-      "temp_f",
-      "vectors",
-      "count",
-      "vectors",
-      "count"
-    ]
-  },
-  "/earth/fires": {
-    "method": "GET",
-    "path": "/earth/fires",
-    "function": "earth_fires",
-    "params": [],
-    "response_keys": [
-      "fires",
-      "count",
-      "message",
-      "fires",
-      "count",
-      "message"
-    ]
-  },
-  "/earth/surface": {
-    "method": "GET",
-    "path": "/earth/surface",
-    "function": "earth_surface",
-    "params": [],
-    "response_keys": [
-      "lat",
-      "lon",
-      "surface_temp_f",
-      "soil_moisture",
-      "soil_temp_f",
-      "snowfall_cm",
-      "cloud_cover_pct",
-      "points",
-      "count",
-      "points",
-      "count"
-    ]
-  },
-  "/ocean/current": {
-    "method": "GET",
-    "path": "/ocean/current",
-    "function": "ocean_current",
-    "params": [
-      {
-        "name": "lat",
-        "type": "float",
-        "required": false
+    },
+    {
+      "method": "GET",
+      "path": "/api/weather_and_planetary_intelligence/ocean/current",
+      "view": "Oceanic",
+      "upstream_api": "https://marine-api.open-meteo.com/v1/marine",
+      "query_params": {
+        "lat": "float",
+        "lon": "float",
+        "region": "str"
       },
-      {
-        "name": "lon",
-        "type": "float",
-        "required": false
+      "response_schema": {
+        "region_name": "str",
+        "sea_surface_temp": "float",
+        "wave_height": "float",
+        "wave_period": "float",
+        "swell_height": "float",
+        "swell_direction": "float",
+        "swell_direction_label": "str",
+        "current_speed": "float",
+        "current_direction": "float",
+        "current_direction_label": "str",
+        "current_vectors": "list[{lat: float, lon: float, speed_kt: float, direction_deg: float}]",
+        "daily_forecast": "list[{date: str_day_mon_date, wave_height_ft: float, wave_period_s: float, swell_direction_deg: float, swell_direction_label: str, wind_speed_mph: float, visibility_mi: float, temp_f: float, description: str_min_10_words}]",
+        "marine_warnings": "list[{lat: float, lon: float, event: str, severity: str, valid_to: str}]",
+        "owm_api_key": "str",
+        "persona_analysis": "str",
+        "status": "str",
+        "message": "str"
       }
-    ],
-    "response_keys": [
-      "lat",
-      "lon",
-      "sea_surface_temp",
-      "sea_surface_temp_f",
-      "wave_height",
-      "wave_height_ft",
-      "wave_period",
-      "wave_direction_deg",
-      "swell_height",
-      "swell_height_ft",
-      "swell_period",
-      "swell_direction",
-      "swell_direction_label",
-      "current_speed",
-      "current_speed_kt",
-      "current_direction",
-      "current_direction_label",
-      "current_vectors",
-      "daily_forecast",
-      "tides",
-      "owm_api_key",
-      "description",
-      "status",
-      "lat",
-      "lon",
-      "sea_surface_temp",
-      "sea_surface_temp_f",
-      "wave_height",
-      "wave_height_ft",
-      "wave_period",
-      "wave_direction_deg",
-      "swell_height",
-      "swell_height_ft",
-      "swell_period",
-      "swell_direction",
-      "swell_direction_label",
-      "current_speed",
-      "current_speed_kt",
-      "current_direction",
-      "current_direction_label",
-      "current_vectors",
-      "daily_forecast",
-      "tides",
-      "owm_api_key",
-      "description",
-      "status"
-    ]
-  },
-  "/hazards/": {
-    "method": "GET",
-    "path": "/hazards/",
-    "function": "hazards_summary",
-    "params": [],
-    "response_keys": [
-      "earthquake_count",
-      "earthquakes",
-      "storm_count",
-      "storms",
-      "wildfire_count",
-      "wildfires",
-      "flood_count",
-      "floods",
-      "failed_sources",
-      "updated",
-      "earthquake_count",
-      "earthquakes",
-      "storm_count",
-      "storms",
-      "wildfire_count",
-      "wildfires",
-      "flood_count",
-      "floods",
-      "failed_sources",
-      "updated",
-      "status"
-    ]
-  },
-  "/space/current": {
-    "method": "GET",
-    "path": "/space/current",
-    "function": "space_current",
-    "params": [],
-    "response_keys": [
-      "kp_index",
-      "severity",
-      "severity_color",
-      "solar_wind_speed",
-      "solar_wind_density",
-      "solar_wind_temp",
-      "bz_gsm",
-      "bt_total",
-      "bx_gsm",
-      "by_gsm",
-      "bz_direction",
-      "aurora_oval_lat",
-      "aurora_oval_points",
-      "visibility_zones",
-      "solar_flares_24h",
-      "flare_events",
-      "radio_flux_sfu",
-      "sunspot_number",
-      "cme_count_7d",
-      "cme_latest_speed",
-      "cme_arrivals",
-      "description",
-      "timestamp_utc",
-      "failed_sources",
-      "kp_index",
-      "severity",
-      "severity_color",
-      "solar_wind_speed",
-      "solar_wind_density",
-      "solar_wind_temp",
-      "bz_gsm",
-      "bt_total",
-      "bx_gsm",
-      "by_gsm",
-      "bz_direction",
-      "aurora_oval_lat",
-      "aurora_oval_points",
-      "visibility_zones",
-      "solar_flares_24h",
-      "X",
-      "M",
-      "C"
-    ]
-  },
-  "/space/iss": {
-    "method": "GET",
-    "path": "/space/iss",
-    "function": "space_iss",
-    "params": [],
-    "response_keys": [
-      "lat",
-      "lon",
-      "altitude_km",
-      "velocity_km_h",
-      "visibility",
-      "time_str",
-      "status",
-      "lat",
-      "lon",
-      "altitude_km",
-      "velocity_km_h",
-      "visibility",
-      "time_str",
-      "status"
-    ]
-  },
-  "/map/event_detail": {
-    "method": "GET",
-    "path": "/map/event_detail",
-    "function": "map_event_detail",
-    "params": [
-      {
-        "name": "lat",
-        "type": "float",
-        "required": true
+    },
+    {
+      "method": "GET",
+      "path": "/api/weather_and_planetary_intelligence/ocean/tides",
+      "view": "Oceanic",
+      "upstream_api": "https://marine-api.open-meteo.com/v1/marine",
+      "query_params": {
+        "lat": "float",
+        "lon": "float"
       },
-      {
-        "name": "lon",
-        "type": "float",
-        "required": true
-      },
-      {
-        "name": "kind",
-        "type": "str",
-        "required": false
+      "response_schema": {
+        "tides": "list[{date: str_day_mon_date, high_times: list[str_HH_MM_AM], low_times: list[str_HH_MM_AM], high_height_m: float, low_height_m: float}]",
+        "days": "int",
+        "station": "str",
+        "status": "str",
+        "message": "str"
       }
-    ],
-    "response_keys": [
-      "lat",
-      "lon",
-      "kind",
-      "location_name",
-      "weather",
-      "ocean",
-      "summary",
-      "status",
-      "lat",
-      "lon",
-      "kind",
-      "location_name",
-      "weather",
-      "ocean",
-      "summary",
-      "status"
-    ]
-  },
-  "/map/events": {
-    "method": "GET",
-    "path": "/map/events",
-    "function": "map_events",
-    "params": [],
-    "response_keys": [
-      "csv",
-      "status",
-      "earthquakes",
-      "fires",
-      "storms",
-      "counts",
-      "earthquakes",
-      "fires",
-      "storms",
-      "status",
-      "earthquakes",
-      "fires",
-      "storms",
-      "counts",
-      "earthquakes",
-      "fires",
-      "storms",
-      "status",
-      "earthquakes",
-      "fires",
-      "storms",
-      "counts",
-      "earthquakes",
-      "fires",
-      "storms"
-    ]
-  },
-  "/map/detail/{event_type}/{event_id}": {
-    "method": "GET",
-    "path": "/map/detail/{event_type}/{event_id}",
-    "function": "map_event_detail",
-    "params": [
-      {
-        "name": "event_type",
-        "type": "str",
-        "required": true
-      },
-      {
-        "name": "event_id",
-        "type": "str",
-        "required": true
-      },
-      {
-        "name": "lat",
-        "type": "float",
-        "required": false
-      },
-      {
-        "name": "lon",
-        "type": "float",
-        "required": false
+    },
+    {
+      "method": "GET",
+      "path": "/api/weather_and_planetary_intelligence/ocean/climate",
+      "view": "Oceanic",
+      "upstream_api": "https://services.swpc.noaa.gov/products/noaa-planetary-k-index.json",
+      "query_params": {},
+      "response_schema": {
+        "enso_status": "str",
+        "enso_index": "float",
+        "enso_explanation": "str",
+        "pdo_status": "str",
+        "pdo_index": "float",
+        "pdo_explanation": "str",
+        "amo_status": "str",
+        "amo_index": "float",
+        "amo_explanation": "str",
+        "global_impacts": "str",
+        "sst_anomaly_points": "list[{lat: float, lon: float, anomaly_c: float}]",
+        "persona_analysis": "str",
+        "status": "str",
+        "message": "str"
       }
-    ],
-    "response_keys": [
-      "lat",
-      "lon",
-      "kind",
-      "location_name",
-      "weather",
-      "ocean",
-      "summary",
-      "status",
-      "lat",
-      "lon",
-      "kind",
-      "location_name",
-      "weather",
-      "ocean",
-      "summary",
-      "status"
-    ]
-  },
-  "/map/ai/explain": {
-    "method": "POST",
-    "path": "/map/ai/explain",
-    "function": "map_ai_explain",
-    "params": [],
-    "response_keys": [
-      "csv",
-      "status",
-      "narrative",
-      "persona",
-      "sources_used",
-      "failed_sources",
-      "status",
-      "narrative",
-      "persona",
-      "sources_used",
-      "failed_sources"
-    ]
-  },
-  "/ocean/climate": {
-    "method": "GET",
-    "path": "/ocean/climate",
-    "function": "ocean_climate",
-    "params": [],
-    "response_keys": [
-      "enso_state",
-      "enso_label",
-      "oni_value",
-      "oni_season",
-      "enso_impact",
-      "pdo_state",
-      "pdo_index",
-      "amo_state",
-      "amo_index",
-      "region_sst",
-      "global_impact",
-      "status",
-      "enso_state",
-      "enso_label",
-      "oni_value",
-      "oni_season",
-      "enso_impact",
-      "pdo_state",
-      "pdo_index",
-      "amo_state",
-      "amo_index",
-      "region_sst",
-      "global_impact",
-      "status"
-    ]
-  },
-  "/ocean/ai/briefing": {
-    "method": "POST",
-    "path": "/ocean/ai/briefing",
-    "function": "ocean_ai_briefing",
-    "params": [
-      {
-        "name": "lat",
-        "type": "float",
-        "required": false
+    },
+    {
+      "method": "POST",
+      "path": "/api/weather_and_planetary_intelligence/ocean/briefing",
+      "view": "Oceanic",
+      "upstream_api": "/api/chat/chat",
+      "query_params": {
+        "lat": "float",
+        "lon": "float",
+        "model": "str"
       },
-      {
-        "name": "lon",
-        "type": "float",
-        "required": false
+      "response_schema": {
+        "briefing": "str",
+        "atmospheric_coupling": "str",
+        "model_used": "str",
+        "generated_at": "str_iso_utc",
+        "status": "str",
+        "message": "str"
       }
-    ],
-    "response_keys": [
-      "briefing",
-      "persona",
-      "generated_at",
-      "status",
-      "briefing",
-      "persona",
-      "generated_at",
-      "status"
-    ]
-  },
-  "/seismic/feed": {
-    "method": "GET",
-    "path": "/seismic/feed",
-    "function": "seismic_feed",
-    "params": [],
-    "response_keys": [
-      "earthquakes",
-      "count",
-      "count_24h",
-      "magnitude_bands",
-      "most_significant",
-      "summary",
-      "status",
-      "earthquakes",
-      "count",
-      "count_24h",
-      "magnitude_bands",
-      "micro_0_2",
-      "light_2_4",
-      "moderate_4_5",
-      "strong_5_6",
-      "major_6_plus"
-    ]
-  },
-  "/volcano/feed": {
-    "method": "GET",
-    "path": "/volcano/feed",
-    "function": "volcano_feed",
-    "params": [],
-    "response_keys": [
-      "volcanoes",
-      "count",
-      "active_count",
-      "alert_counts",
-      "holocene_reference",
-      "summary",
-      "updated_utc",
-      "status",
-      "volcanoes",
-      "count",
-      "active_count",
-      "alert_counts",
-      "warning",
-      "watch",
-      "advisory",
-      "normal",
-      "unassigned"
-    ]
-  },
-  "/precursor/analysis": {
-    "method": "GET",
-    "path": "/precursor/analysis",
-    "function": "precursor_analysis",
-    "params": [],
-    "response_keys": [
-      "domain_reports"
-    ]
-  },
-  "/seismic/ai/risk_narrative": {
-    "method": "GET",
-    "path": "/seismic/ai/risk_narrative",
-    "function": "seismic_ai_risk_narrative",
-    "params": [],
-    "response_keys": [
-      "narrative",
-      "persona",
-      "model",
-      "events_7d",
-      "events_24h",
-      "active_volcanoes",
-      "generated_utc",
-      "status",
-      "narrative",
-      "persona",
-      "model",
-      "events_7d",
-      "events_24h",
-      "active_volcanoes",
-      "generated_utc",
-      "status"
-    ]
-  },
-  "/space/forecast": {
-    "method": "GET",
-    "path": "/space/forecast",
-    "function": "space_forecast",
-    "params": [],
-    "response_keys": [
-      "timeline",
-      "hourly_kp",
-      "daily_scales",
-      "forecast_text",
-      "summary",
-      "failed_sources",
-      "timeline",
-      "hourly_kp",
-      "daily_scales",
-      "forecast_text",
-      "summary",
-      "failed_sources"
-    ]
-  },
-  "/space/impacts": {
-    "method": "GET",
-    "path": "/space/impacts",
-    "function": "space_impacts",
-    "params": [],
-    "response_keys": [
-      "kp_index",
-      "g_scale",
-      "r_scale",
-      "s_scale",
-      "impacts",
-      "summary",
-      "kp_index",
-      "g_scale",
-      "r_scale",
-      "s_scale",
-      "impacts",
-      "summary",
-      "failed_sources"
-    ]
-  },
-  "/space/solar_image": {
-    "method": "GET",
-    "path": "/space/solar_image",
-    "function": "space_solar_image",
-    "params": [
-      {
-        "name": "channel",
-        "type": "str",
-        "required": false
+    },
+    {
+      "method": "GET",
+      "path": "/api/weather_and_planetary_intelligence/seismic/feed",
+      "view": "Seismic",
+      "upstream_api": "https://earthquake.usgs.gov/earthquakes/feed/v1.0/summary/2.5_week.geojson",
+      "query_params": {},
+      "response_schema": {
+        "earthquakes": "list[{lat: float, lon: float, magnitude: float, depth_km: float, place: str, time_str: str_utc, magnitude_type: str, id: str, nearest_city: str, distance_km: float, depth_tier: str}]",
+        "count": "int",
+        "count_24h": "int",
+        "count_m25_45": "int",
+        "count_m45_60": "int",
+        "count_m60_plus": "int",
+        "most_significant": "{place: str, magnitude: float, depth_km: float, time_str: str_utc, lat: float, lon: float}",
+        "persona_analysis": "str",
+        "status": "str",
+        "message": "str"
       }
-    ],
-    "response_keys": [
-      "image_url",
-      "channel",
-      "label",
-      "source",
-      "failed_sources",
-      "image_url",
-      "channel",
-      "label",
-      "source",
-      "failed_sources"
-    ]
-  },
-  "/space/ai/explain": {
-    "method": "POST",
-    "path": "/space/ai/explain",
-    "function": "space_ai_explain",
-    "params": [],
-    "response_keys": [
-      "analysis",
-      "persona",
-      "kp_index",
-      "aurora_oval_lat",
-      "generated_at",
-      "failed_sources",
-      "analysis",
-      "persona",
-      "kp_index",
-      "aurora_oval_lat",
-      "generated_at",
-      "failed_sources"
-    ]
-  },
-  "/astronomy/stars": {
-    "method": "GET",
-    "path": "/astronomy/stars",
-    "function": "astronomy_stars",
-    "params": [
-      {
-        "name": "limit",
-        "type": "int",
-        "required": false
+    },
+    {
+      "method": "GET",
+      "path": "/api/weather_and_planetary_intelligence/seismic/volcanoes",
+      "view": "Seismic",
+      "upstream_api": "https://volcanoes.usgs.gov/vsc/api/volcanoApi/volcanoes",
+      "query_params": {},
+      "response_schema": {
+        "volcanoes": "list[{name: str, lat: float, lon: float, alert_level: str, color_code: str, region: str, last_eruption: str, activity_description: str, ash_cloud: str}]",
+        "active_count": "int",
+        "warning_count": "int",
+        "watch_count": "int",
+        "advisory_count": "int",
+        "status": "str",
+        "message": "str"
       }
-    ],
-    "response_keys": [
-      "stars",
-      "count",
-      "source",
-      "status",
-      "stars",
-      "count",
-      "source",
-      "status"
-    ]
-  },
-  "/astronomy/skyview": {
-    "method": "GET",
-    "path": "/astronomy/skyview",
-    "function": "astronomy_skyview",
-    "params": [
-      {
-        "name": "ra",
-        "type": "float",
-        "required": false
-      },
-      {
-        "name": "dec",
-        "type": "float",
-        "required": false
-      },
-      {
-        "name": "fov",
-        "type": "float",
-        "required": false
-      },
-      {
-        "name": "survey",
-        "type": "str",
-        "required": false
+    },
+    {
+      "method": "GET",
+      "path": "/api/weather_and_planetary_intelligence/seismic/swarms",
+      "view": "Seismic",
+      "upstream_api": "https://earthquake.usgs.gov/earthquakes/feed/v1.0/summary/2.5_week.geojson",
+      "query_params": {},
+      "response_schema": {
+        "swarms": "list[{region: str, lat: float, lon: float, event_count: int, window_hours: int, max_magnitude: float, migration_km_per_day: float, b_value: float, anomaly_score: float}]",
+        "swarm_count": "int",
+        "historical_baseline_count": "int",
+        "deviation_pct": "float",
+        "risk_level": "str",
+        "persona_analysis": "str",
+        "status": "str",
+        "message": "str"
       }
-    ],
-    "response_keys": [
-      "image_url",
-      "ra",
-      "dec",
-      "fov",
-      "survey",
-      "status",
-      "message",
-      "image_url",
-      "ra",
-      "dec",
-      "fov",
-      "survey",
-      "status",
-      "message"
-    ]
-  },
-  "/astronomy/planets": {
-    "method": "GET",
-    "path": "/astronomy/planets",
-    "function": "astronomy_planets",
-    "params": [
-      {
-        "name": "lat",
-        "type": "float",
-        "required": false
+    },
+    {
+      "method": "GET",
+      "path": "/api/weather_and_planetary_intelligence/precursor/analysis",
+      "view": "Seismic",
+      "upstream_api": "https://earthquake.usgs.gov/earthquakes/feed/v1.0/summary/2.5_week.geojson",
+      "query_params": {
+        "force": "bool"
       },
-      {
-        "name": "lon",
-        "type": "float",
-        "required": false
+      "response_schema": {
+        "domain_reports": "dict[str, str]",
+        "synthesis": "str",
+        "convergence_score": "float",
+        "convergence_count": "int",
+        "anomalies": "list[str]",
+        "watch_zones": "list[{region: str, lat_min: float, lat_max: float, lon_min: float, lon_max: float, risk_score: float}]",
+        "risk_score": "float",
+        "outlook_72h": "str",
+        "confidence": "str",
+        "comparison_points": "list[{model: str, temp: float}]",
+        "timestamp": "str_iso_utc",
+        "cache_age_seconds": "int",
+        "status": "str",
+        "message": "str"
       }
-    ],
-    "response_keys": [
-      "planets",
-      "moon",
-      "timestamp",
-      "status",
-      "planets",
-      "moon",
-      "phase",
-      "illumination_pct",
-      "age_days"
-    ]
-  },
-  "/astronomy/exoplanets": {
-    "method": "GET",
-    "path": "/astronomy/exoplanets",
-    "function": "astronomy_exoplanets",
-    "params": [
-      {
-        "name": "limit",
-        "type": "int",
-        "required": false
+    },
+    {
+      "method": "POST",
+      "path": "/api/weather_and_planetary_intelligence/seismic/risk",
+      "view": "Seismic",
+      "upstream_api": "/api/chat/chat",
+      "query_params": {
+        "model": "str"
       },
-      {
-        "name": "max_distance_ly",
-        "type": "float",
-        "required": false
-      },
-      {
-        "name": "max_radius",
-        "type": "float",
-        "required": false
+      "response_schema": {
+        "risk_narrative": "str",
+        "risk_score": "float",
+        "outlook_72h": "str",
+        "model_used": "str",
+        "generated_at": "str_iso_utc",
+        "status": "str",
+        "message": "str"
       }
-    ],
-    "response_keys": [
-      "items",
-      "count",
-      "status",
-      "items",
-      "count",
-      "status"
-    ]
-  },
-  "/astronomy/iss": {
-    "method": "GET",
-    "path": "/astronomy/iss",
-    "function": "astronomy_iss",
-    "params": [],
-    "response_keys": [
-      "lat",
-      "lon",
-      "altitude_km",
-      "altitude_mi",
-      "speed_kmh",
-      "speed_mph",
-      "visibility",
-      "time_str",
-      "crew",
-      "crew_count",
-      "status",
-      "lat",
-      "lon",
-      "altitude_km",
-      "altitude_mi",
-      "speed_kmh",
-      "speed_mph",
-      "visibility",
-      "time_str",
-      "crew",
-      "crew_count",
-      "status"
-    ]
-  },
-  "/astronomy/tonight": {
-    "method": "GET",
-    "path": "/astronomy/tonight",
-    "function": "astronomy_tonight",
-    "params": [
-      {
-        "name": "lat",
-        "type": "float",
-        "required": false
-      },
-      {
-        "name": "lon",
-        "type": "float",
-        "required": false
+    },
+    {
+      "method": "GET",
+      "path": "/api/weather_and_planetary_intelligence/space/current",
+      "view": "SpaceWeather",
+      "upstream_api": "https://services.swpc.noaa.gov/products/solar-wind/plasma-7-day.json",
+      "query_params": {},
+      "response_schema": {
+        "kp_index": "float",
+        "kp_label": "str",
+        "severity": "str",
+        "severity_color": "str",
+        "solar_wind_speed": "float",
+        "solar_wind_density": "float",
+        "solar_wind_temperature": "float",
+        "imf_bt": "float",
+        "imf_bz": "float",
+        "imf_direction_label": "str",
+        "aurora_oval_lat": "float",
+        "aurora_activity_level": "str",
+        "aurora_visibility_pct": "float_0_to_100",
+        "solar_flares_24h": "{X: int, M: int, C: int}",
+        "radio_flux_sfu": "float",
+        "sunspot_number": "int",
+        "cme_count_7d": "int",
+        "cme_latest_speed": "float",
+        "data_quality": "str",
+        "persona_analysis": "str",
+        "status": "str",
+        "message": "str"
       }
-    ],
-    "response_keys": [
-      "summary",
-      "moon",
-      "phase",
-      "illumination_pct",
-      "age_days",
-      "summary",
-      "moon",
-      "phase",
-      "illumination_pct",
-      "age_days"
-    ]
-  },
-  "/astronomy/ai/tonight_briefing": {
-    "method": "GET",
-    "path": "/astronomy/ai/tonight_briefing",
-    "function": "astronomy_ai_tonight",
-    "params": [
-      {
-        "name": "lat",
-        "type": "float",
-        "required": false
-      },
-      {
-        "name": "lon",
-        "type": "float",
-        "required": false
+    },
+    {
+      "method": "GET",
+      "path": "/api/weather_and_planetary_intelligence/space/flares",
+      "view": "SpaceWeather",
+      "upstream_api": "https://services.swpc.noaa.gov/json/goes/primary/xrays-1-day.json",
+      "query_params": {},
+      "response_schema": {
+        "flares": "list[{class: str, time_str: str_utc, flux: float, satellite: str}]",
+        "count_x": "int",
+        "count_m": "int",
+        "count_c": "int",
+        "latest_class": "str",
+        "status": "str",
+        "message": "str"
       }
-    ],
-    "response_keys": [
-      "briefing",
-      "best_window",
-      "briefing",
-      "best_window",
-      "moon_phase",
-      "visible_planets",
-      "timestamp",
-      "status"
-    ]
-  },
-  "/hazards/storms": {
-    "method": "GET",
-    "path": "/hazards/storms",
-    "function": "hazards_storms",
-    "params": [],
-    "response_keys": [
-      "count",
-      "storms",
-      "failed_sources",
-      "count",
-      "storms",
-      "failed_sources",
-      "status"
-    ]
-  },
-  "/hazards/drought": {
-    "method": "GET",
-    "path": "/hazards/drought",
-    "function": "hazards_drought",
-    "params": [],
-    "response_keys": [
-      "region",
-      "lat",
-      "lon",
-      "precip_30d_mm",
-      "avg_high_c",
-      "deficit_mm",
-      "severity_pct",
-      "category",
-      "level",
-      "regions",
-      "affected_count",
-      "failed_sources",
-      "regions",
-      "affected_count",
-      "failed_sources",
-      "status"
-    ]
-  },
-  "/hazards/lightning": {
-    "method": "GET",
-    "path": "/hazards/lightning",
-    "function": "hazards_lightning",
-    "params": [],
-    "response_keys": [
-      "lat",
-      "lon",
-      "strikes_per_hr",
-      "density",
-      "condition",
-      "city",
-      "cloud_cover_pct",
-      "intensity",
-      "cells",
-      "total_strikes",
-      "tile_layer",
-      "owm_api_key",
-      "failed_sources",
-      "cells",
-      "total_strikes",
-      "tile_layer",
-      "owm_api_key",
-      "failed_sources",
-      "status"
-    ]
-  },
-  "/hazards/precursor/monitor": {
-    "method": "GET",
-    "path": "/hazards/precursor/monitor",
-    "function": "hazards_precursor_monitor",
-    "params": [],
-    "response_keys": [
-      "speed",
-      "density",
-      "status",
-      "timestamp",
-      "summary",
-      "risk_level",
-      "composite_confidence",
-      "convergence_count",
-      "pattern_count",
-      "earthquake_count",
-      "flood_count",
-      "volcano_alert_count",
-      "kp_index",
-      "solar_wind_speed",
-      "patterns",
-      "alerts",
-      "earthquakes",
-      "floods",
-      "volcanoes",
-      "failed_sources",
-      "status",
-      "timestamp",
-      "summary",
-      "risk_level",
-      "composite_confidence",
-      "convergence_count",
-      "pattern_count",
-      "earthquake_count",
-      "flood_count",
-      "volcano_alert_count",
-      "kp_index",
-      "solar_wind_speed",
-      "patterns",
-      "alerts",
-      "earthquakes",
-      "floods",
-      "volcanoes",
-      "failed_sources"
-    ]
-  },
-  "/hazards/precursor/test": {
-    "method": "GET",
-    "path": "/hazards/precursor/test",
-    "function": "hazards_precursor_test",
-    "params": [
-      {
-        "name": "lat",
-        "type": "float",
-        "required": false
+    },
+    {
+      "method": "GET",
+      "path": "/api/weather_and_planetary_intelligence/space/cme",
+      "view": "SpaceWeather",
+      "upstream_api": "https://kauai.ccmc.gsfc.nasa.gov/DONKI/WS/get/CME",
+      "query_params": {
+        "startDate": "str",
+        "endDate": "str"
       },
-      {
-        "name": "lon",
-        "type": "float",
-        "required": false
-      },
-      {
-        "name": "radius_deg",
-        "type": "float",
-        "required": false
+      "response_schema": {
+        "cmes": "list[{start_time: str_utc, speed_km_s: float, half_angle: float, earth_directed: bool, predicted_arrival: str_utc, note: str}]",
+        "count": "int",
+        "earth_directed_count": "int",
+        "next_arrival": "str_utc",
+        "status": "str",
+        "message": "str"
       }
-    ],
-    "response_keys": [
-      "status",
-      "tested_at",
-      "lat",
-      "lon",
-      "radius_deg",
-      "verdict",
-      "matched",
-      "confidence",
-      "note",
-      "regional_count",
-      "recent_count",
-      "shallow_count",
-      "pressure_range_hpa",
-      "max_precip_chance",
-      "swarm_match",
-      "pressure_match",
-      "events",
-      "failed_sources",
-      "status",
-      "tested_at",
-      "lat",
-      "lon",
-      "radius_deg",
-      "verdict",
-      "matched",
-      "confidence",
-      "note",
-      "regional_count",
-      "recent_count",
-      "shallow_count",
-      "pressure_range_hpa",
-      "max_precip_chance",
-      "swarm_match",
-      "pressure_match",
-      "events",
-      "failed_sources"
-    ]
-  },
-  "/hazards/ai/risk_narrative": {
-    "method": "POST",
-    "path": "/hazards/ai/risk_narrative",
-    "function": "hazards_ai_risk_narrative",
-    "params": [
-      {
-        "name": "payload",
-        "type": "dict",
-        "required": false
+    },
+    {
+      "method": "GET",
+      "path": "/api/weather_and_planetary_intelligence/space/forecast",
+      "view": "SpaceWeather",
+      "upstream_api": "https://services.swpc.noaa.gov/products/noaa-planetary-k-index-forecast.json",
+      "query_params": {},
+      "response_schema": {
+        "hourly_kp": "list[{time_str: str_utc, kp: float, label: str}]",
+        "hours": "int",
+        "peak_kp": "float",
+        "peak_time": "str_utc",
+        "radio_blackout_pct": "float_0_to_100",
+        "satellite_drag_enhancement": "str",
+        "cme_arrivals": "list[{time_str: str_utc, expected_kp: float}]",
+        "status": "str",
+        "message": "str"
       }
-    ],
-    "response_keys": [
-      "status",
-      "region",
-      "lat",
-      "lon",
-      "generated_at",
-      "narrative",
-      "domain_reports",
-      "Dr. Lena Vance",
-      "Dr. Aeris Caldwell",
-      "status",
-      "region",
-      "lat",
-      "lon",
-      "generated_at",
-      "narrative",
-      "domain_reports"
-    ]
-  },
-  "/ailab/models": {
-    "method": "GET",
-    "path": "/ailab/models",
-    "function": "ailab_models",
-    "params": [
-      {
-        "name": "lat",
-        "type": "float",
-        "required": false
-      },
-      {
-        "name": "lon",
-        "type": "float",
-        "required": false
+    },
+    {
+      "method": "GET",
+      "path": "/api/weather_and_planetary_intelligence/space/impacts",
+      "view": "SpaceWeather",
+      "upstream_api": "https://services.swpc.noaa.gov/products/noaa-planetary-k-index.json",
+      "query_params": {},
+      "response_schema": {
+        "power_grid_risk": "str",
+        "power_grid_detail": "str",
+        "gps_accuracy_impact": "str",
+        "gps_detail": "str",
+        "radio_comm_impact": "str",
+        "radio_detail": "str",
+        "satellite_ops_impact": "str",
+        "satellite_detail": "str",
+        "overall_severity": "str",
+        "persona_analysis": "str",
+        "status": "str",
+        "message": "str"
       }
-    ],
-    "response_keys": [
-      "comparison_points",
-      "model_names",
-      "confidence_score",
-      "status",
-      "comparison_points",
-      "model_names",
-      "confidence_score",
-      "status",
-      "comparison_points",
-      "model_names",
-      "confidence_score",
-      "status"
-    ]
-  },
-  "/ailab/ai/model_trust": {
-    "method": "POST",
-    "path": "/ailab/ai/model_trust",
-    "function": "ailab_model_trust",
-    "params": [
-      {
-        "name": "lat",
-        "type": "float",
-        "required": false
+    },
+    {
+      "method": "GET",
+      "path": "/api/weather_and_planetary_intelligence/space/solar_image",
+      "view": "SpaceWeather",
+      "upstream_api": "https://sdo.gsfc.nasa.gov/assets/img/latest/latest_1024_0193.jpg",
+      "query_params": {
+        "channel": "str"
       },
-      {
-        "name": "lon",
-        "type": "float",
-        "required": false
+      "response_schema": {
+        "image_url": "str_base64_data_url",
+        "channel": "str",
+        "captured_at": "str_utc",
+        "source": "str",
+        "status": "str",
+        "message": "str"
       }
-    ],
-    "response_keys": [
-      "analysis",
-      "confidence_score",
-      "status",
-      "analysis",
-      "confidence_score",
-      "status"
-    ]
-  },
-  "/ailab/ai/scenario": {
-    "method": "POST",
-    "path": "/ailab/ai/scenario",
-    "function": "ailab_scenario",
-    "params": [
-      {
-        "name": "lat",
-        "type": "float",
-        "required": false
+    },
+    {
+      "method": "POST",
+      "path": "/api/weather_and_planetary_intelligence/space/explain",
+      "view": "SpaceWeather",
+      "upstream_api": "/api/chat/chat",
+      "query_params": {
+        "model": "str"
       },
-      {
-        "name": "lon",
-        "type": "float",
-        "required": false
-      },
-      {
-        "name": "temp_offset",
-        "type": "float",
-        "required": false
-      },
-      {
-        "name": "moisture_offset",
-        "type": "float",
-        "required": false
-      },
-      {
-        "name": "shear_offset",
-        "type": "float",
-        "required": false
+      "response_schema": {
+        "narrative": "str",
+        "earth_impacts": "str",
+        "model_used": "str",
+        "generated_at": "str_iso_utc",
+        "status": "str",
+        "message": "str"
       }
-    ],
-    "response_keys": [
-      "analysis",
-      "baseline_hours",
-      "status",
-      "analysis",
-      "baseline_hours",
-      "status"
-    ]
-  }
+    },
+    {
+      "method": "GET",
+      "path": "/api/weather_and_planetary_intelligence/astronomy/stars",
+      "view": "SkyMap",
+      "upstream_api": "https://gea.esac.esa.int/tap-server/tap/sync",
+      "query_params": {
+        "limit": "int",
+        "mag_limit": "float"
+      },
+      "response_schema": {
+        "stars": "list[{ra: float, dec: float, mag: float, color_index: float}]",
+        "count": "int",
+        "catalog": "str",
+        "status": "str",
+        "message": "str"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/weather_and_planetary_intelligence/astronomy/skyview",
+      "view": "SkyMap",
+      "upstream_api": "https://skyview.gsfc.nasa.gov/current/cgi/runquery.pl",
+      "query_params": {
+        "ra": "float",
+        "dec": "float",
+        "fov": "float",
+        "survey": "str"
+      },
+      "response_schema": {
+        "image_url": "str_base64_data_url",
+        "survey": "str",
+        "ra": "float",
+        "dec": "float",
+        "fov": "float",
+        "source_attempted": "str",
+        "fallback_reason": "str",
+        "status": "str",
+        "message": "str"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/weather_and_planetary_intelligence/astronomy/planets",
+      "view": "SkyMap",
+      "upstream_api": "https://ssd.jpl.nasa.gov/api/horizons.api",
+      "query_params": {
+        "lat": "float",
+        "lon": "float"
+      },
+      "response_schema": {
+        "planets": "list[{name: str, ra: float, dec: float, magnitude: float, symbol: str, distance_au: float, distance_km: float, rise_time: str_HH_MM_AM, set_time: str_HH_MM_AM, visible_tonight: bool, best_viewing: str, constellation: str}]",
+        "count": "int",
+        "lst_degrees": "float",
+        "persona_analysis": "str",
+        "status": "str",
+        "message": "str"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/weather_and_planetary_intelligence/astronomy/tonight",
+      "view": "SkyMap",
+      "upstream_api": "https://ssd.jpl.nasa.gov/api/horizons.api",
+      "query_params": {
+        "lat": "float",
+        "lon": "float"
+      },
+      "response_schema": {
+        "visible_planets": "list[{name: str, best_time: str_HH_MM_AM, direction: str, magnitude: float}]",
+        "moon_phase": "float",
+        "moon_phase_label": "str",
+        "moonrise": "str_HH_MM_AM",
+        "moonset": "str_HH_MM_AM",
+        "meteor_showers": "list[{name: str, peak_date: str, rate_per_hour: int, radiant: str, active: bool}]",
+        "conjunctions": "list[{bodies: str, date: str, separation_deg: float}]",
+        "oppositions": "list[{body: str, date: str}]",
+        "iss_passes": "list[{start_time: str_HH_MM_AM, duration_s: int, max_elevation_deg: float, direction: str, magnitude: float}]",
+        "deep_sky_objects": "list[{name: str, type: str, ra: float, dec: float, mag: float}]",
+        "summary": "str",
+        "status": "str",
+        "message": "str"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/weather_and_planetary_intelligence/astronomy/constellations",
+      "view": "SkyMap",
+      "upstream_api": "https://gea.esac.esa.int/tap-server/tap/sync",
+      "query_params": {},
+      "response_schema": {
+        "constellations": "list[{name: str, stars: list[{name: str, ra: float, dec: float, mag: float}], lines: list[{from_ra: float, from_dec: float, to_ra: float, to_dec: float}]}]",
+        "count": "int",
+        "status": "str",
+        "message": "str"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/weather_and_planetary_intelligence/astronomy/iss",
+      "view": "SkyMap",
+      "upstream_api": "http://api.open-notify.org/iss-now.json",
+      "query_params": {
+        "lat": "float",
+        "lon": "float"
+      },
+      "response_schema": {
+        "lat": "float",
+        "lon": "float",
+        "altitude_km": "float",
+        "velocity_kmh": "float",
+        "timestamp": "int_unix_s",
+        "ground_track": "list[{lat: float, lon: float, time: int_unix_s}]",
+        "next_pass": "str_HH_MM_AM",
+        "crew": "list[{name: str, craft: str}]",
+        "crew_count": "int",
+        "status": "str",
+        "message": "str"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/weather_and_planetary_intelligence/astronomy/exoplanets",
+      "view": "SkyMap",
+      "upstream_api": "https://exoplanetarchive.ipac.caltech.edu/TAP/sync",
+      "query_params": {
+        "limit": "int",
+        "min_radius": "float",
+        "max_radius": "float",
+        "max_distance": "float",
+        "habitable": "bool"
+      },
+      "response_schema": {
+        "exoplanets": "list[{name: str, host_star: str, year_discovered: int, radius_earth: float, mass_earth: float, orbital_period_days: float, distance_ly: float, equilibrium_temp_k: float, habitable_zone: bool, discovered_by: str, description: str}]",
+        "count": "int",
+        "status": "str",
+        "message": "str"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/weather_and_planetary_intelligence/astronomy/explain",
+      "view": "SkyMap",
+      "upstream_api": "/api/chat/chat",
+      "query_params": {
+        "lat": "float",
+        "lon": "float",
+        "model": "str"
+      },
+      "response_schema": {
+        "recommendations": "str",
+        "highlight_objects": "list[str]",
+        "model_used": "str",
+        "generated_at": "str_iso_utc",
+        "status": "str",
+        "message": "str"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/weather_and_planetary_intelligence/hazards/summary",
+      "view": "Hazards",
+      "upstream_api": "https://earthquake.usgs.gov/earthquakes/feed/v1.0/summary/2.5_week.geojson",
+      "query_params": {},
+      "response_schema": {
+        "earthquakes": "list[{lat: float, lon: float, magnitude: float, depth_km: float, place: str, time_str: str_utc}]",
+        "earthquake_count": "int",
+        "earthquake_window_label": "str",
+        "wildfires": "list[{lat: float, lon: float, frp: float, brightness: float, acq_date: str, confidence: str, nearest_community: str, containment_pct: float_0_to_100, threat_level: str}]",
+        "wildfire_count": "int",
+        "storms": "list[{lat: float, lon: float, name: str, category: str, intensity_kt: float, basin: str, movement: str, track: list[{lat: float, lon: float, time_str: str}], timing: str}]",
+        "storm_count": "int",
+        "floods": "list[{lat: float, lon: float, name: str, severity: str, date: str, affected_region: str, timing: str}]",
+        "flood_count": "int",
+        "volcanoes": "list[{lat: float, lon: float, name: str, alert_level: str, color_code: str}]",
+        "volcano_count": "int",
+        "tsunamis": "list[{lat: float, lon: float, event: str, severity: str, issued: str_utc}]",
+        "tsunami_count": "int",
+        "total_threats": "int",
+        "highest_severity_event": "str",
+        "owm_api_key": "str",
+        "status": "str",
+        "message": "str"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/weather_and_planetary_intelligence/hazards/storms",
+      "view": "Hazards",
+      "upstream_api": "https://www.nhc.noaa.gov/CurrentStorms.json",
+      "query_params": {},
+      "response_schema": {
+        "storms": "list[{name: str, category: str, lat: float, lon: float, intensity_kt: float, pressure_mb: float, movement: str, basin: str, forecast_track: list[{lat: float, lon: float, time_str: str, category: str}], impact_zone: str}]",
+        "count": "int",
+        "sources": "list[str]",
+        "status": "str",
+        "message": "str"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/weather_and_planetary_intelligence/hazards/floods",
+      "view": "Hazards",
+      "upstream_api": "https://www.gdacs.org/xml/rss.xml",
+      "query_params": {},
+      "response_schema": {
+        "floods": "list[{lat: float, lon: float, name: str, severity: str, date: str, affected_region: str, population_exposed: int, timing: str}]",
+        "flood_count": "int",
+        "status": "str",
+        "message": "str"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/weather_and_planetary_intelligence/hazards/drought",
+      "view": "Hazards",
+      "upstream_api": "https://api.open-meteo.com/v1/forecast",
+      "query_params": {
+        "lat": "float",
+        "lon": "float"
+      },
+      "response_schema": {
+        "regions": "list[{region: str, lat: float, lon: float, drought_level: str, soil_moisture_m3m3: float, precip_deficit_pct: float_0_to_100, duration_weeks: int, description: str}]",
+        "count": "int",
+        "status": "str",
+        "message": "str"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/weather_and_planetary_intelligence/hazards/lightning",
+      "view": "Hazards",
+      "upstream_api": "https://api.open-meteo.com/v1/forecast",
+      "query_params": {
+        "lat": "float",
+        "lon": "float"
+      },
+      "response_schema": {
+        "strikes": "list[{lat: float, lon: float, intensity: float, time_str: str_utc, cape_jkg: float}]",
+        "count": "int",
+        "density_cells": "list[{lat: float, lon: float, strikes_per_hour: float}]",
+        "status": "str",
+        "message": "str"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/weather_and_planetary_intelligence/hazards/precursors",
+      "view": "Hazards",
+      "upstream_api": "https://earthquake.usgs.gov/earthquakes/feed/v1.0/summary/2.5_week.geojson",
+      "query_params": {},
+      "response_schema": {
+        "alerts": "list[{pattern_name: str, domains: list[str], confidence_pct: float_0_to_100, region: str, lat: float, lon: float, detected_at: str_iso_utc, raw_metric: float, threshold: float, source: str, explanation: str, historical_match: str, historical_date: str, retest_status: str}]",
+        "alert_count": "int",
+        "monitoring_active": "bool",
+        "last_scan": "str_iso_utc",
+        "status": "str",
+        "message": "str"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/weather_and_planetary_intelligence/hazards/risk",
+      "view": "Hazards",
+      "upstream_api": "/api/chat/chat",
+      "query_params": {
+        "lat": "float",
+        "lon": "float",
+        "region": "str",
+        "model": "str"
+      },
+      "response_schema": {
+        "risk_narrative": "str",
+        "risk_score": "float",
+        "outlook_7d": "str",
+        "top_threats": "list[str]",
+        "model_used": "str",
+        "generated_at": "str_iso_utc",
+        "status": "str",
+        "message": "str"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/weather_and_planetary_intelligence/ailab/models",
+      "view": "AiLab",
+      "upstream_api": "https://api.open-meteo.com/v1/forecast",
+      "query_params": {
+        "lat": "float",
+        "lon": "float"
+      },
+      "response_schema": {
+        "comparison_points": "list[{hour_label: str_HH_MM_AM, gfs_temp: float, ecmwf_temp: float, icon_temp: float, gefs_temp: float, hrrr_temp: float, gfs_precip: float_0_to_100, ecmwf_precip: float_0_to_100, icon_precip: float_0_to_100, gefs_precip: float_0_to_100, spread: float, agreement: str}]",
+        "location": "str",
+        "models_used": "list[str]",
+        "temp_spread_avg": "float",
+        "precip_spread_avg": "float",
+        "confidence_score": "float_0_to_100",
+        "agreement_pct": "float_0_to_100",
+        "status": "str",
+        "message": "str"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/weather_and_planetary_intelligence/ailab/scenario",
+      "view": "AiLab",
+      "upstream_api": "https://api.open-meteo.com/v1/forecast",
+      "query_params": {
+        "lat": "float",
+        "lon": "float",
+        "temp_offset": "float",
+        "moisture_offset": "float",
+        "wind_shear": "float",
+        "hours": "int"
+      },
+      "response_schema": {
+        "scenario_points": "list[{hour_label: str_HH_MM_AM, gfs_baseline: float, ecmwf_baseline: float, gfs_scenario: float, ecmwf_scenario: float, severe_risk_pct: float_0_to_100, precip_scenario: float_0_to_100}]",
+        "divergence_max": "float",
+        "development_narrative": "str",
+        "parameters": "{temp_offset: float, moisture_offset: float, wind_shear: float}",
+        "status": "str",
+        "message": "str"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/weather_and_planetary_intelligence/ailab/patterns",
+      "view": "AiLab",
+      "upstream_api": "https://earthquake.usgs.gov/earthquakes/feed/v1.0/summary/2.5_week.geojson",
+      "query_params": {},
+      "response_schema": {
+        "patterns": "list[{name: str, domains: list[str], description: str, correlation_strength: float, confidence_pct: float_0_to_100, historical_validation: str, historical_events: int, lag_hours: float}]",
+        "count": "int",
+        "domain_signals": "dict[str, str]",
+        "status": "str",
+        "message": "str"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/weather_and_planetary_intelligence/ailab/recommend",
+      "view": "AiLab",
+      "upstream_api": "/api/chat/chat",
+      "query_params": {
+        "lat": "float",
+        "lon": "float",
+        "model": "str"
+      },
+      "response_schema": {
+        "recommended_model": "str",
+        "reasoning": "str",
+        "confidence_pct": "float_0_to_100",
+        "model_ranking": "list[{model: str, score: float, rationale: str}]",
+        "model_used": "str",
+        "generated_at": "str_iso_utc",
+        "status": "str",
+        "message": "str"
+      }
+    }
+  ],
+  "env_vars": [
+    "WEATHER_API_KEY",
+    "AIRNOW_API_KEY",
+    "NASA_API_KEY",
+    "OPEN_WEATHER_MAP_KEY",
+    "NASA_FIRMS_KEY",
+    "OWM_ONECALL_URL",
+    "OWM_TIMEMACHINE_URL",
+    "OWM_DAY_SUMMARY_URL",
+    "OWM_OVERVIEW_URL",
+    "OWM_GEOCODE_URL",
+    "OPEN_METEO_SUITE_URL",
+    "OPEN_METEO_MARINE_URL",
+    "RAINVIEWER_URL",
+    "USGS_EARTHQUAKES_URL",
+    "USGS_VOLCANOES_URL",
+    "NOAA_SWPC_URL",
+    "NASA_DONKI_URL",
+    "NASA_SDO_IMAGE_URL",
+    "NASA_SKYVIEW_URL",
+    "ESA_GAIA_TAP_URL",
+    "NASA_EXOPLANET_ARCHIVE_URL",
+    "JPL_HORIZONS_URL",
+    "HYCOM_URL",
+    "WAVEWATCH_III_URL",
+    "NHC_CURRENT_STORMS_URL",
+    "GDACS_RSS_URL",
+    "JTWC_RSS_URL",
+    "ISS_NOW_URL",
+    "ISS_CREW_URL",
+    "IP_GEOLOCATION_URL",
+    "PLATFORM_CHAT_ENDPOINT",
+    "QWEN_7B_MODEL",
+    "QWEN_14B_MODEL",
+    "PRECURSOR_CACHE_TTL_SECONDS",
+    "HTTPX_DEFAULT_TIMEOUT",
+    "ASTRONOMY_HTTPX_TIMEOUT"
+  ],
+  "css_classes": [
+    "wpi-app-shell",
+    "wpi-sidebar",
+    "wpi-nav-item",
+    "wpi-nav-item-active",
+    "wpi-alert-badge",
+    "wpi-page-scroll",
+    "wpi-hero",
+    "wpi-hero-temp",
+    "wpi-hero-meta",
+    "wpi-sun-progress",
+    "wpi-moon-chip",
+    "wpi-details-grid",
+    "wpi-metric-card",
+    "wpi-metric-label",
+    "wpi-metric-value",
+    "wpi-metric-context",
+    "wpi-compass",
+    "wpi-compass-needle",
+    "wpi-trend-arrow",
+    "wpi-radar-shell",
+    "wpi-radar-scrubber",
+    "wpi-radar-controls",
+    "wpi-layer-toggle",
+    "wpi-layer-toggle-active",
+    "wpi-map-legend",
+    "wpi-map-container",
+    "wpi-hourly-strip",
+    "wpi-hour-card",
+    "wpi-daily-list",
+    "wpi-day-card",
+    "wpi-day-card-expanded",
+    "wpi-daynight-split",
+    "wpi-day-panel",
+    "wpi-night-panel",
+    "wpi-alert-banner",
+    "wpi-alert-critical",
+    "wpi-alert-warning",
+    "wpi-info-panel",
+    "wpi-info-panel-open",
+    "wpi-live-feed",
+    "wpi-feed-row",
+    "wpi-depth-shallow",
+    "wpi-depth-intermediate",
+    "wpi-depth-deep",
+    "wpi-volcano-warning",
+    "wpi-kp-scale",
+    "wpi-kp-segment",
+    "wpi-aurora-legend",
+    "wpi-impact-timeline",
+    "wpi-impact-card",
+    "wpi-sensor-offline",
+    "wpi-starmap-canvas",
+    "wpi-starmap-toolbar",
+    "wpi-starmap-fallback",
+    "wpi-time-slider",
+    "wpi-planet-card",
+    "wpi-iss-inset",
+    "wpi-exoplanet-card",
+    "wpi-filter-bar",
+    "wpi-threat-summary",
+    "wpi-threat-card",
+    "wpi-anomaly-badge",
+    "wpi-drilldown-modal",
+    "wpi-model-chart",
+    "wpi-agreement-green",
+    "wpi-disagreement-red",
+    "wpi-confidence-meter",
+    "wpi-debate-grid",
+    "wpi-persona-card",
+    "wpi-synthesis-card",
+    "wpi-scenario-controls",
+    "wpi-topology-svg",
+    "wpi-topology-node",
+    "wpi-topology-core",
+    "wpi-signal-nominal",
+    "wpi-signal-elevated",
+    "wpi-signal-anomaly",
+    "wpi-ai-button",
+    "wpi-ai-panel",
+    "wpi-loading-skeleton",
+    "wpi-error-inline",
+    "wpi-retry-button",
+    "wpi-chat-bubble",
+    "wpi-chat-panel"
+  ],
+  "data_flow": [
+    {
+      "view": "Weather",
+      "calls_routes": [
+        "/api/weather_and_planetary_intelligence/weather/current",
+        "/api/weather_and_planetary_intelligence/weather/hourly",
+        "/api/weather_and_planetary_intelligence/weather/daily",
+        "/api/weather_and_planetary_intelligence/weather/radar",
+        "/api/weather_and_planetary_intelligence/weather/alerts",
+        "/api/weather_and_planetary_intelligence/weather/airquality",
+        "/api/weather_and_planetary_intelligence/weather/pollen",
+        "/api/weather_and_planetary_intelligence/weather/precip_outlook",
+        "/api/weather_and_planetary_intelligence/weather/geocode",
+        "/api/weather_and_planetary_intelligence/weather/explain"
+      ],
+      "displays_fields": [
+        "city",
+        "state",
+        "local_time",
+        "temp",
+        "feels_like",
+        "high",
+        "low",
+        "description",
+        "humidity",
+        "dew_point",
+        "wind_speed_mph",
+        "wind_gust_mph",
+        "wind_deg",
+        "wind_dir_label",
+        "pressure",
+        "pressure_trend",
+        "uvi",
+        "uv_risk_label",
+        "visibility",
+        "sunrise",
+        "sunset",
+        "day_progress_pct",
+        "moon_phase_label",
+        "aqi",
+        "aqi_category",
+        "aqi_recommendation",
+        "pollen_tree",
+        "pollen_grass",
+        "pollen_ragweed",
+        "pollen_risk_label",
+        "precip_chance",
+        "precip_today_in",
+        "confidence",
+        "model_count",
+        "spread",
+        "persona_analysis",
+        "items",
+        "days",
+        "day_temp",
+        "night_temp",
+        "day_description",
+        "night_description",
+        "past_frames",
+        "nowcast_frames",
+        "alerts",
+        "highest_severity",
+        "points",
+        "results",
+        "summary"
+      ]
+    },
+    {
+      "view": "GlobalMap",
+      "calls_routes": [
+        "/api/weather_and_planetary_intelligence/globalmap/layers",
+        "/api/weather_and_planetary_intelligence/globalmap/wind",
+        "/api/weather_and_planetary_intelligence/globalmap/earthsystems",
+        "/api/weather_and_planetary_intelligence/globalmap/event",
+        "/api/weather_and_planetary_intelligence/globalmap/explain",
+        "/api/weather_and_planetary_intelligence/weather/radar",
+        "/api/weather_and_planetary_intelligence/astronomy/iss"
+      ],
+      "displays_fields": [
+        "earthquakes",
+        "earthquake_count",
+        "wildfires",
+        "wildfire_count",
+        "storms",
+        "storm_count",
+        "floods",
+        "flood_count",
+        "volcanoes",
+        "volcano_count",
+        "current_vectors",
+        "aurora_oval_lat",
+        "iss",
+        "owm_api_key",
+        "available_layers",
+        "wind_vectors",
+        "soil_moisture_points",
+        "land_surface_temp_points",
+        "snow_cover_points",
+        "dust_regions",
+        "smoke_plumes",
+        "event_type",
+        "title",
+        "magnitude",
+        "depth_km",
+        "time_str",
+        "impact_assessment",
+        "nearest_city",
+        "distance_km",
+        "containment_pct",
+        "track",
+        "past_frames",
+        "nowcast_frames",
+        "narrative",
+        "significant_events"
+      ]
+    },
+    {
+      "view": "Oceanic",
+      "calls_routes": [
+        "/api/weather_and_planetary_intelligence/ocean/current",
+        "/api/weather_and_planetary_intelligence/ocean/tides",
+        "/api/weather_and_planetary_intelligence/ocean/climate",
+        "/api/weather_and_planetary_intelligence/ocean/briefing"
+      ],
+      "displays_fields": [
+        "region_name",
+        "sea_surface_temp",
+        "wave_height",
+        "wave_period",
+        "swell_height",
+        "swell_direction",
+        "swell_direction_label",
+        "current_speed",
+        "current_direction",
+        "current_direction_label",
+        "current_vectors",
+        "daily_forecast",
+        "marine_warnings",
+        "owm_api_key",
+        "persona_analysis",
+        "tides",
+        "enso_status",
+        "enso_index",
+        "enso_explanation",
+        "pdo_status",
+        "pdo_explanation",
+        "amo_status",
+        "amo_explanation",
+        "global_impacts",
+        "sst_anomaly_points",
+        "briefing",
+        "atmospheric_coupling"
+      ]
+    },
+    {
+      "view": "Seismic",
+      "calls_routes": [
+        "/api/weather_and_planetary_intelligence/seismic/feed",
+        "/api/weather_and_planetary_intelligence/seismic/volcanoes",
+        "/api/weather_and_planetary_intelligence/seismic/swarms",
+        "/api/weather_and_planetary_intelligence/precursor/analysis",
+        "/api/weather_and_planetary_intelligence/seismic/risk"
+      ],
+      "displays_fields": [
+        "earthquakes",
+        "count",
+        "count_24h",
+        "count_m25_45",
+        "count_m45_60",
+        "count_m60_plus",
+        "most_significant",
+        "depth_tier",
+        "time_str",
+        "nearest_city",
+        "distance_km",
+        "volcanoes",
+        "active_count",
+        "warning_count",
+        "watch_count",
+        "advisory_count",
+        "swarms",
+        "swarm_count",
+        "historical_baseline_count",
+        "deviation_pct",
+        "risk_level",
+        "domain_reports",
+        "synthesis",
+        "convergence_score",
+        "convergence_count",
+        "anomalies",
+        "watch_zones",
+        "risk_score",
+        "outlook_72h",
+        "confidence",
+        "timestamp",
+        "cache_age_seconds",
+        "persona_analysis",
+        "risk_narrative"
+      ]
+    },
+    {
+      "view": "SpaceWeather",
+      "calls_routes": [
+        "/api/weather_and_planetary_intelligence/space/current",
+        "/api/weather_and_planetary_intelligence/space/flares",
+        "/api/weather_and_planetary_intelligence/space/cme",
+        "/api/weather_and_planetary_intelligence/space/forecast",
+        "/api/weather_and_planetary_intelligence/space/impacts",
+        "/api/weather_and_planetary_intelligence/space/solar_image",
+        "/api/weather_and_planetary_intelligence/space/explain"
+      ],
+      "displays_fields": [
+        "kp_index",
+        "kp_label",
+        "severity",
+        "severity_color",
+        "solar_wind_speed",
+        "solar_wind_density",
+        "imf_bt",
+        "imf_bz",
+        "imf_direction_label",
+        "aurora_oval_lat",
+        "aurora_activity_level",
+        "aurora_visibility_pct",
+        "solar_flares_24h",
+        "radio_flux_sfu",
+        "sunspot_number",
+        "cme_count_7d",
+        "cme_latest_speed",
+        "data_quality",
+        "flares",
+        "count_x",
+        "count_m",
+        "count_c",
+        "cmes",
+        "earth_directed_count",
+        "next_arrival",
+        "hourly_kp",
+        "peak_kp",
+        "peak_time",
+        "radio_blackout_pct",
+        "satellite_drag_enhancement",
+        "cme_arrivals",
+        "power_grid_risk",
+        "power_grid_detail",
+        "gps_accuracy_impact",
+        "gps_detail",
+        "radio_comm_impact",
+        "radio_detail",
+        "satellite_ops_impact",
+        "satellite_detail",
+        "image_url",
+        "persona_analysis",
+        "narrative",
+        "earth_impacts"
+      ]
+    },
+    {
+      "view": "SkyMap",
+      "calls_routes": [
+        "/api/weather_and_planetary_intelligence/astronomy/stars",
+        "/api/weather_and_planetary_intelligence/astronomy/skyview",
+        "/api/weather_and_planetary_intelligence/astronomy/planets",
+        "/api/weather_and_planetary_intelligence/astronomy/tonight",
+        "/api/weather_and_planetary_intelligence/astronomy/constellations",
+        "/api/weather_and_planetary_intelligence/astronomy/iss",
+        "/api/weather_and_planetary_intelligence/astronomy/exoplanets",
+        "/api/weather_and_planetary_intelligence/astronomy/explain"
+      ],
+      "displays_fields": [
+        "stars",
+        "count",
+        "image_url",
+        "survey",
+        "fov",
+        "fallback_reason",
+        "planets",
+        "lst_degrees",
+        "visible_planets",
+        "moon_phase_label",
+        "moonrise",
+        "moonset",
+        "meteor_showers",
+        "conjunctions",
+        "oppositions",
+        "iss_passes",
+        "deep_sky_objects",
+        "summary",
+        "constellations",
+        "lat",
+        "lon",
+        "altitude_km",
+        "velocity_kmh",
+        "ground_track",
+        "next_pass",
+        "crew",
+        "crew_count",
+        "exoplanets",
+        "recommendations",
+        "highlight_objects",
+        "persona_analysis"
+      ]
+    },
+    {
+      "view": "Hazards",
+      "calls_routes": [
+        "/api/weather_and_planetary_intelligence/hazards/summary",
+        "/api/weather_and_planetary_intelligence/hazards/storms",
+        "/api/weather_and_planetary_intelligence/hazards/floods",
+        "/api/weather_and_planetary_intelligence/hazards/drought",
+        "/api/weather_and_planetary_intelligence/hazards/lightning",
+        "/api/weather_and_planetary_intelligence/hazards/precursors",
+        "/api/weather_and_planetary_intelligence/hazards/risk"
+      ],
+      "displays_fields": [
+        "earthquakes",
+        "earthquake_count",
+        "earthquake_window_label",
+        "wildfires",
+        "wildfire_count",
+        "storms",
+        "storm_count",
+        "floods",
+        "flood_count",
+        "volcanoes",
+        "volcano_count",
+        "tsunamis",
+        "tsunami_count",
+        "total_threats",
+        "highest_severity_event",
+        "owm_api_key",
+        "forecast_track",
+        "impact_zone",
+        "affected_region",
+        "population_exposed",
+        "regions",
+        "drought_level",
+        "precip_deficit_pct",
+        "strikes",
+        "density_cells",
+        "alerts",
+        "alert_count",
+        "confidence_pct",
+        "raw_metric",
+        "threshold",
+        "historical_match",
+        "retest_status",
+        "monitoring_active",
+        "last_scan",
+        "risk_narrative",
+        "risk_score",
+        "outlook_7d",
+        "top_threats"
+      ]
+    },
+    {
+      "view": "AiLab",
+      "calls_routes": [
+        "/api/weather_and_planetary_intelligence/ailab/models",
+        "/api/weather_and_planetary_intelligence/precursor/analysis",
+        "/api/weather_and_planetary_intelligence/ailab/scenario",
+        "/api/weather_and_planetary_intelligence/ailab/patterns",
+        "/api/weather_and_planetary_intelligence/ailab/recommend"
+      ],
+      "displays_fields": [
+        "comparison_points",
+        "location",
+        "models_used",
+        "temp_spread_avg",
+        "precip_spread_avg",
+        "confidence_score",
+        "agreement_pct",
+        "domain_reports",
+        "synthesis",
+        "convergence_score",
+        "convergence_count",
+        "anomalies",
+        "watch_zones",
+        "timestamp",
+        "cache_age_seconds",
+        "scenario_points",
+        "divergence_max",
+        "development_narrative",
+        "parameters",
+        "patterns",
+        "domain_signals",
+        "correlation_strength",
+        "historical_validation",
+        "recommended_model",
+        "reasoning",
+        "model_ranking"
+      ]
+    }
+  ]
 }

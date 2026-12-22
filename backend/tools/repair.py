@@ -360,6 +360,13 @@ def apply_find_replace_patches(content: str, patch_text: str) -> tuple:
         if not find or find == replace:
             rejected.append("empty or no-op FIND")
             continue
+        
+        # Check for object literal brace corruption patterns
+        # Reject patches that would create unbalanced braces in JSX/TSX contexts
+        if _would_corrupt_object_literal(find, replace):
+            rejected.append(f"Patch would corrupt object literal: {find[:80]!r}")
+            continue
+        
         occurrences = content.count(find)
         if occurrences == 0:
             rejected.append(f"FIND not found in file: {find[:80]!r}")
@@ -372,7 +379,43 @@ def apply_find_replace_patches(content: str, patch_text: str) -> tuple:
     return content, applied, rejected
 
 
-def RUN_SINGLE_ISSUE_PATCH(module_name: str, rel_path: str, issue_text: str, module_dir: str) -> dict:
+def _would_corrupt_object_literal(find: str, replace: str) -> bool:
+    """
+    Detect if a patch would corrupt object literals or JSX expressions.
+    Rejects patches that:
+    - Introduce unbalanced braces in JSX contexts ({...})
+    - Break object literal syntax ({key: value})
+    - Create malformed template literals
+    """
+    # Check if the replacement has mismatched braces
+    find_braces = find.count('{') - find.count('}')
+    replace_braces = replace.count('{') - replace.count('}')
+    
+    # If the net brace count changes significantly, it's suspicious
+    if abs(replace_braces - find_braces) > 1:
+        return True
+    
+    # Check for broken JSX expression patterns
+    # Pattern: {something} where the braces are part of JSX interpolation
+    jsx_pattern = re.compile(r'\{[^}]*\}')
+    find_jsx_matches = len(jsx_pattern.findall(find))
+    replace_jsx_matches = len(jsx_pattern.findall(replace))
+    
+    # If we're removing JSX expressions but not replacing them properly
+    if find_jsx_matches > replace_jsx_matches + 1:
+        return True
+    
+    # Check for object literal patterns that would be broken
+    # Pattern: {key: value, ...} where removing part breaks the structure
+    if ':' in find and '{' in find:
+        # This looks like an object literal - check if replacement maintains structure
+        if ':' not in replace and '{' in replace:
+            return True
+    
+    return False
+
+
+def RUN_SINGLE_ISSUE_PATCH(module_name: str, rel_path: str, issue_text: str, module_dir: str, surgical_context: str = "") -> dict:
     """
     Fixes EXACTLY ONE diagnosed issue in ONE file using a minimal FIND/REPLACE patch —
     never a full-file rewrite. This is the building block for the sequential,
@@ -424,6 +467,10 @@ def RUN_SINGLE_ISSUE_PATCH(module_name: str, rel_path: str, issue_text: str, mod
         f"MODULE: {module_name}\n"
         f"FILE: {rel_path}\n\n"
         f"THE ONE ISSUE TO FIX:\n{issue_text}\n\n"
+    )
+    if surgical_context:
+        prompt += f"ARCHITECTURE CONTRACT CONTEXT:\n{surgical_context}\n\n"
+    prompt += (
         f"FILE CONTENT ({len(original)} chars):\n{original}"
     )
 
@@ -453,13 +500,66 @@ def RUN_SINGLE_ISSUE_PATCH(module_name: str, rel_path: str, issue_text: str, mod
         narrate("Alex Rivera", f"Single-issue patch REJECTED for {rel_path}: {'; '.join(rejected) or 'no patches matched'}")
         return {"applied": False, "patches_applied": 0, "rejected": rejected, "error": None, "patch_text": ""}
 
-    try:
-        abs_path.write_text(new_content, encoding="utf-8")
-    except Exception as e:
-        return {"applied": False, "patches_applied": 0, "rejected": rejected, "error": str(e), "patch_text": ""}
+    if rel_path.endswith('.py'):
+        try:
+            import ast
+            ast.parse(new_content)
+        except SyntaxError as e:
+            narrate("Alex Rivera", f"Single-issue patch REJECTED for {rel_path}: syntax error at line {e.lineno} — {e.msg}")
+            return {"applied": False, "patches_applied": 0, "rejected": [f"Patch introduces syntax error: {e.msg}"], "error": None, "patch_text": ""}
+    elif rel_path.endswith(('.tsx', '.ts')):
+        if new_content.count('{') != new_content.count('}'):
+            narrate("Alex Rivera", f"Single-issue patch REJECTED for {rel_path}: unbalanced braces")
+            return {"applied": False, "patches_applied": 0, "rejected": ["Patch introduces unbalanced braces"], "error": None, "patch_text": ""}
+        if new_content.count('(') != new_content.count(')'):
+            narrate("Alex Rivera", f"Single-issue patch REJECTED for {rel_path}: unbalanced parentheses")
+            return {"applied": False, "patches_applied": 0, "rejected": ["Patch introduces unbalanced parentheses"], "error": None, "patch_text": ""}
+        
+        # Snapshot original content before writing
+        try:
+            original_backup = abs_path.read_text(encoding="utf-8", errors="ignore")
+        except Exception:
+            original_backup = None
 
-    narrate("Alex Rivera", f"Applied {applied_count} patch(es) to {rel_path} for: {issue_text[:80]}")
-    return {"applied": True, "patches_applied": applied_count, "rejected": rejected, "error": None, "patch_text": patch_text}
+        # Write patched content
+        try:
+            abs_path.write_text(new_content, encoding="utf-8")
+        except Exception as e:
+            return {"applied": False, "patches_applied": 0, "rejected": rejected, "error": str(e), "patch_text": ""}
+        
+        # Validate with esbuild --bundle=false
+        import subprocess
+        import tempfile
+        _esbuild_bin = Path(__file__).parent.parent / "frontend" / "node_modules" / ".bin" / "esbuild.cmd"
+        if not _esbuild_bin.exists():
+            _esbuild_bin = Path(__file__).parent.parent / "frontend" / "node_modules" / ".bin" / "esbuild"
+        
+        if _esbuild_bin.exists():
+            try:
+                _result = subprocess.run(
+                    [str(_esbuild_bin), "--bundle=false", str(abs_path)],
+                    capture_output=True, text=True, timeout=10
+                )
+                if _result.returncode != 0:
+                    # esbuild failed - rollback to original
+                    if original_backup is not None:
+                        try:
+                            abs_path.write_text(original_backup, encoding="utf-8")
+                            narrate("Alex Rivera", f"Single-issue patch REJECTED for {rel_path}: esbuild validation failed, rolled back. Error: {_result.stderr[:200]}")
+                        except Exception:
+                            pass
+                    return {"applied": False, "patches_applied": 0, "rejected": [f"Patch fails esbuild validation: {_result.stderr[:200]}"], "error": None, "patch_text": ""}
+            except Exception as e:
+                # esbuild itself failed - rollback to be safe
+                if original_backup is not None:
+                    try:
+                        abs_path.write_text(original_backup, encoding="utf-8")
+                    except Exception:
+                        pass
+                return {"applied": False, "patches_applied": 0, "rejected": [f"esbuild validation error: {e}"], "error": None, "patch_text": ""}
+        
+        narrate("Alex Rivera", f"Applied {applied_count} patch(es) to {rel_path} for: {issue_text[:80]}")
+        return {"applied": True, "patches_applied": applied_count, "rejected": rejected, "error": None, "patch_text": patch_text}
 
 
 def DETECT_SEQUENTIAL_API_CALLS(app_py_content: str) -> list:

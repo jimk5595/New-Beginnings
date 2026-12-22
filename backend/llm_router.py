@@ -26,17 +26,16 @@ FRONTEND_DIR = BACKEND_DIR / "frontend"
 # Models that are strictly FORBIDDEN for build/expansion tasks due to low fidelity/skeletons.
 BUILD_BLOCKED_MODELS = []
 
-# All repair calls use Qwen 4.0 Max.
-REPAIR_MODEL = config.MODEL_QWEN_MAX
+# All repair calls use Qwen 4.0 35B A3B — the builder/repairer model.
+REPAIR_MODEL = config.MODEL_QWEN_BUILDER
 
 # All module build calls (domain routes, domain components, app shell, complex file gen)
-# use Qwen 4.0 Max — highest fidelity for code generation tasks. Flash tier removed from
-# the build/repair pipeline entirely; Qwen 4.0 Max now handles every stage.
-BUILD_MODEL = config.MODEL_QWEN_MAX
+# use Qwen 4.0 35B A3B — the builder/repairer model.
+BUILD_MODEL = config.MODEL_QWEN_BUILDER
 
-# Cheap/templated file generation (module.json, index.html, styles.css) also uses
-# Qwen 4.0 Max — no separate cheap tier anymore.
-CHEAP_MODEL = config.MODEL_QWEN_MAX
+# Cheap/templated file generation (module.json, index.html, styles.css) uses
+# Qwen 4.0 35B A3B — the builder/repairer model.
+CHEAP_MODEL = config.MODEL_QWEN_BUILDER
 
 # Global stop signal for build tasks
 _BUILD_STOPPED = False
@@ -2006,24 +2005,47 @@ from core.toolset import AVAILABLE_TOOLS, tool_run_expansion, tool_run_integrati
 
 logger = logging.getLogger("LLMRouter")
 
-def _extract_prompt_section_for_domain(prompt: str, view_name: str) -> str:
+def _extract_prompt_section_for_domain(prompt: str, view_name: str, domain_index: int = None) -> str:
     """Extract the PAGE N — VIEW_NAME section from the original user prompt.
 
     This gives the component LLM the ACTUAL page layout specification written
     by the user, rather than a truncated generic excerpt. Without this, the LLM
     has no idea what UI to build and will shortcut with a generic skeleton.
+    
+    FIX: Map by domain order/index (domain 0 = PAGE 1, domain 1 = PAGE 2)
+    instead of name matching, which caused GlobalMap/SpaceWeather/etc to get
+    the preamble instead of their actual PAGE content.
     """
-    page_markers = list(re.finditer(r'PAGE\s+\d+\s*[—\-–]+\s*([^\n═=]+)', prompt, re.IGNORECASE))
+    page_markers = list(re.finditer(r'PAGE\s+(\d+)\s*[—\-–]+\s*([^\n═=]+)', prompt, re.IGNORECASE))
     if not page_markers:
         return prompt[:3000]
+    
+    # Extract all PAGE sections with their numbers
+    page_sections = []
+    for i, m in enumerate(page_markers):
+        page_num = int(m.group(1))
+        title = m.group(2).strip()
+        start = m.start()
+        end = page_markers[i+1].start() if i+1 < len(page_markers) else min(start + 6000, len(prompt))
+        page_sections.append((page_num, title, start, end))
+    
+    # If domain_index provided, use order-based mapping (domain 0 = PAGE 1)
+    if domain_index is not None and domain_index < len(page_sections):
+        target_page_num, target_title, start, end = page_sections[domain_index]
+        section_text = prompt[start:end].strip()
+        narrate("Elliot Shea", f"DOMAIN {domain_index} -> PAGE {target_page_num} '{target_title[:40]}' ({len(section_text)} chars)")
+        return section_text
+    
+    # Fallback: name-based matching (legacy behavior)
     vn_words = [w.lower() for w in re.split(r'\W+', view_name) if len(w) > 2]
     best_m, best_score = None, 0
     for m in page_markers:
-        title = m.group(1).strip()
+        title = m.group(2).strip()
         score = sum(1 for w in vn_words if w in title.lower())
         if score > best_score:
             best_score, best_m = score, m
     if not best_m or best_score == 0:
+        narrate("Elliot Shea", f"DOMAIN '{view_name}': No PAGE match found, returning preamble ({len(prompt)} chars)")
         return prompt[:3000]
     next_markers = [m for m in page_markers if m.start() > best_m.start()]
     end = next_markers[0].start() if next_markers else min(best_m.start() + 6000, len(prompt))
@@ -2226,7 +2248,7 @@ def _extract_views_from_plan(plan_text: str, prompt_text: str = "") -> list:
                     seen_prompt.add(key)
         
         # FIX 7: Early failure if extracted view count doesn't match PAGE header count
-        page_header_count = len(re.findall(r'PAGE\s*\d+\s*[—\-–]', prompt_text, re.IGNORECASE))
+        page_header_count = len(re.findall(r'PAGE\s+\d+\s*[—\-–]', prompt_text, re.IGNORECASE))
         if page_header_count > 0 and len(page_views) != page_header_count:
             raise ValueError(
                 f"Domain count mismatch: found {page_header_count} PAGE headers but extracted {len(page_views)} views. "
@@ -2349,15 +2371,15 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
     is_thinking_task = any(t in prompt_lower for t in thinking_triggers)
     
     # Priority: Expansion/Building (Coding) always takes precedence over thinking/reasoning
-    # Complex Code / Modules -> Qwen Plus
-    # Deep Reasoning / Logic -> Qwen Max
-    # Everything Else -> Qwen Plus
+    # Complex Code / Modules -> Qwen Builder (qwen4-35b-a3b)
+    # Deep Reasoning / Logic -> Qwen Max (qwen4-max)
+    # Everything Else -> Qwen Builder (qwen4-35b-a3b)
     if is_expansion:
-        target_model = config.MODEL_QWEN_PLUS
+        target_model = config.MODEL_QWEN_BUILDER
     elif is_thinking_task:
         target_model = config.MODEL_QWEN_MAX
     else:
-        target_model = config.MODEL_QWEN_PLUS
+        target_model = config.MODEL_QWEN_BUILDER
     
     if is_expansion:
         from schemas.delegation_engine import delegation_engine
@@ -2546,30 +2568,89 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
         marcus_system_instruction = f"{_sys_stripped}\n\n{BUILD_INSTRUCTIONS}\n\n{REASONING_PROTOCOL}{_COMPONENT_RULES}{_COMPLETENESS_CHECKLIST}{_LESSON_INJECTION}"
 
         if not _resume_from_cache:
+            # Extract domain-specific rules for planner to see BEFORE generating architecture contract
+            _planner_rules = ""
+            try:
+                _rules_path = os.path.join(os.path.dirname(__file__), "resources", "rules.md")
+                if os.path.exists(_rules_path):
+                    _rules_text = open(_rules_path, encoding="utf-8").read()
+                    # Extract MODULE RULES section if present
+                    _marker = f"## MODULE RULES: {module_name}"
+                    _idx = _rules_text.find(_marker)
+                    if _idx >= 0:
+                        _start = _idx + len(_marker)
+                        _end = _rules_text.find("\n---", _start)
+                        _module_rules_section = _rules_text[_start:_end].strip() if _end > 0 else _rules_text[_start:].strip()
+                        # Extract key compliance rules (STAR MAP, SEISMIC DATA, etc.)
+                        _compliance_keywords = ["RULE violated", "CONTRACT violated", "MANDATE", "MUST", "REQUIRED"]
+                        _rule_lines = []
+                        for line in _module_rules_section.split('\n'):
+                            if any(kw in line.upper() for kw in _compliance_keywords):
+                                _rule_lines.append(line.strip())
+                        if _rule_lines:
+                            _planner_rules = "\n\nCRITICAL DOMAIN-SPECIFIC RULES (you MUST incorporate these into the architecture):\n" + "\n".join(_rule_lines[:20])  # Limit to top 20 rules
+            except Exception:
+                pass
+            
             plan_prompt = (
                 f"TASK: {prompt}\n\n"
-                f"Act as Marcus Hale, Lead Engineer. Produce a STRUCTURED technical architecture plan for the '{module_name}' module. "
-                f"Your plan MUST include these exact sections:\n"
-                f"1. VIEWS: CRITICAL — Read the TASK above and list EVERY section, page, or feature the user explicitly requested as a separate named view. DO NOT merge or omit any. If the user mentioned 5 distinct sections, list all 5 as separate views. Listing fewer views than the user requested is a planning failure.\n"
-                f"2. BACKEND ROUTES: For each route write: METHOD /path — what API it calls — flat response fields returned (comma-separated). EVERY field returned by the route MUST be listed here.\n"
-                f"3. ENV VARS: List every .env key needed (use SCREAMING_SNAKE_CASE).\n"
-                f"4. CSS CLASSES: List the module-specific CSS classes Juniper must create in styles.css.\n"
-                f"5. DATA FLOW: For each view, which routes it calls and which response fields it displays.\n"
-                f"Keep each section concise and specific. DO NOT return code. DO NOT write generic descriptions."
+                f"Act as Marcus Hale, Lead Engineer. Produce a JSON architecture blueprint for the '{module_name}' module.\n\n"
+                f"OUTPUT FORMAT (STRICT JSON):\n"
+                f"{{\n"
+                f'  "views": [\n'
+                f'    {{"name": "ViewName", "description": "...", "component_filename": "ViewNameView.tsx", "routes_file": "viewname_routes.py"}}\n'
+                f"  ],\n"
+                f'  "routes": [\n'
+                f'    {{"method": "GET", "path": "/api/endpoint", "view": "ViewName", "upstream_api": "https://api.example.com/data", "query_params": {{"param": "type"}}, "response_schema": {{"field1": "type", "field2": "type"}}}}\n'
+                f"  ],\n"
+                f'  "env_vars": ["API_KEY_1", "API_KEY_2"],\n'
+                f'  "css_classes": ["custom-class-1", "custom-class-2"],\n'
+                f'  "data_flow": [\n'
+                f'    {{"view": "ViewName", "calls_routes": ["/api/endpoint"], "displays_fields": ["field1", "field2"]}}\n'
+                f"  ]\n"
+                f"}}\n\n"
+                f"CRITICAL RULES:\n"
+                f"1. VIEWS: Count ONLY top-level PAGE sections marked with '═══════ PAGE N — NAME ═══════' headers. DO NOT count sub-sections within each page (like 'LAYOUT TOP SECTION', 'LAYOUT SECOND SECTION', etc.) as separate views. DO NOT count personas, navigation, design standards, or AI tools as views. Each PAGE header = exactly 1 view. Count the PAGE headers in the spec and create exactly that many views.\n"
+                f"2. ROUTES: For each route, specify:\n"
+                f"   - method: GET/POST/PUT/DELETE\n"
+                f"   - path: Exact route path (e.g., /api/weather/current)\n"
+                f"   - view: Which view this route belongs to\n"
+                f"   - upstream_api: Exact external API URL to call\n"
+                f"   - query_params: Dict of query parameters with types\n"
+                f"   - response_schema: Dict of EXACT field names and types returned (flat structure, no nesting)\n"
+                f"3. ENV_VARS: List all API keys needed (SCREAMING_SNAKE_CASE)\n"
+                f"4. CSS_CLASSES: List module-specific custom classes\n"
+                f"5. DATA_FLOW: For each view, list which routes it calls and which response fields it displays\n\n"
+                f"OUTPUT ONLY VALID JSON. NO markdown, NO explanations, NO code blocks. Just the JSON object."
+                f"{_planner_rules}"
                 f"{contract_text}"
             )
             try:
                 plan_res = await asyncio.wait_for(
                     call_llm_async(config.MODEL_QWEN_MAX, plan_prompt, system_instruction=marcus_system_instruction, max_tokens=131072, persona_name="Marcus Hale", history=None, blocked_models=BUILD_BLOCKED_MODELS, disable_search=True),
-                    timeout=240.0
+                    timeout=480.0
                 )
             except asyncio.TimeoutError:
-                narrate("Marcus Hale", "Architecture planning TIMEOUT after 240s — aborting build")
+                narrate("Marcus Hale", "Architecture planning TIMEOUT after 480s — aborting build")
                 return {"text": "BUILD FAILED: Planning stage timeout. Please retry.", "thought_signature": None}
             plan_text = plan_res.get("text", "")
             if not plan_text or len(plan_text) < 50:
                 narrate("Marcus Hale", "CRITICAL: Architecture planning failed. Aborting build to prevent corrupted state.")
                 return {"text": "BUILD FAILED: Planning stage timeout or refusal. Please retry.", "thought_signature": None}
+            
+            # Parse JSON blueprint from planner
+            import json as _json
+            architecture_contract = None
+            try:
+                # Strip markdown code blocks if present
+                plan_text = re.sub(r'^```(?:json)?\s*', '', plan_text.strip())
+                plan_text = re.sub(r'\s*```$', '', plan_text.strip())
+                architecture_contract = _json.loads(plan_text)
+                narrate("Marcus Hale", f"Architecture contract parsed: {len(architecture_contract.get('views', []))} views, {len(architecture_contract.get('routes', []))} routes")
+            except Exception as e:
+                narrate("Marcus Hale", f"WARNING: Failed to parse JSON blueprint ({e}). Falling back to legacy text parsing.")
+                # Will fall through to legacy _extract_views_from_plan below
+            
             narrate("Marcus Hale", f"Architecture Plan Finalized. Initializing directory for {module_name}...")
             tool_run_expansion(prompt, module_name=module_name)
             _lock_path = os.path.join(os.path.dirname(__file__), "modules", module_name, ".building")
@@ -2579,6 +2660,17 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                 start_lock_heartbeat(_lock_path)
             except:
                 pass
+            
+            # Save architecture contract to disk for repair system
+            if architecture_contract:
+                import json as _json
+                contract_path = os.path.join(os.path.dirname(__file__), "modules", module_name, "contracts.json")
+                try:
+                    with open(contract_path, 'w', encoding='utf-8') as f:
+                        _json.dump(architecture_contract, f, indent=2)
+                    narrate("Marcus Hale", f"Architecture contract saved to {contract_path}")
+                except Exception as e:
+                    narrate("Marcus Hale", f"WARNING: Failed to save contract ({e})")
         else:
             narrate("Marcus Hale", f"BUILD RESUME: Skipped planning for '{module_name}' — using cached files.")
             tool_run_expansion(prompt, module_name=module_name)
@@ -2641,7 +2733,44 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
             # Extract views to decide if we use Domain-Based Assembly (Incremental Build)
             if not _resume_from_cache:
                 try:
-                    extracted_views = _extract_views_from_plan(plan_text, prompt_text=prompt)
+                    # Count PAGE sections using regex (same as _extract_views_from_plan fallback)
+                    _page_header_count = len(re.findall(r'PAGE\s+\d+\s*[—\-–]', prompt, re.IGNORECASE))
+                    if _page_header_count > 0:
+                        narrate("Marcus Hale", f"Found {_page_header_count} PAGE sections in specification")
+                    
+                    if architecture_contract and 'views' in architecture_contract:
+                        # Extract from contract
+                        contract_views = [v['name'] for v in architecture_contract['views'] if 'name' in v]
+                        narrate("Marcus Hale", f"Architecture contract has {len(contract_views)} views")
+                        
+                        # ABORT on mismatch - PAGE headers are the single source of truth
+                        if _page_header_count > 0 and len(contract_views) != _page_header_count:
+                            raise ValueError(
+                                f"Architecture contract has {len(contract_views)} views but specification has {_page_header_count} PAGE sections. "
+                                f"PAGE headers are the single source of truth. "
+                                f"Contract views: {contract_views}. "
+                                f"Navigation, personas, and design standards are NOT views."
+                            )
+                        
+                        # Filter out non-PAGE views (navigation, personas, design standards, AI tools)
+                        _filtered_views = []
+                        for _view_name in contract_views:
+                            _view_lower = _view_name.lower()
+                            # Skip if it's clearly not a PAGE section
+                            if any(x in _view_lower for x in ['navigation', 'persona', 'design', 'ai tool', 'standard', 'theme']):
+                                narrate("Dr. Mira Kessler", f"FILTER: Removing non-PAGE view '{_view_name}' from architecture contract")
+                                continue
+                            _filtered_views.append(_view_name)
+                        
+                        if len(_filtered_views) != len(contract_views):
+                            narrate("Marcus Hale", f"Filtered {len(contract_views)} views down to {len(_filtered_views)} PAGE sections")
+                            contract_views = _filtered_views
+                        
+                        extracted_views = contract_views
+                    else:
+                        # Fallback to plan extraction with validation
+                        extracted_views = _extract_views_from_plan(plan_text, prompt_text=prompt)
+                        narrate("Marcus Hale", f"Extracted {len(extracted_views)} views from plan")
                 except ValueError as e:
                     # FIX 7: Early failure on domain count mismatch
                     narrate("Dr. Mira Kessler", f"BUILD ABORTED: {str(e)}")
@@ -2807,6 +2936,8 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                 (None, "- DATA SHAPE NORMALIZATION MANDATE: When upstream APIs return complex nested structures (GeoJSON with `features` array, nested `properties` objects, etc.), the backend route MUST normalize them into flat arrays with explicit field names before returning to the frontend. The frontend expects `data.items` with direct field access, NOT `data.features[i].properties.field`. Per DATA SHAPE NORMALIZATION MANDATE.\n"),
                 (None, "- MULTI-SOURCE CONCURRENT FETCH MANDATE: When a route needs data from MULTIPLE independent upstream endpoints (e.g., current conditions + historical + forecast, or earthquakes + volcanoes + wildfires), fetch ALL endpoints concurrently using `asyncio.gather()` or sequential awaits with individual try/except blocks. NEVER implement only ONE endpoint and leave others as 'not implemented' or 'TODO' — the RETURNS CONTRACT specifies what data MUST be returned. Pattern: `current_data, forecast_data, historical_data = await asyncio.gather(fetch_current(), fetch_forecast(), fetch_historical())`. If an endpoint fails, catch the exception and return None/empty for that field, but still attempt the fetch. Per MULTI-SOURCE CONCURRENT FETCH MANDATE.\n"),
                 (None, "- IMAGERY PROXY MANDATE: When a view needs to render external imagery (satellite photos, sky maps, radar tiles, etc.) from a third-party API, the backend MUST provide a proxy route that fetches the image and returns it as base64-encoded data URL. The frontend canvas MUST call `ctx.drawImage(img, 0, 0, canvas.width, canvas.height)` to render the real image — NEVER fall back to synthetic dots or placeholder graphics. Correct backend pattern: `@router.get('/astronomy/skyview') async def get_skyview(ra: float, dec: float): resp = await client.get(f'https://skyview.gsfc.nasa.gov/current/cgi/runquery.pl?Survey=DSS2+Red&Position={ra},{dec}&Size=2&Pixels=512&Return=PNG'); img_data = base64.b64encode(resp.content).decode(); return {'image_url': f'data:image/png;base64,{img_data}'}`. Frontend: `const img = new Image(); img.src = data.image_url; img.onload = () => ctx.drawImage(img, 0, 0, canvas.width, canvas.height);`. Per IMAGERY PROXY MANDATE.\n"),
+                (None, "- 12-HOUR AMBIGUITY MANDATE: When formatting time-of-day strings using strftime('%I:%M %p'), ALWAYS include a leading zero or use 24-hour format. CRITICAL: strftime('%I:%M %p') produces '02:30 PM' correctly, but if the format string is '%l:%M %p' (lowercase L), it produces '2:30 PM' without leading zero. NEVER use '%l' — always use '%I' for 12-hour format. Additionally, when displaying times in 12-hour format, ALWAYS include ':00' for exact hours (e.g., '2:00 PM' not '2 PM') to avoid ambiguity. Frontend time displays MUST show times consistently — mixing '2 PM' with '2:30 PM' causes visual inconsistency. Per 12-HOUR AMBIGUITY MANDATE.\n"),
+                (None, "- DATA SHAPE CONTRACT: Frontend expects EXACT field names from RETURNS CONTRACT. Use `data.field_name` NOT `data.nested.field`. Flatten all nested structures before returning.\n"),
             ]
 
             # Frontend component-generation mandates. Each tuple is (keywords_or_None, text).
@@ -2824,6 +2955,11 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                 (None, "- ARRAY NULL SAFETY MANDATE: EVERY array method call on state-derived data MUST use optional chaining. Write `data?.items?.map(...)`, `items?.filter(...)`, `list?.reduce(...)`, `arr?.forEach(...)` — NEVER `data.items.map(...)` without `?.`. When an API route returns an error payload the expected array key is absent and `data.items.map(...)` throws 'Cannot read properties of undefined'. Default all useState arrays to `[]`: `const [items, setItems] = useState<ItemType[]>([])`. Access nested arrays with optional chaining: `currentData?.alerts?.slice(0,5)?.map(...)`. Per ARRAY NULL SAFETY MANDATE.\n"),
                 (None, "- POLLING STALE DATA MANDATE: When a component uses `setInterval` to periodically re-fetch data, NEVER set state to null/empty/loading before the fetch completes. The pattern `setData(null); fetchData()` causes the UI to flash between 'no data' and real data every polling cycle. Instead, keep the previous data visible until new data arrives: fetch first, then update state. Correct pattern: `const refresh = async () => {{ const res = await fetch(...); if (res.ok) setData(await res.json()); /* only update if successful */ }};`. Never show zeros or empty arrays during a background refresh — only update state when new data is confirmed. A `loading` spinner is only acceptable on the FIRST load; subsequent refreshes should be silent (no spinner, no blank state).\n"),
                 (None, "- HOOKS AFTER EARLY RETURN MANDATE (REACT RULE OF HOOKS): ALL React hook calls (useState, useEffect, useRef, useMemo, useCallback, useReducer, useContext, useLayoutEffect) MUST be declared at the VERY TOP of the component function body, BEFORE any conditional logic, guard clauses, or return statements. NEVER place a hook call after an `if (...) return ...` or after any early return statement — React error #310 ('Rendered more hooks than during the previous render') will crash the entire component tree. Correct pattern: declare ALL hooks at the top → then write conditional guards → then write JSX return. WRONG: `if (!data) return null; useEffect(() => {{ ... }}, []);` — this calls useEffect after a conditional return, violating the Rules of Hooks. RIGHT: `useEffect(() => {{ ... }}, []); if (!data) return null;`. Per HOOKS AFTER EARLY RETURN MANDATE.\n"),
+                (None, "- LOCATION DISPLAY: If showing user location, use city/state names (e.g. 'Southbury, CT') NOT raw coordinates. If backend returns city/state fields, use them. If only lat/lon available, reverse geocode or show 'your region'.\n"),
+                (None, "- GEOLOCATION: For location-based views, call `navigator.geolocation.getCurrentPosition()` on mount to get user's actual position. Fallback to default location only if geolocation fails.\n"),
+                (None, "- DATA FIELD ACCESS: Use EXACT field names from backend response. If backend returns `data.earthquakes`, access `data.earthquakes` NOT `data.features`. Match the RETURNS CONTRACT exactly.\n"),
+                (None, "- NO SYNTHETIC DATA: Never generate fake/mock data. All displayed values must come from actual backend API responses.\n"),
+                (None, "- useEffect PATTERN: All data fetching MUST happen in useEffect with proper dependency arrays. Never fetch in render body.\n"),
             ]
 
             # ── Tailwind detection helper — used by styles.css generation and domain assembly ──
@@ -2884,13 +3020,14 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                 ]
 
                 # Pass 2: Skeletons (Framework)
-                # app.py skeleton: imports, register(), empty router, placeholder marker
+                # app.py skeleton: MINIMAL framework only (no imports to prevent truncation)
                 app_skel_mandate = (
                     f"{_get_mandate('app.py')}\n\n"
-                    f"SKELETON MODE: Generate ONLY the base framework for app.py.\n"
-                    f"Include: all mandatory imports, `import os`, `router = APIRouter()`, and the complete "
+                    f"SKELETON MODE: Generate ONLY the bare framework for app.py.\n"
+                    f"Include ONLY: `from fastapi import APIRouter`, `router = APIRouter()`, and the complete "
                     f"`def register():` function (zero arguments) that simply returns `router`.\n"
                     f"CRITICAL CONTRACT: The function signature MUST be exactly `def register():` — no parameters.\n"
+                    f"DO NOT add any imports yet (they will be added separately to prevent truncation).\n"
                     f"DO NOT add any domain-specific route functions yet.\n"
                     f"Place the comment `# DOMAIN ROUTES START HERE` on its own line just before the `register` function "
                     f"as the insertion point for domain routes that will be added later."
@@ -3735,6 +3872,45 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                 narrate(persona, f"SUCCESS: {filename} construction complete ({len(content)} characters).")
                 # Small heartbeat pause to prevent event loop blocking
                 await asyncio.sleep(0.5)
+
+            # ── POST-STAGE 2: Inject missing imports into app.py ──
+            # The skeleton was generated without imports to prevent truncation.
+            # Now inject required imports using a cheap LLM call.
+            if is_domain_mode and "app.py" in merged_blob and not _resume_from_cache:
+                app_content = merged_blob["app.py"]
+                # Check if imports are missing (skeleton only has APIRouter import)
+                has_os = "import os" in app_content
+                has_httpx = "import httpx" in app_content
+                has_datetime = "import datetime" in app_content
+                has_json = "import json" in app_content
+                has_re = "import re" in app_content
+                
+                if not all([has_os, has_httpx, has_datetime, has_json, has_re]):
+                    narrate("Isaac Moreno", "POST-STAGE 2: Injecting missing imports into app.py skeleton...")
+                    
+                    # Build import injection prompt
+                    missing_imports = []
+                    if not has_os: missing_imports.append("import os")
+                    if not has_httpx: missing_imports.append("import httpx")
+                    if not has_datetime: missing_imports.append("import datetime")
+                    if not has_json: missing_imports.append("import json")
+                    if not has_re: missing_imports.append("import re")
+                    
+                    # Inject imports at the top of the file (after any existing imports)
+                    import_lines = "\n".join(missing_imports)
+                    lines = app_content.splitlines(keepends=True)
+                    
+                    # Find insertion point: after last import line or at start
+                    insert_idx = 0
+                    for i, line in enumerate(lines):
+                        if line.strip().startswith(('import ', 'from ')):
+                            insert_idx = i + 1
+                    
+                    # Insert imports at the calculated position
+                    lines.insert(insert_idx, import_lines + "\n")
+                    app_content = "".join(lines)
+                    merged_blob["app.py"] = app_content
+                    narrate("Isaac Moreno", f"POST-STAGE 2: Injected {len(missing_imports)} import(s) into app.py.")
 
             # ── POST-STAGE 2 CHECKPOINT: Validate generated files before domain assembly ──
             # This catches errors EARLY before they cascade into domain assembly.
@@ -4603,16 +4779,43 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                     _exc = "\n".join(_pl[max(0, _bs-1): min(len(_pl), _bs+35)]) if _bsc > 0 else plan_full[:1500]
                     _od = [v for v in extracted_views if v != _vn]
                     _ostr = ", ".join(f"'{v}'" for v in _od) if _od else "none"
-                    _dts = _extract_prompt_section_for_domain(prompt, _vn)
+                    _dts = _extract_prompt_section_for_domain(prompt, _vn, domain_index=_v_idx)
                     # FIX 7: Append global context to each domain's task section
                     if _global_context_str:
                         _dts = _dts + _global_context_str if _dts else _global_context_str
+                    
+                    # VALIDATION: Check if domain input has layout/feature text
+                    if _dts:
+                        _has_layout = bool(re.search(r'LAYOUT\s+(?:TOP|SECOND|THIRD|FOURTH|FIFTH|SIXTH|BOTTOM|CENTER)\s+SECTION', _dts, re.IGNORECASE))
+                        _has_feature = bool(re.search(r'(?:section|feature|component|display|show|render|chart|map|graph|table|list|card|button|toggle)', _dts, re.IGNORECASE))
+                        _is_preamble = bool(re.search(r'^\s*This is a premium multi-page application', _dts, re.IGNORECASE))
+                        
+                        if _is_preamble or (not _has_layout and not _has_feature):
+                            narrate("Dr. Mira Kessler", f"DOMAIN [{_v_idx+1}/{len(extracted_views)}] '{_vn}': INVALID INPUT — contains preamble or lacks layout/feature text ({len(_dts)} chars). Aborting before generation.")
+                            return {
+                                "status": "COMPLETED",
+                                "response": f"BUILD FAILED: Domain '{_vn}' received invalid PAGE content (preamble or missing layout). Cannot proceed.",
+                                "module": module_name
+                            }
+                        
+                        narrate("Elliot Shea", f"DOMAIN [{_v_idx+1}/{len(extracted_views)}] '{_vn}': Input validated — {len(_dts)} chars, first 80: '{_dts[:80].replace(chr(10), ' ')}'")
+                    
                     _domain_data.append((_v_idx, _vn, _cn, _exc, _ostr, _dts))
+
+                # ── STUB ROUTE GENERATOR: Fallback for timeout/error ─────────────────
+                def _generate_stub_routes(view_name, _view_spec=None):
+                    _slug = view_name.lower().replace(' ', '_').replace('-', '_')
+                    _slug = re.sub(r'[^a-zA-Z0-9_]', '', _slug)
+                    return (
+                        f"@router.get('/api/{_slug}/status')\n"
+                        f"async def get_{_slug}_status():\n"
+                        f"    return {{'domain': '{view_name}', 'status': 'stub', 'message': 'Route generation was interrupted — this is a placeholder'}}\n"
+                    )
 
                 # ── PHASE A: Generate all domain routes in parallel ─────────────────
                 async def _gen_domain_routes_async(v_idx, view_name, comp_name, _domain_plan_excerpt, _other_str, _domain_task_section, extra_constraints=None):
                     if _BUILD_STOPPED:
-                        return (v_idx, view_name, "")
+                        return (v_idx, view_name, "", False)
                 
                     # COMPLEXITY DETECTION: Auto-split large domains to prevent truncation
                     # Estimate complexity based on plan excerpt size and feature count
@@ -4663,6 +4866,24 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                             for err in previous_failure[:3]:
                                 constraints_section += f"- {err}\n"
                 
+                    # Build exact route schemas from the JSON architecture blueprint
+                    blueprint_routes_section = ""
+                    if architecture_contract and 'routes' in architecture_contract:
+                        _domain_routes = [r for r in architecture_contract['routes'] if r.get('view', '').lower() == view_name.lower()]
+                        if not _domain_routes:
+                            _domain_routes = [r for r in architecture_contract['routes'] if any(w in r.get('path', '').lower() for w in re.split(r'\W+', view_name.lower()) if len(w) > 3)]
+                        if _domain_routes:
+                            blueprint_routes_section = "\n\nEXACT ROUTE SCHEMAS (YOU MUST IMPLEMENT THESE EXACTLY):\n"
+                            for r in _domain_routes:
+                                blueprint_routes_section += f"- {r.get('method', 'GET')} {r.get('path', '/unknown')}\n"
+                                if r.get('upstream_api'):
+                                    blueprint_routes_section += f"  Upstream API: {r['upstream_api']}\n"
+                                if r.get('query_params'):
+                                    blueprint_routes_section += f"  Query params: {r['query_params']}\n"
+                                if r.get('response_schema'):
+                                    blueprint_routes_section += f"  Response schema (flat dict): {r['response_schema']}\n"
+                            blueprint_routes_section += "\nCRITICAL: You MUST use these exact paths, exact query params, and return EXACTLY the fields listed in the response schema. Do not invent new field names.\n"
+
                     # Build API contracts section from extracted endpoints (generic — works for any module type)
                     api_contracts_section = ""
                     if _extracted_api_contracts:
@@ -4685,11 +4906,15 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                                 api_contracts_section += f"{i}. {contract}\n"
                             api_contracts_section += "\nCRITICAL: You MUST call these exact API endpoints. Do NOT substitute with alternative URLs or mock data.\n"
                 
+                    # CRITICAL: Only pass the PAGE section for THIS domain, not global prompt
+                    _domain_prompt_section = _extract_prompt_section_for_domain(prompt, view_name)
+                    
                     routes_prompt = (
                         f"OUTPUT ONLY RAW PYTHON CODE. NO explanations, NO analysis, NO preamble. First line must be a @router decorator or a comment.\n\n"
-                        f"ORIGINAL TASK (excerpt): {prompt[:1000]}\n"
+                        f"DOMAIN SPECIFICATION (PAGE section for {view_name} only):\n{_domain_prompt_section}\n\n"
                         f"DOMAIN PLAN (relevant section only):\n{_domain_plan_excerpt}\n\n"
                         f"ENV VARS (use EXACTLY these names in os.getenv()):\n{env_keys_str}\n\n"
+                        f"{blueprint_routes_section}"
                         f"{api_contracts_section}"
                         f"DOMAIN ROUTES TASK:\n"
                         f"Generate ONLY the FastAPI async route functions for the '{view_name}' domain.\n"
@@ -4700,12 +4925,6 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                         f"{_build_domain_mandate_block(_ROUTE_MANDATES, view_name)}"
                         f"{_module_rules_routes_str_for(view_name)}"
                         f"{constraints_section}"
-                        f"BUILDGATE COMPLIANCE MANDATES:\n"
-                        f"- DATA SHAPE CONTRACT: Frontend expects EXACT field names from RETURNS CONTRACT. Use `data.field_name` NOT `data.nested.field`. Flatten all nested structures before returning.\n"
-                        f"- TIMESTAMP PRE-FORMATTING: Convert all Unix timestamps to human-readable strings using `datetime.fromtimestamp(ts).strftime('%I:%M %p')` for time and `datetime.fromtimestamp(ts).strftime('%A, %b %d').replace(' 0', ' ')` for dates. NEVER return raw Unix timestamps.\n"
-                        f"- WINDOWS STRFTIME: NEVER use `%-d` or `%#d` — use `.replace(' 0', ' ')` instead.\n"
-                        f"- NULL-SAFE NUMERIC: Always check `if x[i] is not None` before arithmetic. Pattern: `val = x[i] if (i < len(x) and x[i] is not None) else 0.0`.\n"
-                        f"- ALL upstream API fetches MUST use real URLs from os.getenv() — NO hardcoded keys, NO mock data.\n"
                         f"Return ONLY the Python route function code. Ensure output ends with a complete, syntactically valid function."
                     )
                     try:
@@ -4720,11 +4939,22 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                             timeout=180.0
                         )
                     except asyncio.TimeoutError:
-                        narrate("Isaac Moreno", f"DOMAIN [{v_idx+1}/{len(extracted_views)}]: Monolithic route generation TIMEOUT after 180s")
+                        narrate("Isaac Moreno", f"DOMAIN [{v_idx+1}/{len(extracted_views)}]: Monolithic route generation TIMEOUT after 180s — generating stub routes")
                         r_res = {"text": ""}
+                        # Generate stub routes instead of failing
+                        r_text = _generate_stub_routes(view_name, extracted_views[v_idx])
+                        if r_text:
+                            narrate("Isaac Moreno", f"DOMAIN [{v_idx+1}/{len(extracted_views)}]: Generated stub routes for '{view_name}' due to timeout")
+                            # Mark as stub for isolation
+                            return (v_idx, view_name, r_text, True)  # True = is_stub
                     r_text = r_res.get("text", "").strip()
                     if r_text and (r_text.startswith("Error:") or r_text.startswith("Exception") or r_text.startswith("CRITICAL:")):
-                        narrate("Isaac Moreno", f"DOMAIN [{v_idx+1}/{len(extracted_views)}]: LLM pipeline returned error for routes — skipping merge: {r_text[:200]}")
+                        narrate("Isaac Moreno", f"DOMAIN [{v_idx+1}/{len(extracted_views)}]: LLM pipeline returned error for routes — generating stub: {r_text[:200]}")
+                        # Generate stub routes instead of failing
+                        r_text = _generate_stub_routes(view_name, extracted_views[v_idx])
+                        if r_text:
+                            narrate("Isaac Moreno", f"DOMAIN [{v_idx+1}/{len(extracted_views)}]: Generated stub routes for '{view_name}' due to LLM error")
+                            return (v_idx, view_name, r_text, True)  # True = is_stub
                         r_text = ""
                 
                     # POST-GENERATION SIZE CHECK: If output is too large, should have used split generation
@@ -4820,13 +5050,13 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                         )
                         r_text = _router_header + r_text
                 
-                    return (v_idx, view_name, r_text)
+                    return (v_idx, view_name, r_text, False)
 
                 # ── SPLIT GENERATION: Handle complex domains by splitting into sub-sections ──
                 async def _gen_domain_routes_split(v_idx, view_name, comp_name, _domain_plan_excerpt, _other_str, _domain_task_section, extra_constraints=None):
                     """Split complex domain into smaller sub-sections to prevent truncation"""
                     if _BUILD_STOPPED:
-                        return (v_idx, view_name, "")
+                        return (v_idx, view_name, "", False)
                 
                     # CRITICAL FIX: Use _domain_task_section (actual page spec) NOT _domain_plan_excerpt (architecture plan)
                     # The architecture plan contains meta-documentation headers that generate garbage routes.
@@ -4850,8 +5080,15 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                     _current_section = []
                     _current_title = ""
                 
+                    _section_header_re = re.compile(
+                        r'^\s*(?:LAYOUT\s+(?:TOP|SECOND|THIRD|FOURTH|FIFTH|SIXTH|BOTTOM|CENTER)\s+SECTION|'
+                        r'(?:\d+\.|#{1,3}\s|\*\*)|'
+                        r'[A-Z][A-Z\s]{5,}\s*[—\-–:]\s*|'
+                        r'(?:PRECURSOR|SPECIAL|CLIMATE)\s+.*(?:SECTION|DETECTION))',
+                        re.IGNORECASE
+                    )
                     _prose_label_re = re.compile(
-                        r'^\s*(?:PURPOSE|AI\s*BUTTON|DATA\s*SOURCES?|PERSONA|LAYOUT\s+(?:TOP|SECOND|THIRD|FOURTH|FIFTH|SIXTH|BOTTOM|CENTER))\s*:',
+                        r'^\s*(?:PURPOSE|AI\s*BUTTON|DATA\s*SOURCES?|PERSONA)\s*:',
                         re.IGNORECASE
                     )
                     for line in _spec_lines:
@@ -4859,8 +5096,7 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                         if _prose_label_re.match(_stripped_line):
                             _current_section.append(line)
                             continue
-                        if re.match(r'^\s*(?:\d+\.|#{1,3}\s|\*\*)', _stripped_line) or \
-                           (re.match(r'^[A-Z][A-Z\s]{5,}:', _stripped_line) and len(_stripped_line.split()) >= 3):
+                        if _section_header_re.match(_stripped_line):
                             if _current_section and _current_title:
                                 _subsections.append((_current_title, "\n".join(_current_section)))
                             _current_title = _stripped_line
@@ -4873,7 +5109,7 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                 
                     if len(_subsections) < 2:
                         _subsections = []
-                        _chunk_size = 50
+                        _chunk_size = max(15, len(_spec_lines) // 4) if len(_spec_lines) > 30 else max(10, len(_spec_lines) // 3)
                         for i in range(0, len(_spec_lines), _chunk_size):
                             _chunk = _spec_lines[i:i+_chunk_size]
                             _subsections.append((f"Section {len(_subsections)+1}", "\n".join(_chunk)))
@@ -5010,7 +5246,7 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                     _merged_routes = _router_header + "\n\n".join(_all_routes)
                     narrate("Isaac Moreno", f"DOMAIN [{v_idx+1}/{len(extracted_views)}]: '{view_name}' merged {len(_subsections)} sub-sections ({len(_merged_routes)} chars total)")
                 
-                    return (v_idx, view_name, _merged_routes)
+                    return (v_idx, view_name, _merged_routes, False)
 
                 # ── PHASED COMPONENT GENERATION: Build complex components in focused phases ──
                 async def _gen_domain_component_split(v_idx, view_name, comp_name, _domain_plan_excerpt, _domain_task_section, _rc_str):
@@ -5440,10 +5676,15 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                     if not _wrapper_valid:
                         narrate("Dr. Mira Kessler", f"DOMAIN [{v_idx+1}/{len(extracted_views)}] PHASE 4: Wrapper failed Stage A — attempting repair")
                 
-                    # Return the wrapper text as the final component (for merged_blob compatibility)
+                    # Return the wrapper text AND all sub-component files (for merged_blob compatibility)
                     narrate("Juniper Ryle", f"DOMAIN [{v_idx+1}/{len(extracted_views)}]: '{view_name}' assembled from {len(_sub_comp_files)} isolated sub-components via thin wrapper")
                 
-                    return (v_idx, view_name, comp_name, _wrapper_text)
+                    # Collect all sub-component contents for merged_blob
+                    _sub_comp_contents = {}
+                    for _sub_file in _sub_comp_files:
+                        _sub_comp_contents[_sub_file.name] = _sub_file.read_text(encoding="utf-8")
+                    
+                    return (v_idx, view_name, comp_name, _wrapper_text, _sub_comp_contents)
 
                 # ── PHASE D: Generate all domain components in parallel ─────────────
                 async def _gen_domain_component_async(v_idx, view_name, comp_name, _domain_plan_excerpt, _domain_task_section, _rc_str):
@@ -5483,12 +5724,6 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                         f"- CRITICAL: Do NOT define ANY function or constant whose name ends in 'View' except {comp_name}. Helper functions must use camelCase names that do NOT end in 'View' (e.g., formatData, renderCard, fetchItems — NOT resetView, backView, closeView).\n"
                         f"- CRITICAL: Your component MUST end with `}};` on its own line as the VERY LAST LINE. Every opening `{{` MUST have a matching closing `}}`. An unclosed brace will cascade and break every component that follows.\n"
                         f"- CRITICAL: Do NOT truncate. The response must be COMPLETE. If you are approaching your output limit, simplify the JSX but do NOT cut off mid-function.\n"
-                        f"BUILDGATE COMPLIANCE MANDATES:\n"
-                        f"- LOCATION DISPLAY: If showing user location, use city/state names (e.g. 'Southbury, CT') NOT raw coordinates. If backend returns city/state fields, use them. If only lat/lon available, reverse geocode or show 'your region'.\n"
-                        f"- GEOLOCATION: For location-based views, call `navigator.geolocation.getCurrentPosition()` on mount to get user's actual position. Fallback to default location only if geolocation fails.\n"
-                        f"- DATA FIELD ACCESS: Use EXACT field names from backend response. If backend returns `data.earthquakes`, access `data.earthquakes` NOT `data.features`. Match the RETURNS CONTRACT exactly.\n"
-                        f"- NO SYNTHETIC DATA: Never generate fake/mock data. All displayed values must come from actual backend API responses.\n"
-                        f"- useEffect PATTERN: All data fetching MUST happen in useEffect with proper dependency arrays. Never fetch in render body.\n"
                         f"Return ONLY the component function definition. Last character of response must be `}}`."
                     )
                     try:
@@ -5674,7 +5909,7 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                     # STAGE 1: Generate routes for this domain
                     try:
                         _gen_result = await _gen_domain_routes_async(v_idx, vn, cn, exc, ostr, dts)
-                        r_v_idx, r_view_name, r_text = _gen_result
+                        r_v_idx, r_view_name, r_text, r_is_stub = _gen_result
                         if _BUILD_STOPPED:
                             narrate("Marcus Hale", f"BUILD STOPPED — aborting after route generation for '{vn}'")
                             break
@@ -5682,6 +5917,7 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                         narrate("Isaac Moreno", f"DOMAIN [{v_idx+1}/{len(extracted_views)}]: '{vn}' route generation FAILED: {e}")
                         r_text = ""
                         r_v_idx, r_view_name = v_idx, vn
+                        r_is_stub = False
                 
                     # STAGE 2: Validate + repair routes (max 3 attempts with LLM self-repair)
                     for attempt in range(3):
@@ -5723,7 +5959,7 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                                         "previous_failure": issues
                                     }
                                 )
-                                _, _, r_text_regen = _regen_result
+                                _, _, r_text_regen, _ = _regen_result
 
                                 # Validate regenerated code
                                 is_valid_regen, issues_regen = _validate_domain_routes(r_text_regen, vn)
@@ -5750,7 +5986,14 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                         _sanitized_vn = vn.lower().replace(' ', '_').replace('-', '_')
                         _sanitized_vn = re.sub(r'[^a-zA-Z0-9_]', '', _sanitized_vn)
                         _sanitized_vn = re.sub(r'_+', '_', _sanitized_vn).strip('_')
-                        domain_filename = f"{_sanitized_vn}_routes.py"
+                        
+                        # Determine filename: stub routes go to stub_routes.py, normal routes to domain-specific file
+                        if r_is_stub:
+                            domain_filename = "stub_routes.py"
+                            narrate("Isaac Moreno", f"DOMAIN [{v_idx+1}/{len(extracted_views)}]: '{vn}' is a STUB — writing to {domain_filename}")
+                        else:
+                            domain_filename = f"{_sanitized_vn}_routes.py"
+                        
                         # INJECT ROUTER HEADER: Ensure every domain route file has required imports and router instance
                         router_header = """from fastapi import APIRouter, HTTPException
 import os
@@ -5768,7 +6011,14 @@ router = APIRouter()
                         # MERGE-STEP HARDENING: Pre-merge validation with ast.parse
                         try:
                             _ast_check.parse(r_text)
-                            merged_blob[domain_filename] = r_text
+                            
+                            # For stub routes, append to existing stub_routes.py if it exists
+                            if r_is_stub and domain_filename in merged_blob:
+                                merged_blob[domain_filename] += "\n\n" + r_text
+                                narrate("Isaac Moreno", f"DOMAIN [{v_idx+1}/{len(extracted_views)}]: '{vn}' stub routes appended to {domain_filename}")
+                            else:
+                                merged_blob[domain_filename] = r_text
+                            
                             narrate("Isaac Moreno", f"DOMAIN [{v_idx+1}/{len(extracted_views)}]: '{vn}' routes written to {domain_filename} ({len(r_text)} chars) — passed ast.parse validation.")
                         except SyntaxError as _se:
                             narrate("Dr. Mira Kessler", f"DOMAIN [{v_idx+1}/{len(extracted_views)}]: '{vn}' routes FAILED ast.parse validation at line {_se.lineno}: {_se.msg} — dropping this domain's routes.")
@@ -6265,7 +6515,18 @@ router = APIRouter()
                     # STAGE 4: Generate component for this domain
                     try:
                         _comp_result = await _gen_domain_component_async(v_idx, vn, cn, exc, dts, _rc_str_full)
-                        c_v_idx, c_view_name, c_comp_name, c_text = _comp_result
+                        # Handle both 4-tuple (no sub-components) and 5-tuple (with sub-components) returns
+                        if len(_comp_result) == 5:
+                            c_v_idx, c_view_name, c_comp_name, c_text, _sub_comp_contents = _comp_result
+                            # Add sub-components to merged_blob for ESBUILD pre-flight
+                            if _sub_comp_contents:
+                                _domain_slug = vn.lower().replace(' ', '_').replace('-', '_')
+                                for _sub_filename, _sub_content in _sub_comp_contents.items():
+                                    _sub_key = f"components/{_domain_slug}/{_sub_filename}"
+                                    merged_blob[_sub_key] = _sub_content
+                                narrate("Naomi Kade", f"SUB-COMPONENT BLOB SYNC: Added {len(_sub_comp_contents)} sub-component(s) for '{vn}' to merged_blob")
+                        else:
+                            c_v_idx, c_view_name, c_comp_name, c_text = _comp_result
                     except Exception as e:
                         narrate("Juniper Ryle", f"DOMAIN [{v_idx+1}/{len(extracted_views)}]: '{vn}' component generation FAILED: {e}")
                         c_text = ""
@@ -8487,6 +8748,21 @@ root.render(<App />);
                     narrate("Dr. Mira Kessler", "Static validation passed — no structural issues detected.")
 
                 # ── STAGE 2.5A+: ESBUILD PRE-FLIGHT SYNTAX CHECK ─────────────────────────
+                # Save BUILD CHECKPOINT cache right after domain assembly, before ESBUILD PRE-FLIGHT
+                # This ensures that if the build aborts later (e.g., during ESBUILD validation),
+                # the generation is not lost and can be resumed from cache.
+                if not _resume_from_cache and merged_blob.get("app.py") and merged_blob.get("index.tsx"):
+                    try:
+                        _chk_dir = os.path.join(os.path.dirname(__file__), "modules", module_name)
+                        os.makedirs(_chk_dir, exist_ok=True)
+                        _chk_path = os.path.join(_chk_dir, ".build_cache.json")
+                        with open(_chk_path, "w", encoding="utf-8") as _chkf:
+                            json.dump({"files": {k: v for k, v in merged_blob.items()}, "pipeline_hash": current_pipeline_hash}, _chkf)
+                        _cache_size = sum(len(v) for v in merged_blob.values())
+                        narrate("Naomi Kade", f"BUILD CHECKPOINT: Saved {len(merged_blob)} assembled file(s) to cache ({_cache_size} chars, pipeline_hash={current_pipeline_hash[:8]}...) — next retry will skip LLM generation and proceed directly to repair.")
+                    except Exception as _chke:
+                        narrate("Naomi Kade", f"BUILD CHECKPOINT: Cache write failed ({_chke}) — next retry will regenerate from scratch.")
+                
                 # Use esbuild as the ultimate arbiter of syntax validity before proceeding to LLM repair
                 if not _va_issues:
                 
@@ -8500,8 +8776,14 @@ root.render(<App />);
                             for _blob_filename, _blob_content in merged_blob.items():
                                 if _blob_content and isinstance(_blob_content, str) and _blob_filename.endswith('.tsx'):
                                     _blob_file_path = Path(_tmpdir) / _blob_filename
-                                    _blob_file_path.write_text(_blob_content, encoding="utf-8")
-                                    _files_written += 1
+                                    # CRITICAL FIX: Create parent directory before writing
+                                    # Prevents [Errno 2] when blob_filename contains subdirectories like components/weather/WeatherLayout.tsx
+                                    try:
+                                        _blob_file_path.parent.mkdir(parents=True, exist_ok=True)
+                                        _blob_file_path.write_text(_blob_content, encoding="utf-8")
+                                        _files_written += 1
+                                    except OSError as _io_err:
+                                        narrate("Dr. Mira Kessler", f"ESBUILD PRE-FLIGHT: I/O error writing {_blob_filename} to temp dir: {_io_err} — skipping file")
                             
                             # CRITICAL FIX: Also copy sub-component files from module directory structure
                             # When using split architecture, sub-components are in components/{domain_slug}/
@@ -8951,8 +9233,13 @@ root.render(<App />);
                             for _blob_filename, _blob_content in merged_blob.items():
                                 if _blob_content and isinstance(_blob_content, str) and _blob_filename.endswith('.tsx'):
                                     _blob_file_path = Path(_tmpdir) / _blob_filename
-                                    _blob_file_path.write_text(_blob_content, encoding="utf-8")
-                                    _files_written += 1
+                                    # CRITICAL FIX: Create parent directory before writing
+                                    try:
+                                        _blob_file_path.parent.mkdir(parents=True, exist_ok=True)
+                                        _blob_file_path.write_text(_blob_content, encoding="utf-8")
+                                        _files_written += 1
+                                    except OSError as _io_err:
+                                        narrate("Dr. Mira Kessler", f"ESBUILD FEEDBACK: I/O error writing {_blob_filename} to temp dir: {_io_err} — skipping file")
                             
                             # CRITICAL FIX: Also copy sub-component files from module directory structure
                             # When using split architecture, sub-components are in components/{domain_slug}/
@@ -9169,24 +9456,6 @@ root.render(<App />);
                         "error": f"Build aborted: esbuild validation failed after {_esbuild_fb_max} repair attempts. Critical syntax errors remain in the generated code.",
                         "module": module_name
                     }
-
-            # STAGE 2 → STAGE 3 CHECKPOINT: Save assembled blob to disk unconditionally.
-            # When build gate validation fails, no files are written to disk by process_build().
-            # This cache ensures the next retry (from the user re-sending the same build prompt)
-            # loads the already-generated files and skips straight to the repair/validation phase
-            # instead of regenerating everything from scratch (which takes 10+ minutes for complex
-            # 7-view modules). Cache is NOT written on resume (files were loaded from it, unchanged).
-            if not _resume_from_cache and merged_blob.get("app.py") and merged_blob.get("index.tsx"):
-                try:
-                    _chk_dir = os.path.join(os.path.dirname(__file__), "modules", module_name)
-                    os.makedirs(_chk_dir, exist_ok=True)
-                    _chk_path = os.path.join(_chk_dir, ".build_cache.json")
-                    with open(_chk_path, "w", encoding="utf-8") as _chkf:
-                        json.dump({"files": {k: v for k, v in merged_blob.items()}, "pipeline_hash": current_pipeline_hash}, _chkf)
-                    _cache_size = sum(len(v) for v in merged_blob.values())
-                    narrate("Naomi Kade", f"BUILD CHECKPOINT: Saved {len(merged_blob)} assembled file(s) to cache ({_cache_size} chars, pipeline_hash={current_pipeline_hash[:8]}...) — next retry will skip LLM generation and proceed directly to repair.")
-                except Exception as _chke:
-                    narrate("Naomi Kade", f"BUILD CHECKPOINT: Cache write failed ({_chke}) — next retry will regenerate from scratch.")
 
             # STAGE 3: VALIDATION
             # PRE-GATE AUTO-FIX: Strip bare `# Placeholder` comment lines from app.py.
@@ -10106,12 +10375,15 @@ root.render(<App />);
                     except Exception as _pm_e:
                         pass
             
-            # Check app.py includes all route files
+            # Check app.py includes all route files (supports both explicit and dynamic imports)
             _app_content = merged_blob.get("app.py", "")
-            for _route_file in _route_files:
-                _module_name_from_file = _route_file.replace('.py', '')
-                if f"from {_module_name_from_file} import" not in _app_content and f"import {_module_name_from_file}" not in _app_content:
-                    _post_merge_issues.append(f"app.py: missing import for {_module_name_from_file}")
+            _uses_dynamic_imports = "importlib.import_module" in _app_content and "pkgutil.walk_packages" in _app_content
+            if not _uses_dynamic_imports:
+                for _route_file in _route_files:
+                    _module_name_from_file = _route_file.replace('.py', '')
+                    # Check for explicit imports
+                    if f"from {_module_name_from_file} import" not in _app_content and f"import {_module_name_from_file}" not in _app_content:
+                        _post_merge_issues.append(f"app.py: missing import for {_module_name_from_file}")
             
             # Check index.tsx imports all view files
             _index_content = merged_blob.get("index.tsx", "")
@@ -10302,37 +10574,6 @@ root.render(<App />);
                 except Exception as _regen_err:
                     narrate("Juniper Ryle", f"BATCH-FIX: Component regeneration failed: {_regen_err}")
                 return _src, False
-
-            def _resolve_error_target_file(error_text: str, merged_blob_keys: list, module_name: str) -> str:
-                """DYNAMIC ERROR-TO-FILE ROUTING: Parse error text to find the owning file.
-                Rules:
-                - If error mentions a specific filename (e.g. [WeatherView.tsx]), use that file
-                - If error mentions a route/endpoint, find which *_routes.py defines it
-                - If error mentions a component name, find which *View.tsx defines it
-                - Fall back to app.py for backend errors, index.tsx for frontend errors
-                Returns the filename (key in merged_blob) to route the repair to."""
-                _file_pattern = re.compile(r'\[([^\]]+\.(?:tsx|py))\]')
-                _file_matches = _file_pattern.findall(error_text)
-                for _fm in _file_matches:
-                    if _fm in merged_blob_keys:
-                        return _fm
-                _route_match = re.search(r'route[s]?\s+[\'"](/[a-zA-Z0-9/_-]+)[\'"]', error_text, re.IGNORECASE)
-                if _route_match:
-                    _route_path = _route_match.group(1)
-                    for _key in merged_blob_keys:
-                        if _key.endswith('_routes.py'):
-                            _content = merged_blob.get(_key, "")
-                            if _route_path in _content:
-                                return _key
-                _comp_match = re.search(r'component[s]?\s+[:\'"]?(\w+View)', error_text, re.IGNORECASE)
-                if _comp_match:
-                    _comp_name = _comp_match.group(1)
-                    _comp_file = f"{_comp_name}.tsx"
-                    if _comp_file in merged_blob_keys:
-                        return _comp_file
-                if any(kw in error_text.upper() for kw in ['APP.PY', 'BACKEND', 'ROUTE', 'PYTHON', 'BARE_EXCEPT']):
-                    return 'app.py'
-                return 'index.tsx'
 
             def _get_all_backend_files(merged_blob_keys: list) -> list:
                 """Return all Python file keys from merged_blob."""
@@ -15073,12 +15314,14 @@ root.render(<App />);
                             _src2 = _imp_re.sub(_norm, _src)
                             return _src2, _fixes
                         try:
+                            _lui_tsx_before_norm = _lui_tsx
                             _lui_tsx, _nrm_fixes = _normalize_import_braces(_lui_tsx)
                             if _nrm_fixes:
                                 _lui_changed = True
                                 narrate("Juniper Ryle", f"RULES REPAIR (deterministic): Normalized {_nrm_fixes} import brace block(s) — removed dangling/leading/trailing commas and empty entries left by prior deterministic edits (prevents esbuild 'Expected identifier but found \",\"').")
                         except Exception as _nrme:
-                            narrate("Juniper Ryle", f"RULES REPAIR (deterministic): Import-brace normalization skipped due to internal error: {_nrme}")
+                            _lui_tsx = _lui_tsx_before_norm if '_lui_tsx_before_norm' in locals() else _lui_tsx
+                            narrate("Juniper Ryle", f"RULES REPAIR (deterministic): Import-brace normalization REVERTED due to internal error: {_nrme} — restored previous state")
 
                         # FIX 2: getCurrentPosition() called without timeout options arg.
                         # Build gate looks for `timeout:` in the 400 chars after the call.
@@ -16134,11 +16377,11 @@ root.render(<App />);
                     _map_height_errors = [e for e in layout_errors if "Leaflet map container" in e and "no explicit height" in e]
                     if _map_height_errors:
                         _map_tsx = merged_blob.get("index.tsx", "")
-                        # Only add style if no style attribute exists, to avoid duplicates
                         _map_fixed = re.sub(
                             r'<div\b([^>]*\bref=\{(\w+)\}[^>]*?)(?<!\bstyle=\{[^}]*)>',
                             lambda m: m.group(0) if 'height' in m.group(1) or 'h-' in m.group(1) or 'style=' in m.group(1) else m.group(0).replace('>', ' style={{height:"480px",width:"100%"}}>'),
-                            _map_tsx
+                            _map_tsx,
+                            flags=re.DOTALL
                         )
                         if _map_fixed != _map_tsx:
                             merged_blob["index.tsx"] = _map_fixed
@@ -16151,9 +16394,50 @@ root.render(<App />);
                     _geo_errors = [e for e in rules_errors if "GEOLOCATION TIMEOUT MANDATE" in e]
                     if _geo_errors:
                         _geo_tsx = merged_blob.get("index.tsx", "")
-                        _geo_fixed = re.sub(r'navigator\.geolocation\.getCurrentPosition\s*\(\s*([^,]+)\s*,\s*([^,)]+)\s*\)', r'navigator.geolocation.getCurrentPosition(\1, \2, { timeout: 8000, maximumAge: 30000 })', _geo_tsx)
-                        if _geo_fixed != _geo_tsx:
-                            merged_blob["index.tsx"] = _geo_fixed
+                        _geo_changed = False
+                        _geo_pattern = re.compile(r'navigator\.geolocation\.getCurrentPosition\s*\(')
+                        _geo_matches = list(_geo_pattern.finditer(_geo_tsx))
+                        _geo_new_tsx = _geo_tsx
+                        _geo_offset = 0
+                        for _geo_match in _geo_matches:
+                            _geo_start = _geo_match.end() - 1
+                            _geo_pos = _geo_match.end()
+                            _geo_depth = 1
+                            _geo_args_start = _geo_pos
+                            _geo_commas = []
+                            while _geo_pos < len(_geo_new_tsx) and _geo_depth > 0:
+                                _geo_char = _geo_new_tsx[_geo_pos]
+                                if _geo_char == '(':
+                                    _geo_depth += 1
+                                elif _geo_char == ')':
+                                    _geo_depth -= 1
+                                    if _geo_depth == 0:
+                                        break
+                                elif _geo_char == ',' and _geo_depth == 1:
+                                    _geo_commas.append(_geo_pos)
+                                elif _geo_char in ('"', "'", '`'):
+                                    _geo_quote = _geo_char
+                                    _geo_pos += 1
+                                    while _geo_pos < len(_geo_new_tsx):
+                                        if _geo_new_tsx[_geo_pos] == '\\':
+                                            _geo_pos += 2
+                                            continue
+                                        if _geo_new_tsx[_geo_pos] == _geo_quote:
+                                            break
+                                        _geo_pos += 1
+                                _geo_pos += 1
+                            _geo_args_end = _geo_pos
+                            _geo_args = _geo_new_tsx[_geo_args_start:_geo_args_end]
+                            if 'timeout' not in _geo_args and 'maximumAge' not in _geo_args:
+                                _geo_options = '{ timeout: 8000, maximumAge: 30000 }'
+                                if len(_geo_commas) >= 2:
+                                    _geo_replacement = _geo_args.rstrip() + ', ' + _geo_options + ')'
+                                else:
+                                    _geo_replacement = _geo_args + ', ' + _geo_options + ')'
+                                _geo_new_tsx = _geo_new_tsx[:_geo_args_start] + _geo_replacement + _geo_new_tsx[_geo_args_end+1:]
+                                _geo_changed = True
+                        if _geo_changed:
+                            merged_blob["index.tsx"] = _geo_new_tsx
                             _lui_changed = True
                             for _geo_err in _geo_errors:
                                 rules_errors.remove(_geo_err)
@@ -16254,21 +16538,8 @@ root.render(<App />);
                     # Hook ordering should be fixed by LLM repair pass instead.
 
                     # --- DETERMINISTIC REPAIR: Leaflet map in conditional render ---
-                    _map_cond_errors = [e for e in runtime_errors if "initializes Leaflet via" in e and "conditional render branch" in e]
-                    if _map_cond_errors:
-                        _map_cond_tsx = merged_blob.get("index.tsx", "")
-                        _map_cond_fixed = re.sub(
-                            r'useEffect\s*\(\s*\(\s*\)\s*=>\s*\{([^}]*)L\.map\(\s*(\w+)([^}]*)\}\s*,\s*\[\s*\]\s*\)',
-                            r'const mapCallbackRef = React.useCallback((node) => { if (!node || mapInstanceRef.current) return; mapInstanceRef.current = L.map(node, { scrollWheelZoom: false });\1\3}, []);',
-                            _map_cond_tsx,
-                            flags=re.DOTALL
-                        )
-                        if _map_cond_fixed != _map_cond_tsx:
-                            merged_blob["index.tsx"] = _map_cond_fixed
-                            _lui_changed = True
-                            for _map_cond_err in _map_cond_errors:
-                                runtime_errors.remove(_map_cond_err)
-                            narrate("Juniper Ryle", "DETERMINISTIC REPAIR: Converted useEffect map init to callback ref pattern.")
+                    # BUG: Regex [^}]* cannot handle nested braces; replacement doesn't update JSX ref
+                    # This repair silently fails or produces incomplete fixes. Let LLM repair handle it.
 
                     # --- DETERMINISTIC REPAIR: temporal frames payload (past + future) ---
                     _frames_errors = [e for e in data_errors if "returns past/historical frames" in e and "no nowcast/forecast frames" in e]
@@ -16291,21 +16562,8 @@ root.render(<App />);
                     # creating invalid JSX. Should be fixed by LLM repair pass instead.
 
                     # --- DETERMINISTIC REPAIR: synthetic grid data ---
-                    _synth_errors = [e for e in data_errors if "nested for-loop" in e and "synthesizes a uniform grid" in e]
-                    if _synth_errors:
-                        _synth_tsx = merged_blob.get("index.tsx", "")
-                        _synth_fixed = re.sub(
-                            r'for\s*\([^)]*\)\s*\{[^}]{0,400}for\s*\([^)]*\)\s*\{[^}]{0,400}L\.(?:marker|circleMarker|circle|polyline|polygon)\s*\([^}]+\}',
-                            '// TODO: Replace synthetic grid with real API data fetch',
-                            _synth_tsx,
-                            flags=re.DOTALL
-                        )
-                        if _synth_fixed != _synth_tsx:
-                            merged_blob["index.tsx"] = _synth_fixed
-                            _lui_changed = True
-                            for _synth_err in _synth_errors:
-                                data_errors.remove(_synth_err)
-                            narrate("Juniper Ryle", "DETERMINISTIC REPAIR: Removed synthetic grid marker generation.")
+                    # DISABLED: Regex [^}]+ is greedy/unbounded, eats outer braces and corrupts surrounding code.
+                    # Should be fixed by LLM repair pass.
 
                     # --- DETERMINISTIC REPAIR: skeleton view (no hooks) ---
                     # DISABLED: Naive regex [^}]* breaks on JSX expressions like {data.map()}
@@ -16313,21 +16571,8 @@ root.render(<App />);
                     # Skeleton views should be fixed by LLM repair pass instead.
 
                     # --- DETERMINISTIC REPAIR: search input without key handler ---
-                    _search_errors = [e for e in ui_errors if "Search input detected" in e and "no onKeyDown" in e]
-                    if _search_errors:
-                        _search_tsx = merged_blob.get("index.tsx", "")
-                        # Properly inject onKeyDown before the closing >
-                        _search_fixed = re.sub(
-                            r'(<input\b[^>]*(?:type=["\']search["\']|placeholder=["\'][^"\']*(?:search|city|location)["\'][^>]*?)(?<!\bonKey\w+=))>',
-                            r'\1 onKeyDown={(e) => { if (e.key === "Enter") handleSearch(); }}>',
-                            _search_tsx
-                        )
-                        if _search_fixed != _search_tsx:
-                            merged_blob["index.tsx"] = _search_fixed
-                            _lui_changed = True
-                            for _search_err in _search_errors:
-                                ui_errors.remove(_search_err)
-                            narrate("Juniper Ryle", "DETERMINISTIC REPAIR: Added onKeyDown handler to search inputs.")
+                    # DISABLED: Injects handleSearch() which doesn't exist in component scope.
+                    # Should be fixed by LLM repair pass.
 
                     # --- DETERMINISTIC REPAIR: Leaflet without useRef ---
                     _leaflet_ref_errors = [e for e in ui_errors if "Leaflet map detected but no useRef" in e]
@@ -16349,38 +16594,12 @@ root.render(<App />);
                                 narrate("Juniper Ryle", "DETERMINISTIC REPAIR: Added useRef import for Leaflet map initialization.")
 
                     # --- DETERMINISTIC REPAIR: tabs/navigation without views ---
-                    _tabs_errors = [e for e in ui_errors if "Tabs/Navigation logic detected but no distinct views" in e]
-                    if _tabs_errors:
-                        _tabs_tsx = merged_blob.get("index.tsx", "")
-                        _tabs_fixed = re.sub(
-                            r'(const\s+\w+View\s*=\s*\([^)]*\)\s*=>\s*\{)',
-                            r'\1\n  // TODO: Implement view content',
-                            _tabs_tsx,
-                            count=2
-                        )
-                        if _tabs_fixed != _tabs_tsx:
-                            merged_blob["index.tsx"] = _tabs_fixed
-                            _lui_changed = True
-                            for _tabs_err in _tabs_errors:
-                                ui_errors.remove(_tabs_err)
-                            narrate("Juniper Ryle", "DETERMINISTIC REPAIR: Added placeholder view implementations.")
+                    # DISABLED: Just adds TODO comments, doesn't actually implement views.
+                    # Should be fixed by LLM repair pass.
 
                     # --- DETERMINISTIC REPAIR: backend empty-payload guard ---
-                    _empty_errors = [e for e in rules_errors if "BACKEND EMPTY-PAYLOAD GUARD RULE" in e]
-                    if _empty_errors:
-                        _empty_app = merged_blob.get("app.py", "")
-                        _empty_fixed = re.sub(
-                            r'except[^:]*:\s*\n(?:\s*(?:logger|logging|print|narrate)[^\n]*\n)*\s*return\s*(?:\{\s*\}|\[\s*\])',
-                            'except Exception as e:\n        logger.error(f"API call failed: {e}")\n        raise HTTPException(status_code=503, detail="Service temporarily unavailable")',
-                            _empty_app,
-                            flags=re.MULTILINE
-                        )
-                        if _empty_fixed != _empty_app:
-                            merged_blob["app.py"] = _empty_fixed
-                            _lui_changed = True
-                            for _empty_err in _empty_errors:
-                                rules_errors.remove(_empty_err)
-                            narrate("Isaac Moreno", "DETERMINISTIC REPAIR: Replaced empty returns in except blocks with HTTPException(503).")
+                    # DISABLED: Replaces safe empty returns with HTTPException(503), making error handling worse.
+                    # Should be fixed by LLM repair pass.
 
                     # --- DETERMINISTIC REPAIR: ErrorBoundary naming convention ---
                     _eb_errors = [e for e in rules_errors if "ERROR BOUNDARY NAMING CONVENTION" in e]
@@ -16404,56 +16623,16 @@ root.render(<App />);
                     # multiple ResponsiveContainers exist. Should be fixed by LLM repair pass.
 
                     # --- DETERMINISTIC REPAIR: Leaflet marker plotting ---
-                    _marker_errors = [e for e in rules_errors if "LEAFLET MARKER PLOTTING RULE" in e]
-                    if _marker_errors:
-                        _marker_tsx = merged_blob.get("index.tsx", "")
-                        if "L.circleMarker(" not in _marker_tsx and "L.marker(" not in _marker_tsx:
-                            _marker_lines = _marker_tsx.splitlines()
-                            _marker_insert_idx = len(_marker_lines) - 1
-                            for _marker_i in range(len(_marker_lines) - 1, -1, -1):
-                                if "export default" in _marker_lines[_marker_i]:
-                                    _marker_insert_idx = _marker_i
-                                    break
-                            _marker_lines.insert(_marker_insert_idx, "  useEffect(() => { if (map && data) { data.forEach(item => L.circleMarker([item.lat, item.lon], {radius: 5}).addTo(map)); } }, [map, data]);")
-                            merged_blob["index.tsx"] = '\n'.join(_marker_lines)
-                            _lui_changed = True
-                            for _marker_err in _marker_errors:
-                                rules_errors.remove(_marker_err)
-                            narrate("Juniper Ryle", "DETERMINISTIC REPAIR: Added Leaflet marker plotting useEffect.")
+                    # DISABLED: References undefined variables (map, data) and looks for 'export default'
+                    # which doesn't exist in index.tsx (uses const App). Should be fixed by LLM repair pass.
 
                     # --- DETERMINISTIC REPAIR: Weather city geocoding ---
-                    _geo_city_errors = [e for e in rules_errors if "WEATHER CITY GEOCODING RULE" in e]
-                    if _geo_city_errors:
-                        _geo_city_tsx = merged_blob.get("index.tsx", "")
-                        _geo_city_fixed = re.sub(
-                            r'Region\s*[`{$]+\s*\w*\s*lat',
-                            'Region ${city}, ${state}',
-                            _geo_city_tsx
-                        )
-                        if _geo_city_fixed != _geo_city_tsx:
-                            merged_blob["index.tsx"] = _geo_city_fixed
-                            _lui_changed = True
-                            for _geo_city_err in _geo_city_errors:
-                                rules_errors.remove(_geo_city_err)
-                            narrate("Juniper Ryle", "DETERMINISTIC REPAIR: Replaced raw coordinates with city/state geocoding display.")
+                    # DISABLED: Hardcodes variable names (city, state) that may not exist in component scope.
+                    # Should be fixed by LLM repair pass.
 
                     # --- DETERMINISTIC REPAIR: Star map NASA imagery ---
-                    _star_errors = [e for e in rules_errors if "STAR MAP NASA IMAGERY RULE" in e and "missing either" in e]
-                    if _star_errors:
-                        _star_tsx = merged_blob.get("index.tsx", "")
-                        if "astronomy/skyview" not in _star_tsx:
-                            _star_lines = _star_tsx.splitlines()
-                            _star_insert_idx = len(_star_lines) - 1
-                            for _star_i in range(len(_star_lines) - 1, -1, -1):
-                                if "useEffect" in _star_lines[_star_i]:
-                                    _star_insert_idx = _star_i + 1
-                                    break
-                            _star_lines.insert(_star_insert_idx, "    fetch('/astronomy/skyview').then(r => r.json()).then(d => { const img = new Image(); img.src = d.image_url; ctx.drawImage(img, 0, 0); });")
-                            merged_blob["index.tsx"] = '\n'.join(_star_lines)
-                            _lui_changed = True
-                            for _star_err in _star_errors:
-                                rules_errors.remove(_star_err)
-                            narrate("Juniper Ryle", "DETERMINISTIC REPAIR: Added SkyView fetch and drawImage for star map.")
+                    # DISABLED: Inserts code referencing undefined `ctx` variable.
+                    # Should be fixed by LLM repair pass.
 
                     # --- RULES_COMPLIANCE / DATA_ERROR / RUNTIME_ERROR auto-fix: LLM file patch ---
                     # These errors require targeted rewrites. Errors are split by target file:
@@ -17691,6 +17870,20 @@ root.render(<App />);
                                                 narrate("Dr. Mira Kessler", "FINAL PYTHON SYNTAX REPAIR: Re-validation passed.")
                                         except SyntaxError:
                                             pass
+
+                        # ISSUE 5 FIX: FINAL VALIDATION - Check index.tsx exists and is substantial
+                        # Only run if build gate hasn't already declared success
+                        if not (_lui_res and _lui_res.get("success")):
+                            if merged_blob.get("index.tsx"):
+                                _final_tsx_len = len(merged_blob.get("index.tsx", ""))
+                                _expected_views = len(extracted_views) if extracted_views else 1
+                                _min_size = 10000 if _expected_views >= 8 else 5000
+                                if _final_tsx_len < _min_size:
+                                    narrate("Dr. Mira Kessler", f"FINAL VALIDATION FAILED: index.tsx is only {_final_tsx_len} chars (minimum {_min_size} for {_expected_views}-view module) — build incomplete")
+                                    _lui_res = {"success": False, "details": f"FINAL VALIDATION: index.tsx under minimum size ({_final_tsx_len} < {_min_size}) — module incomplete"}
+                            else:
+                                narrate("Dr. Mira Kessler", "FINAL VALIDATION FAILED: index.tsx not found in merged_blob — build incomplete")
+                                _lui_res = {"success": False, "details": "FINAL VALIDATION: index.tsx missing from merged_blob"}
 
                         # FINAL CIRCUIT BREAKER: if every remaining error has a signature
                         # already resolved by deterministic repair, the rule's guard pattern

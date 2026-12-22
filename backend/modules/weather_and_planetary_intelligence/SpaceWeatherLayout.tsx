@@ -1,97 +1,109 @@
 import React, { useState } from 'react';
-
-
-
-const SpaceWeatherLayout: React.FC = () => {
-  const [sidebarOpen, setSidebarOpen] = useState<boolean>(true);
-  const [activeSection, setActiveSection] = useState<string>('overview');
-
-  const sections: { id: string; label: string }[] = [
-    { id: 'overview', label: 'Overview' },
-    { id: 'solar-wind', label: 'Solar Wind' },
-    { id: 'geomagnetic', label: 'Geomagnetic' },
-    { id: 'aurora', label: 'Auroral Oval' },
-    { id: 'flares', label: 'Flares & CME' },
-  ];
+const SpaceweatherLayout: React.FC = () => {
+  const [sidebarOpen, setSidebarOpen] = React.useState<boolean>(true);
 
   return (
-    <div className="flex h-screen w-full overflow-hidden bg-slate-950 text-slate-100">
+    <div className="flex w-full min-h-screen bg-slate-950 text-slate-100">
+      {/* Sidebar */}
       <aside
         className={`${
           sidebarOpen ? 'w-64' : 'w-0'
-        } shrink-0 overflow-hidden border-r border-slate-800 bg-slate-900/60 transition-all duration-300`}
+        } transition-all duration-300 bg-slate-900 border-r border-slate-800 overflow-hidden flex-shrink-0`}
       >
-        <div className="flex h-full w-64 flex-col p-4">
-          <div className="mb-6 flex items-center gap-2">
-            <Sun size={20} className="text-amber-400" />
-            <span className="text-sm font-semibold tracking-wide text-slate-200">
-              SPACE WEATHER
-            </span>
-          </div>
-          <nav className="flex flex-col gap-1">
-            {sections.map((section) => (
-              <button
-                key={section.id}
-                type="button"
-                onClick={() => setActiveSection(section.id)}
-                className={`flex items-center gap-2 rounded-md px-3 py-2 text-left text-sm transition-colors ${
-                  activeSection === section.id
-                    ? 'bg-indigo-600/20 text-indigo-300 ring-1 ring-indigo-500/40'
-                    : 'text-slate-400 hover:bg-slate-800/70 hover:text-slate-200'
-                }`}
-              >
-                <Activity size={14} />
-                {section.label}
-              </button>
-            ))}
+        <div className="p-4 space-y-4">
+          <h2 className="text-sm font-semibold text-slate-400 uppercase tracking-wider">
+            Navigation
+          </h2>
+          <nav className="space-y-2">
+            <button
+              onClick={() => {}}
+              className="w-full text-left px-3 py-2 rounded-lg text-sm text-slate-300 hover:bg-slate-800 hover:text-white transition-colors"
+            >
+              Solar Activity
+            </button>
+            <button
+              onClick={() => {}}
+              className="w-full text-left px-3 py-2 rounded-lg text-sm text-slate-300 hover:bg-slate-800 hover:text-white transition-colors"
+            >
+              Geomagnetic Field
+            </button>
+            <button
+              onClick={() => {}}
+              className="w-full text-left px-3 py-2 rounded-lg text-sm text-slate-300 hover:bg-slate-800 hover:text-white transition-colors"
+            >
+              Aurora Forecast
+            </button>
+            <button
+              onClick={() => {}}
+              className="w-full text-left px-3 py-2 rounded-lg text-sm text-slate-300 hover:bg-slate-800 hover:text-white transition-colors"
+            >
+              Radiation Belts
+            </button>
           </nav>
-          <div className="mt-auto rounded-md border border-slate-800 bg-slate-900 p-3">
-            <p className="text-xs uppercase tracking-wider text-slate-500">
-              Data Source
-            </p>
-            <p className="mt-1 text-xs text-slate-400">NOAA SWPC · Live Feed</p>
-          </div>
         </div>
       </aside>
 
-      <div className="flex min-w-0 flex-1 flex-col">
-        <header className="flex shrink-0 items-center justify-between border-b border-slate-800 bg-slate-900/40 px-6 py-4">
-          <div className="flex items-center gap-3">
+      {/* Main Content */}
+      <div className="flex-1 flex flex-col min-w-0">
+        {/* Header */}
+        <header className="bg-slate-900 border-b border-slate-800 px-6 py-4 flex items-center justify-between">
+          <div className="flex items-center gap-4">
             <button
-              type="button"
               onClick={() => setSidebarOpen((prev) => !prev)}
-              aria-label="Toggle sidebar"
-              className="rounded-md border border-slate-700 p-2 text-slate-400 transition-colors hover:bg-slate-800 hover:text-slate-100"
+              className="p-2 rounded-lg hover:bg-slate-800 text-slate-400 hover:text-white transition-colors"
             >
-              {sidebarOpen ? <PanelLeftClose size={16} /> : <Menu size={16} />}
+              <svg
+                width="20"
+                height="20"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              >
+                <line x1="3" y1="12" x2="21" y2="12" />
+                <line x1="3" y1="6" x2="21" y2="6" />
+                <line x1="3" y1="18" x2="21" y2="18" />
+              </svg>
             </button>
             <div>
-              <h1 className="text-xl font-semibold tracking-tight text-slate-50">
+              <h1 className="text-xl font-bold text-white">
                 Space Weather Intelligence
               </h1>
-              <p className="text-xs text-slate-500">
-                Heliophysical monitoring ·{' '}
-                {sections.find((s) => s.id === activeSection)?.label ?? 'Overview'}
+              <p className="text-xs text-slate-500 mt-0.5">
+                Real-time solar and geomagnetic monitoring
               </p>
             </div>
           </div>
-          <div className="flex items-center gap-2 rounded-full border border-emerald-600/40 bg-emerald-500/10 px-3 py-1">
-            <span className="h-2 w-2 animate-pulse rounded-full bg-emerald-400" />
-            <span className="text-xs font-medium text-emerald-300">LIVE</span>
+          <div className="flex items-center gap-3">
+            <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+              <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+              LIVE
+            </span>
+            <span className="text-xs text-slate-500">
+              NOAA SWPC &bull; Updated periodically
+            </span>
           </div>
         </header>
 
-        <main className="min-h-0 flex-1 overflow-y-auto">
-          <div className="mx-auto w-full max-w-7xl px-6 py-6">
-            <section
-              id="space-weather-content"
-              data-active-section={activeSection}
-              className="min-h-[400px] w-full rounded-lg border border-slate-800 bg-slate-900/30 p-4"
-            />
-          </div>
+        {/* Page Body */}
+        <main className="flex-1 p-6 overflow-y-auto">
+          <section
+            id="spaceweather-feature-container"
+            className="w-full max-w-7xl mx-auto space-y-6"
+          >
+            {/* Feature components will be inserted here by the assembly pipeline */}
+          </section>
         </main>
+
+        {/* Footer */}
+        <footer className="bg-slate-900 border-t border-slate-800 px-6 py-3 flex items-center justify-between text-xs text-slate-600">
+          <span>Data sources: NOAA SWPC, NASA DONKI, GFZ Potsdam</span>
+          <span>Space Weather Module v1.0</span>
+        </footer>
       </div>
     </div>
   );
 };
-export default SpaceWeatherLayout;
+export default SpaceweatherLayout;

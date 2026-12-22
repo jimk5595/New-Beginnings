@@ -1044,12 +1044,16 @@ class BuildGate:
             # 7. UI Operational Check
             # SPLIT ARCHITECTURE FIX: Check all View files, not just index.tsx wrapper
             _original_tsx = blob.get("index.tsx", "")
-            _domain_view_files = [k for k in blob.keys() if k.endswith("View.tsx")]
+            # SPLIT ARCHITECTURE FIX: Collect ALL .tsx files, not just *View.tsx
+            # In the split architecture, implementation code is in sub-components
+            # (*Layout_01.tsx, *Section_02.tsx, etc.), not just the View wrappers
+            _all_tsx_files = [k for k in blob.keys() if k.endswith(".tsx")]
             
-            # Aggregate all View file content for validation
+            # Aggregate all .tsx file content for validation
             _all_view_content = _original_tsx
-            for _view_file in _domain_view_files:
-                _all_view_content += "\n" + blob.get(_view_file, "")
+            for _tsx_file in _all_tsx_files:
+                if _tsx_file != "index.tsx":
+                    _all_view_content += "\n" + blob.get(_tsx_file, "")
             
             index_tsx = _all_view_content.lower()
             _nav_var_patterns = [

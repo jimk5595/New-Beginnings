@@ -42,3 +42,4 @@ class Config:
 
         self.MODEL_QWEN_MAX = os.getenv("QWEN_MAX_MODEL", "qwen4-max")
         self.MODEL_QWEN_PLUS = os.getenv("QWEN_PLUS_MODEL", "qwen4-max")
+        self.MODEL_QWEN_BUILDER = os.getenv("QWEN_BUILDER_MODEL", "qwen4-35b-a3b")

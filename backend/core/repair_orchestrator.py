@@ -1,4 +1,5 @@
 import json
+import ast
 import logging
 import asyncio
 import os
@@ -12,6 +13,7 @@ from core.system_status import system_monitor
 from core.integration_engine import get_registry, run_discovery_and_registration
 from validator import validate_module
 from core.validation.systems import ValidationEngine
+from core.deterministic_repair import DeterministicRepairEngine
 
 logger = logging.getLogger("RepairOrchestrator")
 
@@ -627,6 +629,87 @@ class RepairOrchestrator:
         except Exception:
             pass
 
+    def _load_architecture_contract(self, module_name: str) -> dict:
+        """
+        Load the architecture contract (contracts.json) for a module if it exists.
+        Contains exact route schemas, response shapes, and data flow mappings from
+        the build planner. Injected into repair prompts so the LLM knows exact
+        field names and types instead of guessing.
+        """
+        try:
+            contracts_path = self.backend_dir / "modules" / module_name / "contracts.json"
+            if contracts_path.exists():
+                return json.loads(contracts_path.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+        return {}
+
+    def _assemble_surgical_repair_context(self, module_name: str, item: dict, module_dir: Path) -> str:
+        """
+        Build a targeted repair context packet for the LLM containing:
+        1. The exact file content (or relevant slice if large)
+        2. The exact error message with line/column
+        3. The architecture contract (route schemas + response shapes)
+        4. Cross-side schema pairing for data-shape mismatches
+        
+        This replaces the old approach of dumping the whole codebase + generic error
+        string, which overwhelmed the 35B model and caused blind patching.
+        """
+        context_parts = []
+        
+        # 1. Load architecture contract
+        contract = self._load_architecture_contract(module_name)
+        if contract:
+            context_parts.append("ARCHITECTURE CONTRACT (exact route schemas you must match):\n")
+            # Extract routes relevant to this repair
+            target_file = item.get("file", "")
+            relevant_routes = []
+            for route in contract.get("routes", []):
+                route_file = route.get("file", "")
+                # Match if route is in the target file or if target is a TSX that consumes it
+                if target_file in route_file or (target_file.endswith(".tsx") and route.get("view")):
+                    relevant_routes.append(route)
+            
+            if relevant_routes:
+                for r in relevant_routes[:10]:  # Limit to prevent bloat
+                    context_parts.append(f"- {r.get('method', 'GET')} {r.get('path', '/unknown')}")
+                    if r.get("response_schema"):
+                        context_parts.append(f"  Response schema: {r.get('response_schema')}")
+                    if r.get("query_params"):
+                        context_parts.append(f"  Query params: {r.get('query_params')}")
+                context_parts.append("\nCRITICAL: You MUST use these exact field names in your fix.\n")
+        
+        # 2. Extract exact error coordinates
+        error_text = item.get("text", "")
+        line_match = _re.search(r'line\s+(\d+)', error_text, _re.IGNORECASE)
+        col_match = _re.search(r'column\s+(\d+)', error_text, _re.IGNORECASE)
+        if line_match:
+            error_line = int(line_match.group(1))
+            context_parts.append(f"\nERROR LOCATION: line {error_line}" + (f", col {col_match.group(1)}" if col_match else ""))
+        
+        # 3. Load target file content (or slice around error)
+        target_path = module_dir / item.get("file", "")
+        if target_path.exists():
+            try:
+                content = target_path.read_text(encoding="utf-8", errors="ignore")
+                lines = content.splitlines()
+                
+                # If file is large (>500 lines) and we have an error location, slice around it
+                if len(lines) > 500 and line_match:
+                    error_line = int(line_match.group(1))
+                    start = max(0, error_line - 30)
+                    end = min(len(lines), error_line + 30)
+                    context_parts.append(f"\nFILE CONTENT (lines {start+1}-{end} of {len(lines)}):\n")
+                    for i in range(start, end):
+                        marker = ">>> " if i + 1 == error_line else "    "
+                        context_parts.append(f"{marker}{i+1}: {lines[i]}")
+                else:
+                    context_parts.append(f"\nFILE CONTENT ({len(lines)} lines):\n{content[:8000]}")
+            except Exception:
+                pass
+        
+        return "\n".join(context_parts)
+
     def _get_prior_unresolved_attempts(self, module_name: str, issue_text: str) -> int:
         """
         Counts how many times this exact module+issue has previously been attempted
@@ -683,19 +766,39 @@ class RepairOrchestrator:
                     return domain_route_files[0].name
                 return "app.py"
             elif any(s in t for s in _fe_signals):
-                # SPLIT ARCHITECTURE: Check if module uses domain view files
-                # If *View.tsx files exist, frontend errors should target those, not index.tsx
+                # SPLIT ARCHITECTURE: Check ALL .tsx files in module directory
+                # Errors can be in subcomponents (*Layout_02.tsx, *Section_03.tsx, etc.)
+                # not just *View.tsx files
                 module_dir = self.backend_dir / "modules" / target
-                domain_view_files = list(module_dir.glob("*View.tsx"))
-                if domain_view_files:
-                    # Try to determine which view file has the error
-                    # Look for component names in error text
-                    for view_file in domain_view_files:
-                        view_name = view_file.stem.replace("View", "")
-                        if view_name.lower() in t:
-                            return view_file.name
-                    # Default to first view file if can't determine
-                    return domain_view_files[0].name
+                
+                # First, try to extract exact filename from error message
+                # Error format: "[filename.tsx]" or "filename.tsx:LINE:COL"
+                _exact_match = _re.search(r'\[([\w\-]+\.tsx)\]', text or "")
+                if _exact_match:
+                    _error_file = _exact_match.group(1)
+                    # Verify file exists
+                    if (module_dir / _error_file).exists():
+                        return _error_file
+                
+                # Try to extract from error location format
+                _loc_match = _re.search(r'([\w\-]+\.tsx):\d+:\d+', text or "")
+                if _loc_match:
+                    _error_file = _loc_match.group(1)
+                    if (module_dir / _error_file).exists():
+                        return _error_file
+                
+                # Fallback: scan all .tsx files and try to match by component name
+                all_tsx_files = list(module_dir.glob("*.tsx"))
+                if all_tsx_files:
+                    # Try to match component names in error text
+                    for tsx_file in all_tsx_files:
+                        # Extract base name without suffix (e.g., "Layout_02" from "PlanetaryExplorerAndStarMapLayout_02.tsx")
+                        base_name = tsx_file.stem
+                        # Check if this base name appears in the error text
+                        if base_name.lower() in t:
+                            return tsx_file.name
+                    # Default to index.tsx if can't determine
+                    return "index.tsx"
             return default
 
         items = []
@@ -973,86 +1076,46 @@ class RepairOrchestrator:
                 except Exception as _norm_err:
                     narrate("Dr. Mira Kessler", f"  Issue {idx} import normalization failed: {_norm_err} — falling through to LLM repair")
 
-            # FIX 5: Handle syntax errors in subcomponents by checking if the error is in a split file
-            if item["category"] == "build" and item["file"] != "index.tsx":
-                # This is a syntax error in a subcomponent file
-                # Check if the file actually has a syntax error by trying to parse it
+            # Deterministic repair engine - handles syntax errors, lucide imports, and other deterministic fixes
+            if pre_patch_content:
                 try:
-                    content = file_path.read_text(encoding="utf-8", errors="ignore")
-                    # Look for common syntax issues: incomplete objects, missing semicolons, etc.
-                    # If the error mentions "Expected ';' but found ':'", it's likely an incomplete object literal
-                    if "Expected" in item["text"] and "but found" in item["text"]:
-                        # Try to find and fix the specific line
-                        lines = content.split('\n')
-                        error_line_match = _re.search(r':(\d+):', item["text"])
-                        if error_line_match:
-                            error_line_num = int(error_line_match.group(1)) - 1
-                            if 0 <= error_line_num < len(lines):
-                                # Check if this line has an incomplete object property
-                                line = lines[error_line_num]
-                                # If line ends with property definition but no proper termination
-                                if _re.search(r':\s*\w+\s*$', line) and not line.strip().endswith((',', '}', ';')):
-                                    # Add missing comma or semicolon
-                                    lines[error_line_num] = line.rstrip() + ','
-                                    file_path.write_text('\n'.join(lines), encoding="utf-8")
-                                    narrate("Dr. Mira Kessler", f"  Issue {idx} FIXED via syntax repair (added missing comma at line {error_line_num + 1})")
-                                    item["status"] = "fixed"
-                                    item["error"] = None
-                                    fixed_count += 1
-                                    continue
-                except Exception as _syntax_err:
-                    narrate("Dr. Mira Kessler", f"  Issue {idx} syntax repair failed: {_syntax_err} — falling through to LLM repair")
-
-            # FIX 6: Add missing lucide icon imports via tsc, not LLM
-            if item["category"] == "build" and "is not exported from" in item["text"] and "lucide-react" in item["text"]:
-                try:
-                    import subprocess
-                    # Find missing icon name from error
-                    icon_match = _re.search(r'"(\w+)"\s+is not exported from', item["text"])
-                    if icon_match:
-                        missing_icon = icon_match.group(1)
-                        # Run tsc to get all missing exports
-                        tsc_result = subprocess.run(
-                            ["npx", "tsc", "--noEmit"],
-                            cwd=str(module_dir),
-                            capture_output=True,
-                            text=True,
-                            timeout=30
-                        )
-                        # Extract all missing lucide icons
-                        missing_icons = set()
-                        for line in tsc_result.stdout.split('\n'):
-                            if 'is not exported from' in line and 'lucide-react' in line:
-                                m = _re.search(r'"(\w+)"\s+is not exported from', line)
-                                if m:
-                                    missing_icons.add(m.group(1))
+                    contracts = self._load_architecture_contract(target)
+                    engine = DeterministicRepairEngine(module_dir, contracts)
+                    success, new_content, desc = engine.repair(item["file"], item["text"], pre_patch_content)
+                    
+                    if success:
+                        # Verify the fix with syntax check
+                        if item["file"].endswith('.py'):
+                            try:
+                                ast.parse(new_content)
+                            except SyntaxError as se:
+                                narrate("Dr. Mira Kessler", f"  Issue {idx} deterministic repair rejected: syntax error at line {se.lineno}")
+                                success = False
                         
-                        if missing_icons:
-                            # Add missing imports to the file
-                            content = file_path.read_text(encoding="utf-8", errors="ignore")
-                            # Find or create lucide-react import
-                            lucide_import_match = _re.search(r'import\s*\{([^}]*)\}\s*from\s*[\'"]lucide-react[\'"]', content)
-                            if lucide_import_match:
-                                existing_imports = lucide_import_match.group(1)
-                                new_imports = existing_imports + ', ' + ', '.join(sorted(missing_icons))
-                                content = content.replace(lucide_import_match.group(0), 
-                                    f'import {{{new_imports}}} from \'lucide-react\'')
-                            else:
-                                # Add new import at top
-                                content = f'import {{ {", ".join(sorted(missing_icons))} }} from \'lucide-react\';\n' + content
-                            
-                            file_path.write_text(content, encoding="utf-8")
-                            narrate("Dr. Mira Kessler", f"  Issue {idx} FIXED via tsc lucide import repair (added {len(missing_icons)} icon(s))")
+                        elif item["file"].endswith(('.tsx', '.ts')):
+                            # Check for balanced braces/parens
+                            if new_content.count('{') != new_content.count('}'):
+                                narrate("Dr. Mira Kessler", f"  Issue {idx} deterministic repair rejected: unbalanced braces")
+                                success = False
+                            elif new_content.count('(') != new_content.count(')'):
+                                narrate("Dr. Mira Kessler", f"  Issue {idx} deterministic repair rejected: unbalanced parentheses")
+                                success = False
+                        
+                        if success:
+                            file_path.write_text(new_content, encoding="utf-8")
+                            narrate("Dr. Mira Kessler", f"  Issue {idx} FIXED via deterministic repair: {desc}")
                             item["status"] = "fixed"
                             item["error"] = None
+                            item["fix_summary"] = desc
                             fixed_count += 1
                             continue
-                except Exception as _tsc_err:
-                    narrate("Dr. Mira Kessler", f"  Issue {idx} tsc lucide repair failed: {_tsc_err} — falling through to LLM repair")
+                except Exception as _det_err:
+                    narrate("Dr. Mira Kessler", f"  Issue {idx} deterministic repair failed: {_det_err} — falling through to LLM repair")
 
+            surgical_ctx = self._assemble_surgical_repair_context(target, item, module_dir)
             patch_result = await loop.run_in_executor(
                 None,
-                lambda _item=item: RUN_SINGLE_ISSUE_PATCH(target, _item["file"], _item["text"], str(module_dir)),
+                lambda _item=item, _ctx=surgical_ctx: RUN_SINGLE_ISSUE_PATCH(target, _item["file"], _item["text"], str(module_dir), surgical_context=_ctx),
             )
             
             # PATCH GUARD: Prevent patches that strip *View imports or inject stubs

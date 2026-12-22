@@ -1,186 +1,295 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-
-
-
 const WeatherLayoutThirdSectionRa_03:  React.FC = () => {
-  const [radarData, setRadarData] = useState<{past_frames:any[],nowcast_frames:any[]}>({past_frames:[],nowcast_frames:[]});
-  const [currentIdx, setCurrentIdx] = useState(0);
-  const [playing, setPlaying] = useState(false);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string|null>(null);
-  const [coords, setCoords] = useState<{lat:number,lon:number}|null>(null);
-  const [layers, setLayers] = useState({radar:true,clouds:false,temp:false,wind:false,precip:false});
-  const [owmKey, setOwmKey] = useState('');
-  const [outlook, setOutlook] = useState<any[]>([]);
   const mapRef = React.useRef<any>(null);
   const radarLayerRef = React.useRef<any>(null);
-  const overlayRefs = React.useRef<Record<string,any>>({});
-  const allFramesRef = React.useRef<any[]>([]);
-  const coordsRef = React.useRef<{lat:number,lon:number}>({lat:40.7128,lon:-74.0060});
-  const playTimerRef = React.useRef<any>(null);
+  const overlayLayerRef = React.useRef<any>(null);
+  const markerLayerRef = React.useRef<any>(null);
+  const intervalRef = React.useRef<ReturnType<typeof setInterval> | null>(null);
+  const containerRef = React.useRef<HTMLDivElement>(null);
 
-  const fetchRadar = React.useCallback(async (lat:number, lon:number) => {
+  const [radarFrames, setRadarFrames] = React.useState<any[]>([]);
+  const [currentFrameIdx, setCurrentFrameIdx] = React.useState(0);
+  const [isPlaying, setIsPlaying] = React.useState(false);
+  const [activeLayer, setActiveLayer] = React.useState('radar');
+  const [loading, setLoading] = React.useState(true);
+  const [error, setError] = React.useState<string | null>(null);
+  const [frameTimestamp, setFrameTimestamp] = React.useState('');
+  const [pastCount, setPastCount] = React.useState(0);
+  const [nowcastCount, setNowcastCount] = React.useState(0);
+  const [mapReady, setMapReady] = React.useState(false);
+  const [coords, setCoords] = React.useState<{ lat: number; lon: number } | null>(null);
+  const coordsRef = React.useRef<{ lat: number; lon: number }>({ lat: 40.7128, lon: -74.006 });
+
+  const initMap = React.useCallback((node: HTMLDivElement | null) => {
+    if (!node || mapRef.current) return;
+    const c = coordsRef.current;
+    const map = (window as any).L.map(node, {
+      zoomControl: true,
+      scrollWheelZoom: true,
+      minZoom: 2,
+      maxZoom: 12
+    }).setView([c.lat, c.lon], 6);
+    (window as any).L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+      attribution: '© OpenStreetMap'
+    }).addTo(map);
+    markerLayerRef.current = (window as any).L.layerGroup().addTo(map);
+    mapRef.current = map;
+    setTimeout(() => map.invalidateSize(), 150);
+    setMapReady(true);
+  }, []);
+
+  const fetchRadarData = React.useCallback(async (lat: number, lon: number) => {
     try {
       const res = await fetch(`/api/weather_and_planetary_intelligence/weather/radar?lat=${lat}&lon=${lon}`);
-      if (!res.ok) throw new Error('Radar service unavailable');
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
       const past = Array.isArray(data.past_frames) ? data.past_frames : [];
       const nowcast = Array.isArray(data.nowcast_frames) ? data.nowcast_frames : [];
-      setRadarData({past_frames:past, nowcast_frames:nowcast});
-      allFramesRef.current = [...past, ...nowcast];
-      setCurrentIdx(Math.max(0, past.length - 1));
-      if (data.owm_api_key) setOwmKey(data.owm_api_key);
-      setError(null);
-    } catch (e:any) {
-      setError(e?.message || 'Radar acquisition failed');
-    } finally { setLoading(false); }
-    try {
-      const omRes = await fetch(`https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}&hourly=precipitation_probability&forecast_hours=6&timezone=auto`);
-      if (omRes.ok) {
-        const om = await omRes.json();
-        const times = om?.hourly?.time ?? [];
-        const probs = om?.hourly?.precipitation_probability ?? [];
-        setOutlook(times.slice(0,6).map((t:string,i:number)=>({time:new Date(t).toLocaleTimeString('en-US',{hour:'numeric',minute:'2-digit'}),prob:probs[i] ?? 0})));
+      const allFrames = [...past, ...nowcast];
+      setPastCount(past.length);
+      setNowcastCount(nowcast.length);
+      setRadarFrames(allFrames);
+      if (allFrames.length > 0) {
+        setCurrentFrameIdx(past.length > 0 ? past.length - 1 : 0);
       }
-    } catch {}
+      setError(null);
+    } catch (e: any) {
+      setError(e?.message || 'Radar data unavailable');
+      setRadarFrames([]);
+    } finally {
+      setLoading(false);
+    }
   }, []);
 
   React.useEffect(() => {
-    const timeout = setTimeout(() => { setLoading(false); setError(prev => prev ?? 'Location timed out — showing default region.'); fetchRadar(coordsRef.current.lat, coordsRef.current.lon); }, 9000);
-    if (!navigator.geolocation) { clearTimeout(timeout); fetchRadar(coordsRef.current.lat, coordsRef.current.lon); return; }
+    if (!navigator.geolocation) {
+      coordsRef.current = { lat: 40.7128, lon: -74.006 };
+      setCoords(coordsRef.current);
+      fetchRadarData(coordsRef.current.lat, coordsRef.current.lon);
+      return;
+    }
     navigator.geolocation.getCurrentPosition(
-      (pos) => { clearTimeout(timeout); const c = {lat:pos.coords.latitude, lon:pos.coords.longitude}; coordsRef.current = c; setCoords(c); fetchRadar(c.lat, c.lon); },
-      () => { clearTimeout(timeout); setError('Location denied — showing default region.'); fetchRadar(coordsRef.current.lat, coordsRef.current.lon); },
-      {timeout:8000, maximumAge:30000}
+      (pos) => {
+        const c = { lat: pos.coords.latitude, lon: pos.coords.longitude };
+        coordsRef.current = c;
+        setCoords(c);
+        fetchRadarData(c.lat, c.lon);
+      },
+      () => {
+        coordsRef.current = { lat: 40.7128, lon: -74.006 };
+        setCoords(coordsRef.current);
+        fetchRadarData(coordsRef.current.lat, coordsRef.current.lon);
+      },
+      { timeout: 8000, maximumAge: 30000 }
     );
-    return () => clearTimeout(timeout);
-  }, [fetchRadar]);
+  }, [fetchRadarData]);
 
   React.useEffect(() => {
-    const iv = setInterval(() => { const c = coordsRef.current; fetchRadar(c.lat, c.lon); }, 60000);
-    return () => clearInterval(iv);
-  }, [fetchRadar]);
-
-  const mapCallbackRef = React.useCallback((node: HTMLDivElement|null) => {
-    if (!node || mapRef.current) return;
-    const {lat, lon} = coordsRef.current;
-    const map = L.map(node, {scrollWheelZoom:true}).setView([lat, lon], 7);
-    L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png', {attribution:'©CartoDB ©OpenStreetMap', maxZoom:18}).addTo(map);
-    mapRef.current = map;
-    setTimeout(() => map.invalidateSize(), 150);
-  }, []);
+    if (!mapReady || radarFrames.length === 0 || !mapRef.current) return;
+    if (radarLayerRef.current) {
+      mapRef.current.removeLayer(radarLayerRef.current);
+      radarLayerRef.current = null;
+    }
+    const frame = radarFrames[currentFrameIdx];
+    if (!frame || !frame.path) return;
+    const tileUrl = frame.path.replace('/{z}/{x}/{y}/', '/{z}/{x}/{y}/') + '/{z}/{x}/{y}/6.png';
+    radarLayerRef.current = (window as any).L.tileLayer(tileUrl, {
+      opacity: activeLayer === 'radar' ? 0.7 : 0,
+      zIndex: 300
+    }).addTo(mapRef.current);
+    if (frame.time) {
+      const d = new Date(frame.time * 1000);
+      setFrameTimestamp(d.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' }));
+    }
+  }, [mapReady, currentFrameIdx, radarFrames, activeLayer]);
 
   React.useEffect(() => {
-    if (!mapRef.current || !coords) return;
-    mapRef.current.setView([coords.lat, coords.lon], mapRef.current.getZoom());
+    if (!mapReady || !mapRef.current) return;
+    if (overlayLayerRef.current) {
+      mapRef.current.removeLayer(overlayLayerRef.current);
+      overlayLayerRef.current = null;
+    }
+    const owmKey = typeof process !== 'undefined' ? '' : '';
+    const layerMap: Record<string, string> = {
+      clouds: 'clouds_new',
+      temperature: 'temp_new',
+      wind: 'wind_new',
+      precipitation: 'precipitation_new'
+    };
+    const layerName = layerMap[activeLayer];
+    if (layerName && owmKey) {
+      overlayLayerRef.current = (window as any).L.tileLayer(
+        `https://tile.openweathermap.org/map/${layerName}/{z}/{x}/{y}.png?appid=${owmKey}`,
+        { opacity: 0.6, zIndex: 200 }
+      ).addTo(mapRef.current);
+    }
+    return () => {
+      if (overlayLayerRef.current && mapRef.current) {
+        mapRef.current.removeLayer(overlayLayerRef.current);
+        overlayLayerRef.current = null;
+      }
+    };
+  }, [activeLayer, mapReady]);
+
+  React.useEffect(() => {
+    if (isPlaying && radarFrames.length > 1) {
+      intervalRef.current = setInterval(() => {
+        setCurrentFrameIdx(prev => (prev + 1) % radarFrames.length);
+      }, 400);
+    } else if (intervalRef.current) {
+      clearInterval(intervalRef.current);
+      intervalRef.current = null;
+    }
+    return () => {
+      if (intervalRef.current) clearInterval(intervalRef.current);
+    };
+  }, [isPlaying, radarFrames.length]);
+
+  React.useEffect(() => {
+    if (coords && mapRef.current) {
+      mapRef.current.setView([coords.lat, coords.lon], 6);
+    }
   }, [coords]);
 
-  React.useEffect(() => {
-    if (!map) return;
-    const frames = allFramesRef.current;
-    const frame = frames[currentIdx];
-    if (radarLayerRef.current) { map.removeLayer(radarLayerRef.current); radarLayerRef.current = null; }
-    if (layers.radar && frame?.path) {
-      radarLayerRef.current = L.tileLayer(`https://tilecache.rainviewer.com${frame.path}/256/{z}/{x}/{y}/2/1_1.png`, {opacity:0.75, zIndex:300, attribution:'©RainViewer'}).addTo(map);
+  const handleLayerToggle = (layer: string) => {
+    setActiveLayer(layer);
+    if (radarLayerRef.current && mapRef.current) {
+      radarLayerRef.current.setOpacity(layer === 'radar' ? 0.7 : 0);
     }
-    const defs: Record<string,string> = {clouds:'clouds_new', temp:'temp_new', wind:'wind_new', precip:'precipitation_new'};
-    Object.entries(defs).forEach(([key, layerName]) => {
-      const enabled = key === 'clouds' ? layers.clouds : key === 'temp' ? layers.temp : key === 'wind' ? layers.wind : layers.precip;
-      if (overlayRefs.current[key]) { map.removeLayer(overlayRefs.current[key]); delete overlayRefs.current[key]; }
-      if (enabled && owmKey) {
-        overlayRefs.current[key] = L.tileLayer(`https://tile.openweathermap.org/map/${layerName}/{z}/{x}/{y}.png?appid=${owmKey}`, {opacity:0.55, zIndex:250, attribution:'©OpenWeatherMap'}).addTo(map);
-      }
-    });
-  }, [currentIdx, layers, owmKey, radarData]);
+  };
 
-  React.useEffect(() => {
-    if (playTimerRef.current) clearInterval(playTimerRef.current);
-    if (playing) {
-      playTimerRef.current = setInterval(() => {
-        setCurrentIdx(prev => (prev + 1) % Math.max(1, allFramesRef.current.length));
-      }, 400);
-    }
-    return () => { if (playTimerRef.current) clearInterval(playTimerRef.current); };
-  }, [playing]);
-
-  const allFrames = allFramesRef.current;
-  const activeFrame = allFrames[currentIdx];
-  const isForecast = currentIdx >= radarData.past_frames.length;
-  const frameTime = activeFrame?.time ? new Date(activeFrame.time * 1000).toLocaleTimeString('en-US',{hour:'2-digit',minute:'2-digit'}) : '--:--';
-  const toggleLayer = (k:keyof typeof layers) => setLayers(prev => ({...prev, [k]:!prev[k]}));
-  const layerDefs: {key:keyof typeof layers, label:string, icon:React.ReactNode}[] = [
-    {key:'radar', label:'Radar', icon:<CloudRain size={14}/>},
-    {key:'clouds', label:'Clouds', icon:<Cloud size={14}/>},
-    {key:'temp', label:'Temperature', icon:<Thermometer size={14}/>},
-    {key:'wind', label:'Wind', icon:<Wind size={14}/>},
-    {key:'precip', label:'Precipitation', icon:<Droplets size={14}/>},
+  const layers = [
+    { id: 'radar', label: 'Radar', icon: '🌧️' },
+    { id: 'clouds', label: 'Clouds', icon: '☁️' },
+    { id: 'temperature', label: 'Temp', icon: '🌡️' },
+    { id: 'wind', label: 'Wind', icon: '💨' },
+    { id: 'precipitation', label: 'Precip', icon: '🌱' }
   ];
 
   return (
-    <div className="w-full bg-slate-900/60 border border-slate-700/50 rounded-2xl p-4 backdrop-blur-sm">
-      <div className="flex flex-wrap items-center justify-between gap-3 mb-3">
-        <div className="flex items-center gap-2">
-          <Radio size={18} className="text-cyan-400"/>
-          <h3 className="text-lg font-semibold text-slate-100">Live Atmospheric Radar</h3>
-          {!isForecast && activeFrame && <span className="px-2 py-0.5 text-[10px] font-bold bg-red-500/20 text-red-400 rounded-full animate-pulse">LIVE</span>}
-          {isForecast && <span className="px-2 py-0.5 text-[10px] font-bold bg-amber-500/20 text-amber-400 rounded-full">FORECAST</span>}
+    <div className="w-full" style={{ minHeight: '520px' }}>
+      <div className="flex items-center justify-between mb-3 px-1">
+        <h3 className="text-lg font-semibold text-white flex items-center gap-2">
+          <span>🛰️</span> Live Atmospheric Radar
+        </h3>
+        <div className="flex items-center gap-2 text-xs text-slate-400">
+          <span>Past: {pastCount} frames</span>
+          <span>|</span>
+          <span>{nowcastCount > 0 ? `Forecast: ${nowcastCount} frames` : 'No forecast data'}</span>
         </div>
-        <div className="flex flex-wrap gap-1.5">
-          {layerDefs.map(ld => (
-            <button key={ld.key} onClick={() => toggleLayer(ld.key)}
-              className={`flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium transition-colors border ${layers[ld.key] ? 'bg-cyan-500/20 text-cyan-300 border-cyan-500/40' : 'bg-slate-800/60 text-slate-400 border-slate-700 hover:text-slate-200'}`}>
-              {ld.icon}{ld.label}
+      </div>
+
+      <div className="relative rounded-xl overflow-hidden border border-slate-700" style={{ height: '480px', width: '100%', maxHeight: '70vh' }}>
+        {loading && (
+          <div className="absolute inset-0 z-50 flex items-center justify-center bg-slate-900/80">
+            <div className="text-slate-300 text-sm flex items-center gap-2">
+              <span className="animate-spin">⏳</span> Loading radar data...
+            </div>
+          </div>
+        )}
+        {error && !loading && (
+          <div className="absolute top-3 left-1/2 -translate-x-1/2 z-50 bg-red-900/80 text-red-200 text-xs px-3 py-1.5 rounded-lg">
+            {error} — retrying with fallback
+          </div>
+        )}
+        <div ref={initMap} style={{ height: '100%', width: '100%' }} />
+
+        {/* Layer Toggle Buttons */}
+        <div className="absolute top-3 right-3 z-[1000] flex flex-col gap-1.5">
+          {layers.map(l => (
+            <button
+              key={l.id}
+              onClick={() => handleLayerToggle(l.id)}
+              className={`px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors ${
+                activeLayer === l.id
+                  ? 'bg-blue-600 text-white shadow-lg'
+                  : 'bg-slate-800/90 text-slate-300 hover:bg-slate-700'
+              }`}
+            >
+              {l.icon} {l.label}
             </button>
           ))}
         </div>
+
+        {/* Map Legend */}
+        <div className="absolute bottom-20 left-3 z-[1000] bg-slate-900/85 rounded-lg px-3 py-2 text-xs text-slate-300 pointer-events-none">
+          <div className="font-semibold mb-1 text-slate-200">Active Layer</div>
+          <div className="capitalize">{activeLayer}</div>
+        </div>
       </div>
-      {error && <div className="mb-2 px-3 py-1.5 text-xs text-amber-300 bg-amber-500/10 border border-amber-500/30 rounded-lg">{error}</div>}
-      <div className="relative rounded-xl overflow-hidden border border-slate-700/50">
-        <div ref={mapCallbackRef} style={{height:'480px', width:'100%', maxHeight:'70vh'}}/>
-        {loading && (
-          <div className="absolute inset-0 flex items-center justify-center bg-slate-900/70 z-[1000]">
-            <div className="flex items-center gap-2 text-slate-300 text-sm"><Loader2 size={18} className="animate-spin"/>Acquiring radar telemetry...</div>
-          </div>
-        )}
-      </div>
-      <div className="mt-3 flex flex-wrap items-center gap-3">
-        <button onClick={() => setPlaying(p => !p)} disabled={allFrames.length === 0}
-          className="flex items-center gap-1.5 px-4 py-2 rounded-lg bg-cyan-600 hover:bg-cyan-500 disabled:opacity-40 text-white text-sm font-semibold transition-colors">
-          {playing ? <PauseCircle size={16}/> : <PlayCircle size={16}/>}{playing ? 'Pause' : 'Play'}
+
+      {/* Playback Controls */}
+      <div className="mt-3 flex items-center gap-3 px-1">
+        <button
+          onClick={() => setIsPlaying(!isPlaying)}
+          className="flex items-center justify-center w-10 h-10 rounded-full bg-blue-600 hover:bg-blue-500 text-white transition-colors"
+        >
+          {isPlaying ? '⏸' : '▶'}
         </button>
-        <div className="flex-1 min-w-[200px] flex items-center gap-2">
-          <span className="text-[10px] font-bold text-slate-500 tracking-wider">PAST</span>
-          <input type="range" min={0} max={Math.max(0, allFrames.length - 1)} value={currentIdx}
-            onChange={(e) => { setPlaying(false); setCurrentIdx(Number(e.target.value)); }}
-            className="flex-1 accent-cyan-500 h-1.5 cursor-pointer"/>
-          <span className="text-[10px] font-bold tracking-wider text-slate-500">
-            {radarData.nowcast_frames.length > 0 ? 'FUTURE' : 'No forecast data'}
-          </span>
+        <button
+          onClick={() => { setCurrentFrameIdx(0); setIsPlaying(false); }}
+          className="flex items-center justify-center w-8 h-8 rounded-full bg-slate-700 hover:bg-slate-600 text-white text-xs transition-colors"
+        >
+          ⏮
+        </button>
+        <button
+          onClick={() => {
+            setCurrentFrameIdx(prev => Math.max(0, prev - 1));
+            setIsPlaying(false);
+          }}
+          className="flex items-center justify-center w-8 h-8 rounded-full bg-slate-700 hover:bg-slate-600 text-white text-xs transition-colors"
+        >
+          ◀
+        </button>
+        <div className="flex-1 relative">
+          <input
+            type="range"
+            min={0}
+            max={Math.max(0, radarFrames.length - 1)}
+            value={currentFrameIdx}
+            onChange={(e) => {
+              setCurrentFrameIdx(parseInt(e.target.value, 10));
+              setIsPlaying(false);
+            }}
+            className="w-full h-2 bg-slate-700 rounded-lg appearance-none cursor-pointer accent-blue-500"
+          />
+          <div className="flex justify-between mt-1 text-xs text-slate-500">
+            <span>PAST</span>
+            <span className="text-blue-400 font-mono">{frameTimestamp || '--:--'}</span>
+            <span>{nowcastCount > 0 ? 'FORECAST' : 'NO FORECAST DATA'}</span>
+          </div>
         </div>
-        <div className="text-right">
-          <div className={`text-sm font-mono font-semibold ${isForecast ? 'text-amber-300' : 'text-cyan-300'}`}>{isForecast ? 'Forecast' : 'Observed'}: {frameTime}</div>
-          <div className="text-[10px] text-slate-500">Past: {radarData.past_frames.length} frames | Future: {radarData.nowcast_frames.length} frames</div>
-        </div>
+        <button
+          onClick={() => {
+            if (radarFrames.length > 0) setCurrentFrameIdx(radarFrames.length - 1);
+            setIsPlaying(false);
+          }}
+          className="flex items-center justify-center w-8 h-8 rounded-full bg-slate-700 hover:bg-slate-600 text-white text-xs transition-colors"
+        >
+          ⏭
+        </button>
+        <button
+          onClick={() => {
+            if (coords) fetchRadarData(coords.lat, coords.lon);
+          }}
+          className="flex items-center justify-center w-8 h-8 rounded-full bg-emerald-700 hover:bg-emerald-600 text-white text-xs transition-colors"
+        >
+          🔄
+        </button>
       </div>
-      {outlook.length > 0 && (
-        <div className="mt-4 border-t border-slate-700/50 pt-3">
-          <div className="flex items-center gap-2 mb-2">
-            <BarChart2 size={14} className="text-blue-400"/>
-            <span className="text-xs font-semibold text-slate-300">6-Hour Precipitation Outlook (Model Forecast)</span>
-          </div>
-          <div style={{display:'flex', flexWrap:'wrap', gap:'0.5rem'}}>
-            {(Array.isArray(outlook) ? outlook : []).map((o, i) => (
-              <div key={i} style={{flex:'1 1 90px', minWidth:'90px'}} className="bg-slate-800/60 border border-slate-700/50 rounded-lg p-2 text-center">
-                <div className="text-[10px] text-slate-400">{o.time}</div>
-                <div className="text-base font-bold text-blue-300">{Math.round(o.prob)}%</div>
-                <div className="mt-1 h-1.5 bg-slate-700 rounded-full overflow-hidden">
-                  <div className="h-full bg-blue-500 rounded-full" style={{width:`${Math.min(100, o.prob)}%`}}/>
-                </div>
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
+
+      {/* Frame info bar */}
+      <div className="mt-2 flex items-center justify-between px-1 text-xs text-slate-500">
+        <span>
+          Frame {radarFrames.length > 0 ? currentFrameIdx + 1 : 0} of {radarFrames.length}
+          {currentFrameIdx >= pastCount && pastCount > 0 && (
+            <span className="ml-2 text-cyan-400">(Forecast)</span>
+          )}
+        </span>
+        <span>
+          {coords ? `${coords.lat.toFixed(2)}°N, ${Math.abs(coords.lon).toFixed(2)}°${coords.lon >= 0 ? 'E' : 'W'}` : 'Locating...'}
+        </span>
+      </div>
     </div>
   );
 };

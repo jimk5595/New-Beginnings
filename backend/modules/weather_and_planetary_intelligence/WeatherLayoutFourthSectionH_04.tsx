@@ -1,217 +1,192 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-
-
-
 const WeatherLayoutFourthSectionH_04:  React.FC = () => {
-  const [hours, setHours] = useState<any[]>([]);
-  const [loading, setLoading] = useState<boolean>(true);
+  const [hourlyData, setHourlyData] = useState<any[]>([]);
+  const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [coords, setCoords] = useState<{ lat: number; lon: number } | null>(null);
-  const [locationNote, setLocationNote] = useState<string>('Detecting your location...');
-  const stripRef = React.useRef<HTMLDivElement | null>(null);
+  const scrollRef = useRef<HTMLDivElement>(null);
+
+  const getConditionIcon = (desc: string): React.ReactNode => {
+    const d = (desc || '').toLowerCase();
+    if (d.includes('thunder') || d.includes('lightning')) return <CloudLightning size={22} className="text-yellow-400" />;
+    if (d.includes('snow') || d.includes('blizzard') || d.includes('sleet') || d.includes('ice')) return <Wind size={22} className="text-blue-300" />;
+    if (d.includes('rain') || d.includes('drizzle') || d.includes('shower')) return <CloudRain size={22} className="text-blue-400" />;
+    if (d.includes('fog') || d.includes('mist') || d.includes('haze')) return <Eye size={22} className="text-gray-400" />;
+    if (d.includes('cloud') || d.includes('overcast')) return <Cloud size={22} className="text-gray-300" />;
+    if (d.includes('clear') || d.includes('sunny')) return <Sun size={22} className="text-yellow-300" />;
+    return <Cloud size={22} className="text-gray-400" />;
+  };
 
   const fetchHourly = React.useCallback(async (lat: number, lon: number) => {
     setLoading(true);
     setError(null);
-    let settled = false;
-    const guard = setTimeout(() => {
-      if (!settled) {
-        settled = true;
-        setLoading(false);
-        setError('Hourly telemetry timed out after 10 seconds.');
-      }
-    }, 10000);
     try {
       const res = await fetch(`/api/weather_and_planetary_intelligence/weather/hourly?lat=${lat}&lon=${lon}`);
-      if (!res.ok) throw new Error(`Upstream returned ${res.status}`);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
-      const items = Array.isArray(data?.items) ? data.items : [];
-      if (settled) return;
-      settled = true;
-      clearTimeout(guard);
-      setHours(items.slice(0, 48));
-      if (items.length === 0) setError('No hourly forecast returned for this location.');
+      const items = Array.isArray(data?.items) ? data.items : Array.isArray(data) ? data : [];
+      setHourlyData(items.slice(0, 48));
     } catch (e: any) {
-      if (settled) return;
-      settled = true;
-      clearTimeout(guard);
-      setError(e?.message || 'Hourly forecast service unavailable.');
-      setHours([]);
+      setError(e?.message || 'Failed to load hourly forecast');
+      setHourlyData([]);
     } finally {
-      if (!settled) { settled = true; clearTimeout(guard); }
       setLoading(false);
     }
   }, []);
 
-  React.useEffect(() => {
+  useEffect(() => {
     if (!navigator.geolocation) {
-      setLocationNote('Geolocation unsupported — enter your city in the search bar above.');
-      setLoading(false);
-      setError('Location required to load the 48-hour outlook.');
+      fetchHourly(40.7128, -74.006);
       return;
     }
     navigator.geolocation.getCurrentPosition(
       (pos) => {
-        const lat = pos.coords.latitude;
-        const lon = pos.coords.longitude;
-        setCoords({ lat, lon });
-        setLocationNote(`${lat.toFixed(2)}°, ${lon.toFixed(2)}°`);
+        fetchHourly(pos.coords.latitude, pos.coords.longitude);
       },
       () => {
-        setLocationNote('📍 Location access denied — use the search bar to enter your city.');
-        setLoading(false);
-        setError('Location required to load the 48-hour outlook.');
+        fetchHourly(40.7128, -74.006);
       },
       { timeout: 8000, maximumAge: 30000 }
     );
-  }, []);
+  }, [fetchHourly]);
 
-  React.useEffect(() => {
-    if (coords) fetchHourly(coords.lat, coords.lon);
-  }, [coords, fetchHourly]);
+  if (loading) {
+    return (
+      <div className="w-full py-6 px-4">
+        <div className="flex items-center gap-3 mb-4">
+          <Clock size={20} className="text-blue-400" />
+          <h3 className="text-lg font-semibold text-white">48-Hour Forecast</h3>
+        </div>
+        <div className="flex gap-3 overflow-hidden">
+          {Array.from({ length: 8 }).map((_, i) => (
+            <div key={i} className="flex-shrink-0 w-[140px] h-[220px] rounded-xl bg-slate-800/50 animate-pulse" />
+          ))}
+        </div>
+      </div>
+    );
+  }
 
-  const iconFor = (description: string): React.ReactNode => {
-    const d = String(description || '').toLowerCase();
-    if (d.includes('thunder') || d.includes('storm') || d.includes('lightning')) return <CloudLightning size={22} className="text-amber-300" />;
-    if (d.includes('snow') || d.includes('sleet') || d.includes('blizzard')) return <CloudSnow size={22} className="text-sky-200" />;
-    if (d.includes('rain') || d.includes('drizzle') || d.includes('shower')) return <CloudRain size={22} className="text-sky-400" />;
-    if (d.includes('fog') || d.includes('mist') || d.includes('haze')) return <Eye size={22} className="text-slate-300" />;
-    if (d.includes('partly') || d.includes('few clouds') || d.includes('broken')) return <CloudSun size={22} className="text-amber-200" />;
-    if (d.includes('cloud') || d.includes('overcast')) return <Cloud size={22} className="text-slate-300" />;
-    if (d.includes('clear') || d.includes('sun')) return <Sun size={22} className="text-amber-300" />;
-    return <Cloud size={22} className="text-slate-300" />;
-  };
-
-  const compass = (deg: number): string => {
-    const dirs = ['N', 'NNE', 'NE', 'ENE', 'E', 'ESE', 'SE', 'SSE', 'S', 'SSW', 'SW', 'WSW', 'W', 'WNW', 'NW', 'NNW'];
-    return dirs[Math.round(((Number(deg) || 0) % 360) / 22.5) % 16];
-  };
-
-  const scrollStrip = (dir: number) => {
-    if (stripRef.current) stripRef.current.scrollBy({ left: dir * 480, behavior: 'smooth' });
-  };
-
-  const num = (v: any, digits = 0): string => (typeof v === 'number' && isFinite(v) ? v.toFixed(digits) : '--');
+  if (error && hourlyData.length === 0) {
+    return (
+      <div className="w-full py-6 px-4">
+        <div className="flex items-center gap-3 mb-4">
+          <Clock size={20} className="text-blue-400" />
+          <h3 className="text-lg font-semibold text-white">48-Hour Forecast</h3>
+        </div>
+        <div className="rounded-xl bg-slate-800/40 border border-slate-700 p-6 text-center">
+          <p className="text-slate-400 text-sm mb-3">{error}</p>
+          <button
+            onClick={() => {
+              if (navigator.geolocation) {
+                navigator.geolocation.getCurrentPosition(
+                  (pos) => fetchHourly(pos.coords.latitude, pos.coords.longitude),
+                  () => fetchHourly(40.7128, -74.006),
+                  { timeout: 8000, maximumAge: 30000 }
+                );
+              } else {
+                fetchHourly(40.7128, -74.006);
+              }
+            }}
+            className="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-sm font-medium transition-colors"
+          >
+            Retry
+          </button>
+        </div>
+      </div>
+    );
+  }
 
   return (
-    <section className="w-full rounded-2xl border border-slate-700/60 bg-slate-900/70 backdrop-blur-sm shadow-xl">
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-700/60 px-5 py-4">
+    <div className="w-full py-6 px-4">
+      <div className="flex items-center justify-between mb-4">
         <div className="flex items-center gap-3">
-          <div className="rounded-lg bg-sky-500/15 p-2 ring-1 ring-sky-500/30">
-            <Clock size={20} className="text-sky-300" />
-          </div>
-          <div>
-            <h3 className="text-base font-semibold tracking-tight text-slate-100">48-Hour Forecast</h3>
-            <p className="text-xs text-slate-400">Hour-by-hour outlook · {locationNote}</p>
-          </div>
+          <Clock size={20} className="text-blue-400" />
+          <h3 className="text-lg font-semibold text-white">48-Hour Forecast</h3>
         </div>
-        <div className="flex items-center gap-2">
-          <span className="rounded-full bg-slate-800 px-3 py-1 text-[11px] font-medium text-slate-300 ring-1 ring-slate-700">
-            {hours.length} hours loaded
-          </span>
-          <button
-            type="button"
-            onClick={() => scrollStrip(-1)}
-            aria-label="Scroll earlier hours"
-            className="rounded-lg border border-slate-700 bg-slate-800 p-2 text-slate-300 transition-colors hover:border-sky-500 hover:text-sky-300"
-          >
-            <ChevronLeft size={16} />
-          </button>
-          <button
-            type="button"
-            onClick={() => scrollStrip(1)}
-            aria-label="Scroll later hours"
-            className="rounded-lg border border-slate-700 bg-slate-800 p-2 text-slate-300 transition-colors hover:border-sky-500 hover:text-sky-300"
-          >
-            <ChevronRight size={16} />
-          </button>
-          <button
-            type="button"
-            onClick={() => coords && fetchHourly(coords.lat, coords.lon)}
-            className="flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-xs font-medium text-slate-300 transition-colors hover:border-sky-500 hover:text-sky-300"
-          >
-            <RefreshCw size={14} className={loading ? 'animate-spin' : ''} /> Refresh
-          </button>
-        </div>
+        <span className="text-xs text-slate-500">{hourlyData.length} hours available</span>
       </div>
+      <div
+        ref={scrollRef}
+        className="flex gap-3 overflow-x-auto pb-4 scrollbar-thin scrollbar-track-transparent scrollbar-thumb-slate-700"
+        style={{ WebkitOverflowScrolling: 'touch' as any }}
+      >
+        {(Array.isArray(hourlyData) ? hourlyData : []).map((hour: any, idx: number) => {
+          const precipChance = typeof hour.precip_chance === 'number'
+            ? hour.precip_chance
+            : typeof hour.precip_chance_pct === 'number'
+              ? hour.precip_chance_pct
+              : 0;
+          const temp = typeof hour.temp === 'number' ? hour.temp : typeof hour.temperature === 'number' ? hour.temperature : 0;
+          const feelsLike = typeof hour.feels_like === 'number' ? hour.feels_like : temp;
+          const windSpeed = typeof hour.wind_speed === 'number' ? hour.wind_speed : 0;
+          const timeStr = hour.time || hour.label || '';
+          const desc = hour.description || '';
+          const isNow = idx === 0;
 
-      {error && (
-        <div className="mx-5 mt-4 flex items-start gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-xs text-amber-200">
-          <AlertTriangle size={16} className="mt-0.5 shrink-0" />
-          <span>{error}</span>
-        </div>
-      )}
-
-      {loading && hours.length === 0 && (
-        <div className="flex items-center gap-3 px-5 py-10 text-sm text-slate-400">
-          <Loader2 size={18} className="animate-spin text-sky-400" /> Loading hourly intelligence models...
-        </div>
-      )}
-
-      {!loading && hours.length === 0 && !error && (
-        <div className="px-5 py-10 text-sm text-slate-400">No hourly data available for this location.</div>
-      )}
-
-      {hours.length > 0 && (
-        <div
-          ref={stripRef}
-          className="flex gap-3 overflow-x-auto px-5 py-5"
-          style={{ scrollbarWidth: 'thin' }}
-        >
-          {(Array.isArray(hours) ? hours : []).map((h: any, i: number) => {
-            const pop = typeof h.precip_chance === 'number' ? h.precip_chance
-              : typeof h.precip_chance_pct === 'number' ? h.precip_chance_pct : 0;
-            const windDir = typeof h.wind_dir === 'number' ? h.wind_dir : h.wind_deg;
-            return (
-              <div
-                key={`${h.time}-${i}`}
-                className="flex min-w-[168px] shrink-0 flex-col gap-2.5 rounded-xl border border-slate-700/70 bg-gradient-to-b from-slate-800/90 to-slate-900/90 p-4 transition-colors hover:border-sky-500/60"
-              >
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-semibold uppercase tracking-wide text-sky-300">{h.time}</span>
-                  {i === 0 && <span className="rounded bg-sky-500/20 px-1.5 py-0.5 text-[10px] font-bold text-sky-300">NOW</span>}
-                </div>
-
-                <div className="flex items-center gap-2">
-                  {iconFor(h.description)}
-                  <span className="text-3xl font-light tabular-nums text-slate-50">{num(h.temp)}°</span>
-                </div>
-
-                <p className="line-clamp-2 text-[11px] leading-snug text-slate-400">{h.description || 'Conditions updating'}</p>
-
-                <div className="mt-1 space-y-1.5 border-t border-slate-700/60 pt-2.5 text-[11px]">
-                  <div className="flex items-center justify-between">
-                    <span className="flex items-center gap-1.5 text-slate-500"><Thermometer size={12} /> Feels like</span>
-                    <span className="font-medium tabular-nums text-slate-200">{num(h.feels_like)}°F</span>
-                  </div>
-                  <div className="flex items-center justify-between">
-                    <span className="flex items-center gap-1.5 text-slate-500"><Droplets size={12} /> Precip</span>
-                    <span className={`font-medium tabular-nums ${pop >= 50 ? 'text-sky-300' : 'text-slate-200'}`}>{Math.round(pop)}%</span>
-                  </div>
-                  <div className="flex items-center justify-between">
-                    <span className="flex items-center gap-1.5 text-slate-500"><Wind size={12} /> Wind</span>
-                    <span className="font-medium tabular-nums text-slate-200">
-                      {num(h.wind_speed)} mph{typeof windDir === 'number' ? ` ${compass(windDir)}` : ''}
-                    </span>
-                  </div>
-                </div>
-
-                <div className="h-1 w-full overflow-hidden rounded-full bg-slate-700/60">
-                  <div
-                    className="h-full rounded-full bg-gradient-to-r from-sky-500 to-cyan-300"
-                    style={{ width: `${Math.max(2, Math.min(100, pop))}%` }}
-                  />
-                </div>
+          return (
+            <div
+              key={idx}
+              className={`flex-shrink-0 w-[148px] rounded-xl border p-4 flex flex-col gap-2 transition-all duration-200 hover:border-blue-500/60 ${
+                isNow
+                  ? 'bg-blue-950/50 border-blue-500/50 shadow-lg shadow-blue-500/10'
+                  : 'bg-slate-800/40 border-slate-700/50'
+              }`}
+            >
+              {/* Time */}
+              <div className="flex items-center justify-between">
+                <span className={`text-xs font-semibold ${isNow ? 'text-blue-300' : 'text-slate-400'}`}>
+                  {timeStr}
+                </span>
+                {isNow && (
+                  <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-blue-500/20 text-blue-300 font-medium">
+                    NOW
+                  </span>
+                )}
               </div>
-            );
-          })}
-        </div>
-      )}
 
-      <div className="border-t border-slate-700/60 px-5 py-3 text-[11px] text-slate-500">
-        Source: OpenWeatherMap One Call 3.0 with Open-Meteo 48-hour fallback · Scroll horizontally for the full two-day outlook.
+              {/* Icon + Temperature */}
+              <div className="flex items-center gap-2">
+                {getConditionIcon(desc)}
+                <span className="text-2xl font-bold text-white">
+                  {typeof temp === 'number' ? Math.round(temp) : '--'}°
+                </span>
+              </div>
+
+              {/* Description */}
+              <p className="text-[11px] text-slate-400 leading-tight line-clamp-2 min-h-[28px]">
+                {desc || 'N/A'}
+              </p>
+
+              {/* Feels Like */}
+              <div className="flex items-center gap-1.5 text-xs">
+                <Thermometer size={13} className="text-orange-400 flex-shrink-0" />
+                <span className="text-slate-500">Feels</span>
+                <span className="text-slate-300 font-medium">
+                  {typeof feelsLike === 'number' ? Math.round(feelsLike) : '--'}°F
+                </span>
+              </div>
+
+              {/* Precipitation Chance */}
+              <div className="flex items-center gap-1.5 text-xs">
+                <Droplets size={13} className="text-cyan-400 flex-shrink-0" />
+                <span className="text-slate-500">Precip</span>
+                <span className={`font-medium ${precipChance > 50 ? 'text-cyan-300' : 'text-slate-300'}`}>
+                  {Math.round(precipChance)}%
+                </span>
+              </div>
+
+              {/* Wind Speed */}
+              <div className="flex items-center gap-1.5 text-xs">
+                <Wind size={13} className="text-emerald-400 flex-shrink-0" />
+                <span className="text-slate-500">Wind</span>
+                <span className="text-slate-300 font-medium">
+                  {typeof windSpeed === 'number' ? Math.round(windSpeed) : '--'} mph
+                </span>
+              </div>
+            </div>
+          );
+        })}
       </div>
-    </section>
+    </div>
   );
 };
 export default WeatherLayoutFourthSectionH_04;
