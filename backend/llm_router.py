@@ -2729,7 +2729,7 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                 f'    {{"name": "ViewName", "description": "...", "component_filename": "ViewNameView.tsx", "routes_file": "viewname_routes.py"}}\n'
                 f"  ],\n"
                 f'  "routes": [\n'
-                f'    {{"method": "GET", "path": "/api/endpoint", "view": "ViewName", "upstream_api": "https://api.example.com/data", "query_params": {{"param": "type"}}, "response_schema": {{"field1": "type", "field2": "type"}}}}\n'
+                f'    {{"method": "GET", "path": "/api/endpoint", "view": "ViewName", "upstream_api": "https://api.example.com/data", "query_params": {{"param": "type"}}, "response_schema": {{"field1": "type", "field2": "type"}}, "error_handling": "isolated_sources", "data_transformations": [{{"field": "timestamp", "type": "unix_to_readable", "format": "%I:%M %p"}}], "validation_rules": [{{"field": "temperature", "type": "required", "default": 0.0}}], "concurrency": "parallel"}}\n'
                 f"  ],\n"
                 f'  "env_vars": ["API_KEY_1", "API_KEY_2"],\n'
                 f'  "css_classes": ["custom-class-1", "custom-class-2"],\n'
@@ -2746,6 +2746,19 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                 f"   - upstream_api: Exact external API URL to call\n"
                 f"   - query_params: Dict of query parameters with types\n"
                 f"   - response_schema: Dict of EXACT field names and types returned (flat structure, no nesting)\n"
+                f"   - error_handling: ONE OF ['isolated_sources', 'single_source', 'no_external_api']\n"
+                f"     * 'isolated_sources': Multiple independent API calls, each wrapped in try/except, track _failed_sources list\n"
+                f"     * 'single_source': Single API call, simple try/except with fallback\n"
+                f"     * 'no_external_api': No external API, use mock data or calculations\n"
+                f"   - data_transformations: List of field transformations needed\n"
+                f"     * Each transformation: {{\"field\": \"field_name\", \"type\": \"unix_to_readable|celsius_to_fahrenheit|normalize_geojson|flatten_nested\", \"format\": \"strftime_format\" (optional), \"source\": \"nested.path\" (optional)}}\n"
+                f"     * Common types: 'unix_to_readable' (timestamps), 'celsius_to_fahrenheit' (unit conversion), 'normalize_geojson' (extract features[].properties), 'flatten_nested' (nested.path.field)\n"
+                f"   - validation_rules: List of field validation requirements\n"
+                f"     * Each rule: {{\"field\": \"field_name\", \"type\": \"required|numeric|non_negative|bounded\", \"default\": 0.0, \"min\": 0, \"max\": 100}}\n"
+                f"     * Common types: 'required' (field must exist), 'numeric' (coerce to float/int), 'non_negative' (clamp to >=0), 'bounded' (clamp to min/max range)\n"
+                f"   - concurrency: ONE OF ['parallel', 'sequential']\n"
+                f"     * 'parallel': Use asyncio.gather() for multiple independent API calls\n"
+                f"     * 'sequential': Await calls one at a time (when order matters or rate limited)\n"
                 f"3. ENV_VARS: List all API keys needed (SCREAMING_SNAKE_CASE)\n"
                 f"4. CSS_CLASSES: List module-specific custom classes\n"
                 f"5. DATA_FLOW: For each view, list which routes it calls and which response fields it displays\n\n"
@@ -5178,6 +5191,53 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                                     blueprint_routes_section += f"  Query params: {r['query_params']}\n"
                                 if r.get('response_schema'):
                                     blueprint_routes_section += f"  Response schema (flat dict): {r['response_schema']}\n"
+                                # NEW: Include error handling strategy
+                                if r.get('error_handling'):
+                                    error_handling = r['error_handling']
+                                    blueprint_routes_section += f"  Error handling: {error_handling}\n"
+                                    if error_handling == 'isolated_sources':
+                                        blueprint_routes_section += f"    → Use try/except for EACH API call independently, track _failed_sources = [], raise HTTPException(503) if all fail\n"
+                                    elif error_handling == 'single_source':
+                                        blueprint_routes_section += f"    → Single API call, simple try/except with fallback values\n"
+                                # NEW: Include data transformations
+                                if r.get('data_transformations'):
+                                    transforms = r['data_transformations']
+                                    blueprint_routes_section += f"  Data transformations required:\n"
+                                    for t in transforms:
+                                        field = t.get('field', 'unknown')
+                                        ttype = t.get('type', 'unknown')
+                                        fmt = t.get('format', '')
+                                        source = t.get('source', '')
+                                        blueprint_routes_section += f"    - {field}: {ttype}"
+                                        if fmt:
+                                            blueprint_routes_section += f" (format: {fmt})"
+                                        if source:
+                                            blueprint_routes_section += f" (from: {source})"
+                                        blueprint_routes_section += f"\n"
+                                # NEW: Include validation rules
+                                if r.get('validation_rules'):
+                                    validations = r['validation_rules']
+                                    blueprint_routes_section += f"  Validation rules:\n"
+                                    for v in validations:
+                                        field = v.get('field', 'unknown')
+                                        vtype = v.get('type', 'unknown')
+                                        default = v.get('default', '')
+                                        vmin = v.get('min', '')
+                                        vmax = v.get('max', '')
+                                        blueprint_routes_section += f"    - {field}: {vtype}"
+                                        if default:
+                                            blueprint_routes_section += f" (default: {default})"
+                                        if vmin != '' or vmax != '':
+                                            blueprint_routes_section += f" (range: {vmin}-{vmax})"
+                                        blueprint_routes_section += f"\n"
+                                # NEW: Include concurrency pattern
+                                if r.get('concurrency'):
+                                    concurrency = r['concurrency']
+                                    blueprint_routes_section += f"  Concurrency: {concurrency}\n"
+                                    if concurrency == 'parallel':
+                                        blueprint_routes_section += f"    → Use asyncio.gather() for multiple API calls\n"
+                                    elif concurrency == 'sequential':
+                                        blueprint_routes_section += f"    → Await API calls one at a time\n"
                             blueprint_routes_section += "\nCRITICAL: You MUST use these exact paths, exact query params, and return EXACTLY the fields listed in the response schema. Do not invent new field names.\n"
 
                     # Build API contracts section from extracted endpoints (generic — works for any module type)
