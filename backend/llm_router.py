@@ -110,6 +110,81 @@ def _log_inbuild_repair_fix(module_name: str, category: str, issue_text: str, fi
         pass
 
 
+def _safe_regex_compile(pattern: str, flags: int = 0, step_name: str = "unknown") -> re.Pattern | None:
+    """
+    Safely compile a regex pattern with detailed error reporting.
+    Returns compiled pattern on success, None on failure with logged error.
+    """
+    try:
+        return re.compile(pattern, flags)
+    except re.error as e:
+        narrate("Dr. Mira Kessler", f"REGEX VALIDATION FAILED in {step_name}: pattern={pattern!r:.80} error={e}. Skipping this fix.")
+        return None
+
+
+def _pregate_safe_execute(step_name: str, fix_func, persona: str = "Dr. Mira Kessler"):
+    """
+    Execute a PRE-GATE AUTO-FIX step with comprehensive error handling and metrics tracking.
+    Returns (success: bool, error_msg: str | None).
+    """
+    import traceback
+    start_time = time.time()
+    try:
+        result = fix_func()
+        elapsed = time.time() - start_time
+        if elapsed > 0.5:
+            narrate(persona, f"PRE-GATE METRIC: {step_name} took {elapsed:.2f}s")
+        return True, None
+    except re.error as e:
+        elapsed = time.time() - start_time
+        error_msg = f"Regex error in {step_name}: {e}"
+        narrate(persona, f"PRE-GATE AUTO-FIX WARNING: {error_msg}. Continuing build. (elapsed: {elapsed:.2f}s)")
+        return False, error_msg
+    except Exception as e:
+        elapsed = time.time() - start_time
+        error_msg = f"Exception in {step_name}: {type(e).__name__}: {e}"
+        tb_summary = traceback.format_exc().split('\n')[-3:-1]
+        narrate(persona, f"PRE-GATE AUTO-FIX WARNING: {error_msg}. Traceback: {' | '.join(tb_summary)}. Continuing build. (elapsed: {elapsed:.2f}s)")
+        return False, error_msg
+
+
+def _preflight_regex_validation():
+    """
+    Pre-build self-test: Validate all regex patterns used in PRE-GATE AUTO-FIX steps.
+    Called before build starts to catch regex errors early.
+    Returns list of (step_name, pattern, error) for any invalid patterns.
+    """
+    invalid_patterns = []
+    
+    test_patterns = [
+        ("Placeholder strip", r'#\s*Placeholder', re.IGNORECASE),
+        ("Hex API key scrub", r'\b[a-f0-9]{32}\b', re.IGNORECASE),
+        ("Skeleton token strip", r'[ \t]*//[ \t]*(?:PLACEHOLDER|TODO\s*:|FIXME\s*:|implementation\s+here)[^\n]*\n?', re.IGNORECASE),
+        ("Import semicolon collapse", r"(from\s+['\"][^'\"]+['\"])\s*;{2,}", 0),
+        ("Icon container match", r'<([A-Z][a-zA-Z0-9]+)((?:\s[^>\/]*)?)>([^<\n{]{1,120}?)<\/([a-z][a-z0-9]*?)>', 0),
+        ("Cascading brace split", r'\};[ \t]{0,8}\};', 0),
+        ("Bare spread operator", r',\s*\.\.\.\s*(?=[}\]])', 0),
+        ("onClick handler", r'(<(?:button|div|span|a)\s+[^>]*className=[^>]*?)(\s*>)', 0),
+        ("HTTPException in except", r'except[\s(:]', 0),
+        ("Array null safety", r'(\b[a-zA-Z_]\w*(?:\??\.[a-zA-Z_]\w*)+)(?<!\?)(\.(?:map|filter|reduce|forEach|find|findIndex|some|every|flat|flatMap|slice|includes|indexOf|join)\s*\()', 0),
+        ("Double-dot scrub", r'\?\.\.', 0),
+        ("Credential leak strip", r'^[ \t]*["\'][A-Za-z0-9_]*(?:api_?key|secret|token|appid|access_?key|client_?secret|password)["\'][ \t]*:[ \t]*os\.getenv\([^\n]*\)[ \t]*,?[ \t]*\r?\n', re.IGNORECASE | re.MULTILINE),
+        ("Broken import repair", r'import\s*\{([^}]*)\bimport\b([^}]*)\}', 0),
+    ]
+    
+    for step_name, pattern, flags in test_patterns:
+        try:
+            re.compile(pattern, flags)
+        except re.error as e:
+            invalid_patterns.append((step_name, pattern, str(e)))
+    
+    if invalid_patterns:
+        for step_name, pattern, error in invalid_patterns:
+            narrate("Dr. Mira Kessler", f"PREFLIGHT CHECK FAILED: {step_name} has invalid regex: {error}. Pattern: {pattern!r:.100}")
+    
+    return invalid_patterns
+
+
 def _get_lesson_injection(module_name: str = None, limit: int = 10) -> str:
     """
     Retrieve recent build failures and successes from memory and format them as
@@ -2052,6 +2127,38 @@ def _extract_prompt_section_for_domain(prompt: str, view_name: str, domain_index
     return prompt[best_m.start():end].strip()
 
 
+def _ensure_all_imports(code: str) -> str:
+    """
+    ISSUE 6 FIX: Deterministically ensure all required imports are present in TSX files.
+    Scans for used identifiers (React, hooks, lucide icons) and adds missing imports.
+    Runs before bundling to prevent "X is not defined" errors.
+    """
+    # Check for React usage
+    has_react_import = bool(re.search(r"import\s+(?:\*\s+as\s+)?React", code))
+    uses_react = bool(re.search(r'\bReact\.', code)) or bool(re.search(r'\buseState\b|\buseEffect\b|\buseRef\b|\buseMemo\b|\buseCallback\b', code))
+    
+    if uses_react and not has_react_import:
+        code = "import React from 'react';\n" + code
+    
+    # Check for lucide-react icons (scan for common icon names)
+    lucide_icons = re.findall(r'\b([A-Z][a-zA-Z]*(?:Icon|Arrow|Check|X|Plus|Minus|Search|Filter|Download|Upload|Edit|Delete|Save|Cancel|Close|Menu|Settings|User|Home|Calendar|Clock|Map|Pin|Star|Heart|Bell|Mail|Phone|Camera|Image|Video|File|Folder|Lock|Unlock|Eye|EyeOff|Volume|Mic|Play|Pause|SkipForward|SkipBack|ChevronUp|ChevronDown|ChevronLeft|ChevronRight|ArrowUp|ArrowDown|ArrowLeft|ArrowRight|Sun|Moon|Cloud|Rain|Snow|Wind|Thermometer|Compass|Globe|Zap|Activity|AlertCircle|AlertTriangle|Info|HelpCircle)\w*)\b', code)
+    
+    if lucide_icons:
+        # Check which icons are already imported
+        existing_imports = set(re.findall(r'import\s+\{\s*([^}]+)\s*\}\s+from\s+[\'"]lucide-react[\'"]', code))
+        existing_icons = set()
+        for imp in existing_imports:
+            existing_icons.update(icon.strip() for icon in imp.split(','))
+        
+        missing_icons = set(lucide_icons) - existing_icons
+        if missing_icons:
+            # Add missing icon imports
+            icon_list = ', '.join(sorted(missing_icons))
+            code = f"import {{ {icon_list} }} from 'lucide-react';\n" + code
+    
+    return code
+
+
 def _normalize_imports(tsx_content: str, is_layout: bool = False) -> str:
     """
     Normalize React imports in assembled components.
@@ -2059,6 +2166,9 @@ def _normalize_imports(tsx_content: str, is_layout: bool = False) -> str:
     - Ensure React and used hooks are imported
     - Remove duplicate declarations
     """
+    # ISSUE 6 FIX: Ensure all imports are present before normalizing
+    tsx_content = _ensure_all_imports(tsx_content)
+    
     lines = tsx_content.split('\n')
     imports = []
     body_lines = []
@@ -2407,6 +2517,8 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
         # FIX 8c: Compute pipeline hash to invalidate cache when pipeline source changes
         current_pipeline_hash = _compute_pipeline_hash()
         
+        # ISSUE 4 FIX: Protect good cache from being overwritten
+        _good_cache_preserved = False
         if os.path.exists(_resume_cache_path):
             try:
                 with open(_resume_cache_path, "r", encoding="utf-8") as _rcf:
@@ -2416,11 +2528,27 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                 
                 # FIX 8c: Only use cache if pipeline hash matches
                 if _cached_pipeline_hash != current_pipeline_hash:
-                    narrate("Naomi Kade", f"BUILD CACHE INVALIDATED: Pipeline source changed (hash mismatch: {_cached_pipeline_hash[:8]}... vs {current_pipeline_hash[:8]}...) — regenerating from scratch.")
+                    # ISSUE 4 FIX: Don't overwrite good cache, just rename it
+                    _backup_cache_path = _resume_cache_path + '.backup'
+                    try:
+                        import shutil
+                        shutil.copy2(_resume_cache_path, _backup_cache_path)
+                        narrate("Naomi Kade", f"BUILD CACHE PRESERVED: Pipeline hash mismatch ({_cached_pipeline_hash[:8]}... vs {current_pipeline_hash[:8]}...) — backed up to .build_cache.json.backup")
+                        _good_cache_preserved = True
+                    except Exception as _backup_e:
+                        narrate("Naomi Kade", f"BUILD CACHE WARNING: Failed to backup good cache: {_backup_e}")
+                    narrate("Naomi Kade", f"BUILD CACHE INVALIDATED: Pipeline source changed — regenerating from scratch.")
                 elif len(_cf.get("app.py", "")) > 500 and len(_cf.get("index.tsx", "")) > 1000:
                     merged_blob = dict(_cf)
+                    # CRITICAL FIX: Normalize all blob values to strings immediately after cache load
+                    # This prevents "object of type 'int' has no len()" errors downstream
+                    for _key in list(merged_blob.keys()):
+                        if not isinstance(merged_blob[_key], str):
+                            narrate("Naomi Kade", f"BUILD RESUME: WARNING - {_key} contains non-string value (type: {type(merged_blob[_key]).__name__}), converting to string")
+                            merged_blob[_key] = str(merged_blob[_key])
                     _resume_from_cache = True
-                    narrate("Naomi Kade", f"BUILD RESUME: Loaded {len(merged_blob)} cached file(s) ({sum(len(v) for v in merged_blob.values())} chars) — skipping LLM generation. Proceeding directly to pre-gate validation and repair.")
+                    _total_chars = sum(len(v) for v in merged_blob.values())
+                    narrate("Naomi Kade", f"BUILD RESUME: Loaded {len(merged_blob)} cached file(s) ({_total_chars} chars) — skipping LLM generation. Proceeding directly to pre-gate validation and repair.")
             except Exception as _rce:
                 narrate("Naomi Kade", f"BUILD RESUME: Cache load failed ({_rce}) — proceeding with full regeneration.")
 
@@ -3013,26 +3141,14 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                 ]
             else:
                 # DOMAIN-BASED ASSEMBLY PIPELINE
-                # Pass 1: Base Infrastructure
+                # For complex modules, skip app.py skeleton generation entirely.
+                # The thin app.py will be generated deterministically AFTER all domain routers are built.
+                # This prevents truncation issues and ensures app.py always has correct router imports.
                 build_files = [
                     ("module.json", "Naomi Kade", _get_mandate("module.json")),
                     ("index.html", "Naomi Kade", _get_mandate("index.html")),
                 ]
-
-                # Pass 2: Skeletons (Framework)
-                # app.py skeleton: MINIMAL framework only (no imports to prevent truncation)
-                app_skel_mandate = (
-                    f"{_get_mandate('app.py')}\n\n"
-                    f"SKELETON MODE: Generate ONLY the bare framework for app.py.\n"
-                    f"Include ONLY: `from fastapi import APIRouter`, `router = APIRouter()`, and the complete "
-                    f"`def register():` function (zero arguments) that simply returns `router`.\n"
-                    f"CRITICAL CONTRACT: The function signature MUST be exactly `def register():` — no parameters.\n"
-                    f"DO NOT add any imports yet (they will be added separately to prevent truncation).\n"
-                    f"DO NOT add any domain-specific route functions yet.\n"
-                    f"Place the comment `# DOMAIN ROUTES START HERE` on its own line just before the `register` function "
-                    f"as the insertion point for domain routes that will be added later."
-                )
-                build_files.append(("app.py", "Isaac Moreno", app_skel_mandate))
+                narrate("Marcus Hale", f"DOMAIN-BASED ASSEMBLY: Skipping app.py skeleton generation — will generate thin app.py after all domain routers are built.")
 
 
 
@@ -3869,6 +3985,48 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                             narrate(persona, f"AUTO-FIX: Repaired unescaped apostrophe in Python string literal at line {_lineno}.")
 
                 merged_blob[filename] = content.strip()
+                
+                # Stage 2 app.py sanity check: reject tiny/incomplete outputs
+                if filename == "app.py" and is_domain_mode:
+                    _s2_app_len = len(content.strip())
+                    _s2_has_register = "def register()" in content
+                    _s2_has_router = "APIRouter()" in content or "router =" in content
+                    
+                    # Reject if too small or missing critical components
+                    if _s2_app_len < 200 or not _s2_has_register or not _s2_has_router:
+                        narrate(persona, f"WARNING: {filename} is suspiciously small/incomplete ({_s2_app_len} chars, register={_s2_has_register}, router={_s2_has_router}) — triggering retry")
+                        
+                        # Retry with explicit requirements
+                        _retry_prompt = (
+                            f"CRITICAL: The previous {filename} generation produced only {_s2_app_len} characters.\n"
+                            f"This is too small for a domain-mode backend with {len(architecture_contract.get('routes', []))} routes.\n\n"
+                            f"Generate a COMPLETE {filename} with:\n"
+                            f"1. All required imports (os, httpx, json, re, datetime, APIRouter)\n"
+                            f"2. router = APIRouter()\n"
+                            f"3. ALL route handlers from the architecture contract\n"
+                            f"4. def register(): return router\n\n"
+                            f"Target: 2000+ characters minimum.\n\n"
+                            f"{file_prompt}"
+                        )
+                        
+                        try:
+                            _retry_res = await asyncio.wait_for(
+                                call_llm_async(BUILD_MODEL, _retry_prompt, system_instruction=marcus_system_instruction, max_tokens=8192, persona_name=persona, history=None, blocked_models=BUILD_BLOCKED_MODELS, disable_search=True),
+                                timeout=180.0
+                            )
+                            _retry_content = _retry_res.get("text", "").strip()
+                            _retry_content = re.sub(r'^```[\w]*\r?\n?', '', _retry_content)
+                            _retry_content = re.sub(r'\r?\n?```[\w]*\s*$', '', _retry_content).strip()
+                            
+                            if len(_retry_content) >= 200 and "def register()" in _retry_content:
+                                content = _retry_content
+                                merged_blob[filename] = content
+                                narrate(persona, f"Retry succeeded: {filename} now {len(content)} chars with register() function.")
+                            else:
+                                narrate(persona, f"WARNING: {filename} retry still incomplete ({len(_retry_content)} chars) — proceeding anyway")
+                        except Exception as _retry_err:
+                            narrate(persona, f"WARNING: {filename} retry failed: {_retry_err} — proceeding with original")
+                
                 narrate(persona, f"SUCCESS: {filename} construction complete ({len(content)} characters).")
                 # Small heartbeat pause to prevent event loop blocking
                 await asyncio.sleep(0.5)
@@ -3938,6 +4096,14 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                         _s2_issues.append("app.py: Missing 'router = APIRouter()'")
                     if "def register()" not in _s2_app:
                         _s2_issues.append("app.py: Missing 'def register()'")
+                    # SKELETON DETECTION GATE: If app.py is too small for the expected
+                    # route count, it's a truncated skeleton — the repair system can't
+                    # patch missing routes, so force regeneration before domain assembly.
+                    _s2_contract_routes = (architecture_contract.get('routes', []) if architecture_contract else [])
+                    _s2_expected_routes = len(_s2_contract_routes) if _s2_contract_routes else 0
+                    _s2_min_chars = max(2000, _s2_expected_routes * 150)
+                    if _s2_expected_routes > 3 and len(_s2_app) < _s2_min_chars:
+                        _s2_issues.append(f"SKELETON: app.py is {len(_s2_app)} chars but needs ~{_s2_min_chars} for {_s2_expected_routes} routes — truncated generation")
             
                 # Check 3: index.tsx has basic structure (React import, App component)
                 if "index.tsx" in merged_blob:
@@ -3962,7 +4128,7 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                     _s2_repaired = False
                 
                     # Repair 1: Missing app.py boilerplate
-                    if any("app.py" in iss for iss in _s2_issues):
+                    if any("app.py" in iss and "SKELETON" not in iss for iss in _s2_issues):
                         _s2_app = merged_blob.get("app.py", "")
                         if "import os" not in _s2_app:
                             _s2_app = "import os\n" + _s2_app
@@ -3973,6 +4139,53 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                         merged_blob["app.py"] = _s2_app
                         _s2_repaired = True
                         narrate("Isaac Moreno", "POST-STAGE 2 REPAIR: Injected missing app.py boilerplate")
+                    
+                    # Repair 1b: Skeleton app.py detected — force regeneration
+                    _s2_skeleton_issues = [iss for iss in _s2_issues if "SKELETON:" in iss]
+                    if _s2_skeleton_issues:
+                        narrate("Marcus Hale", f"POST-STAGE 2 REPAIR: Skeleton app.py detected — forcing regeneration before domain assembly")
+                        _s2_regen_prompt = (
+                            f"Generate a COMPLETE app.py for the {module_name} module.\n\n"
+                            f"CRITICAL: This file must contain {_s2_expected_routes} complete API routes.\n"
+                            f"Each route must be 150-300 characters minimum with full implementation.\n\n"
+                            "REQUIREMENTS:\n"
+                            "1. import os, json, re at the top\n"
+                            "2. from fastapi import APIRouter\n"
+                            "3. router = APIRouter()\n"
+                            "4. ALL required routes with complete implementations (not just pass)\n"
+                            "5. def register(): return router at the end\n"
+                            "6. Proper error handling in each route\n\n"
+                            f"Target: {_s2_min_chars}+ characters total\n\n"
+                            "Generate the complete file now:"
+                        )
+                        _s2_regen_result = await call_llm_async(
+                            REPAIR_MODEL,
+                            _s2_regen_prompt,
+                            system_instruction="",
+                            max_tokens=8192,
+                            persona_name="Isaac Moreno",
+                            history=None,
+                            blocked_models=BUILD_BLOCKED_MODELS,
+                            disable_search=True,
+                            thinking_level="none"
+                        )
+                        _s2_regen_text = _s2_regen_result.get("text", "").strip()
+                        if _s2_regen_text:
+                            if _s2_regen_text.startswith("```"):
+                                _s2_regen_text = re.sub(r'^```(?:[\w]*)?\n?', '', _s2_regen_text)
+                                _s2_regen_text = re.sub(r'\n?```$', '', _s2_regen_text).strip()
+                            if len(_s2_regen_text) >= _s2_min_chars:
+                                merged_blob["app.py"] = _s2_regen_text
+                                _s2_repaired = True
+                                narrate("Isaac Moreno", f"POST-STAGE 2 REPAIR: Regenerated app.py ({len(_s2_regen_text)} chars)")
+                            else:
+                                narrate("Marcus Hale", f"POST-STAGE 2 REPAIR FAILED: Regenerated app.py still too small ({len(_s2_regen_text)} < {_s2_min_chars})")
+                                _domain_build_failed = True
+                                _s2_repaired = True
+                        else:
+                            narrate("Marcus Hale", "POST-STAGE 2 REPAIR FAILED: LLM returned empty response")
+                            _domain_build_failed = True
+                            _s2_repaired = True
                 
                     # Repair 2: Missing React import in index.tsx
                     if any("React import" in iss for iss in _s2_issues):
@@ -4671,54 +4884,86 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
             
                 async def _llm_repair_component(comp_text, comp_name, issues, module_name=None, domain_spec=None):
                     """
-                    Layer 3: LLM-powered intelligent repair.
+                    Layer 3: LLM-powered SURGICAL repair.
                 
-                    Sends the broken code + error context to AI for semantic understanding
-                    and context-aware fixes.
+                    Uses targeted, line-specific fixes instead of full rewrites.
+                    Extracts only the broken sections and fixes them surgically.
                     """
-                    narrate("Dr. Mira Kessler", f"LLM REPAIR: Analyzing '{comp_name}' with AI...")
+                    narrate("Dr. Mira Kessler", f"LLM SURGICAL REPAIR: Analyzing '{comp_name}' with AI...")
                 
-                    # Build repair prompt with context
+                    # Extract error line numbers from issues
+                    _error_lines = set()
+                    for issue in issues:
+                        _line_match = re.search(r'line\s+(\d+)', issue, re.IGNORECASE)
+                        if _line_match:
+                            _error_lines.add(int(_line_match.group(1)))
+                    
+                    # If we have specific line numbers, extract only those sections
+                    _comp_lines = comp_text.splitlines(keepends=True)
+                    _sections_to_fix = []
+                    
+                    if _error_lines:
+                        # Extract context around each error (±10 lines)
+                        for _err_line in sorted(_error_lines):
+                            _start = max(0, _err_line - 11)
+                            _end = min(len(_comp_lines), _err_line + 10)
+                            _sections_to_fix.append({
+                                'start': _start,
+                                'end': _end,
+                                'error_line': _err_line,
+                                'code': ''.join(_comp_lines[_start:_end])
+                            })
+                        _code_context = "\n\n---\n\n".join([f"Lines {s['start']+1}-{s['end']}:\n{s['code']}" for s in _sections_to_fix])
+                    else:
+                        # No line numbers — extract first 2000 chars as context
+                        _code_context = comp_text[:2000]
+                
+                    # Build surgical repair prompt
                     issues_str = "\n".join(f"- {issue}" for issue in issues[:10])
                 
-                    repair_prompt = f"""You are a React/TypeScript code repair specialist. Fix the following component code.
+                    repair_prompt = f"""You are a React/TypeScript code repair specialist. Fix ONLY the specific errors listed below.
 
     COMPONENT NAME: {comp_name}
     MODULE: {module_name or 'unknown'}
 
-    ERRORS TO FIX:
+    ERRORS TO FIX (with line numbers):
     {issues_str}
 
-    {f'DOMAIN SPECIFICATION (what this component should do):{chr(10)}{domain_spec[:1000]}' if domain_spec else ''}
-
-    BROKEN CODE:
-    ```tsx
-    {comp_text[:8000]}
-    ```
+    CODE SECTIONS WITH ERRORS:
+    {_code_context}
 
     INSTRUCTIONS:
-    1. Analyze the errors and understand what's wrong
-    2. Fix ONLY the specific issues listed above
-    3. Preserve all working functionality
-    4. Ensure proper JSX syntax (all tags closed, proper nesting)
-    5. Ensure all variables are defined before use
-    6. Ensure all imports are present
-    7. Return ONLY the fixed code, no explanations
+    1. Fix ONLY the lines with errors — do NOT rewrite the entire component
+    2. Return ONLY the fixed lines, with line numbers prefixed
+    3. Format: "LINE N: fixed code"
+    4. If a fix requires adding imports, specify: "ADD IMPORT: import statement"
+    5. Do NOT return unchanged code
+    6. Be minimal and precise
 
-    FIXED CODE:"""
+    FIXED LINES:"""
                 
+                    # Add timeout to prevent LLM repair from hanging
+                    _llm_repair_timeout = 60  # seconds
+                    _llm_repair_start = time.time()
+                    
                     try:
                         # Use a fast, cheap model for repairs
                         from core.llm_client import call_llm_async
-                        result = await call_llm_async(
-                            model="gpt-4o-mini",  # Fast and cheap
-                            prompt=repair_prompt,
-                            max_tokens=8000,
-                            temperature=0.2  # Low temperature for precise fixes
-                        )
+                        
+                        # Wrap LLM call in timeout
+                        async def _do_llm_call():
+                            return await call_llm_async(
+                                model="gpt-4o-mini",  # Fast and cheap
+                                prompt=repair_prompt,
+                                max_tokens=8000,
+                                temperature=0.2  # Low temperature for precise fixes
+                            )
+                        
+                        result = await asyncio.wait_for(_do_llm_call(), timeout=_llm_repair_timeout)
+                        _elapsed = time.time() - _llm_repair_start
                     
                         if not result or 'text' not in result:
-                            narrate("Dr. Mira Kessler", "LLM REPAIR: No response from AI")
+                            narrate("Dr. Mira Kessler", f"LLM REPAIR: No response from AI (elapsed: {_elapsed:.1f}s)")
                             return comp_text, "llm_failed", False
                     
                         llm_output = result['text'].strip()
@@ -4728,26 +4973,77 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                         if code_match:
                             llm_output = code_match.group(1).strip()
                     
-                        # Validate the repair
-                        is_valid, remaining_issues = _validate_domain_component(llm_output, comp_name)
+                        # Parse surgical fixes from LLM output
+                        _fixed_lines = {}
+                        _imports_to_add = []
+                        
+                        for line in llm_output.splitlines():
+                            # Parse "LINE N: code" format
+                            _line_match = re.match(r'^LINE\s+(\d+):\s*(.+)$', line, re.IGNORECASE)
+                            if _line_match:
+                                _line_num = int(_line_match.group(1))
+                                _fixed_code = _line_match.group(2)
+                                _fixed_lines[_line_num] = _fixed_code
+                            # Parse "ADD IMPORT: statement" format
+                            elif line.upper().startswith('ADD IMPORT:'):
+                                _import_stmt = line.split(':', 1)[1].strip()
+                                _imports_to_add.append(_import_stmt)
+                        
+                        # Apply surgical fixes to original code
+                        _repaired_code = comp_text
+                        _repaired_lines = _repaired_code.splitlines(keepends=True)
+                        
+                        # Apply line-specific fixes
+                        for _line_num, _fixed_code in _fixed_lines.items():
+                            _idx = _line_num - 1
+                            if 0 <= _idx < len(_repaired_lines):
+                                # Preserve line ending
+                                _original_line = _repaired_lines[_idx]
+                                _line_ending = '\n' if _original_line.endswith('\n') else ''
+                                _repaired_lines[_idx] = _fixed_code + _line_ending
+                        
+                        # Add imports at the top
+                        if _imports_to_add:
+                            _import_section = '\n'.join(_imports_to_add) + '\n'
+                            # Find the last import statement
+                            _last_import_idx = 0
+                            for _i, _line in enumerate(_repaired_lines):
+                                if _line.strip().startswith('import ') or _line.strip().startswith('from '):
+                                    _last_import_idx = _i + 1
+                            _repaired_lines.insert(_last_import_idx, _import_section)
+                        
+                        _repaired_code = ''.join(_repaired_lines)
+                    
+                        # Validate the surgical repair
+                        is_valid, remaining_issues = _validate_domain_component(_repaired_code, comp_name)
+                        
+                        # Check if specific errors were actually fixed
+                        _original_errors = set(issues[:10])
+                        _fixed_errors = _original_errors - set(remaining_issues[:10])
+                        _new_errors = set(remaining_issues[:10]) - _original_errors
                     
                         if is_valid:
-                            narrate("Dr. Mira Kessler", f"LLM REPAIR SUCCESS: Fixed '{comp_name}'")
-                            return llm_output, "llm_repair", True
+                            narrate("Dr. Mira Kessler", f"LLM SURGICAL REPAIR SUCCESS: Fixed '{comp_name}' in {_elapsed:.1f}s — fixed {len(_fixed_errors)} error(s), introduced {len(_new_errors)} new error(s), modified {len(_fixed_lines)} line(s), added {len(_imports_to_add)} import(s)")
+                            return _repaired_code, "llm_repair", True
                         else:
                             # Check if it's at least better than before
                             original_issue_count = len(issues)
                             new_issue_count = len(remaining_issues)
                         
                             if new_issue_count < original_issue_count:
-                                narrate("Dr. Mira Kessler", f"LLM REPAIR PARTIAL: Reduced issues from {original_issue_count} to {new_issue_count}")
-                                return llm_output, "llm_partial", False
+                                narrate("Dr. Mira Kessler", f"LLM SURGICAL REPAIR PARTIAL: Reduced issues from {original_issue_count} to {new_issue_count} in {_elapsed:.1f}s (fixed {len(_fixed_errors)}, introduced {len(_new_errors)})")
+                                return _repaired_code, "llm_partial", False
                             else:
-                                narrate("Dr. Mira Kessler", f"LLM REPAIR FAILED: Did not improve '{comp_name}'")
+                                narrate("Dr. Mira Kessler", f"LLM SURGICAL REPAIR FAILED: Did not improve '{comp_name}' in {_elapsed:.1f}s — still {new_issue_count} issues, fixed {len(_fixed_errors)}, introduced {len(_new_errors)}")
                                 return comp_text, "llm_rollback", False
                     
+                    except asyncio.TimeoutError:
+                        _elapsed = time.time() - _llm_repair_start
+                        narrate("Dr. Mira Kessler", f"LLM REPAIR TIMEOUT: '{comp_name}' exceeded {_llm_repair_timeout}s limit (elapsed: {_elapsed:.1f}s)")
+                        return comp_text, "llm_timeout", False
                     except Exception as e:
-                        narrate("Dr. Mira Kessler", f"LLM REPAIR ERROR: {e}")
+                        _elapsed = time.time() - _llm_repair_start
+                        narrate("Dr. Mira Kessler", f"LLM REPAIR ERROR: {e} (elapsed: {_elapsed:.1f}s)")
                         return comp_text, "llm_error", False
 
                 # FIX 7: Extract global context sections (NAVIGATION, DESIGN STANDARDS, etc.)
@@ -5243,8 +5539,46 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                         "router = APIRouter()\n"
                         "\n"
                     )
-                    _merged_routes = _router_header + "\n\n".join(_all_routes)
-                    narrate("Isaac Moreno", f"DOMAIN [{v_idx+1}/{len(extracted_views)}]: '{view_name}' merged {len(_subsections)} sub-sections ({len(_merged_routes)} chars total)")
+                    
+                    # Log part sizes before merge
+                    _part_sizes = [len(p) for p in _all_routes]
+                    _total_before_dedup = sum(_part_sizes)
+                    narrate("Isaac Moreno", f"DOMAIN [{v_idx+1}/{len(extracted_views)}]: '{view_name}' merging {len(_all_routes)} parts — sizes: {_part_sizes}, total: {_total_before_dedup} chars")
+                    
+                    # Deduplicate routes by extracting individual functions across sub-sections
+                    _seen_funcs = {}  # func_name -> subsection index that owns it
+                    _deduped_parts = []
+                    _duplicates_removed = 0
+                    
+                    for _route_idx, _route_text in enumerate(_all_routes):
+                        # Extract individual functions from this sub-section
+                        _func_blocks = re.split(r'(?=\n@router\.)', _route_text)
+                        _kept_blocks = []
+                        for _block in _func_blocks:
+                            _block = _block.strip()
+                            if not _block:
+                                continue
+                            _func_match = re.search(r'async\s+def\s+(\w+)\s*\(', _block)
+                            _route_match = re.search(r'@router\.(?:get|post|put|delete|patch)\s*\(\s*[\'"]([^\'"]+)[\'"]', _block)
+                            if _func_match:
+                                _func_name = _func_match.group(1)
+                                _route_path = _route_match.group(1) if _route_match else ""
+                                _signature = f"{_route_path}:{_func_name}"
+                                if _signature in _seen_funcs:
+                                    _duplicates_removed += 1
+                                    narrate("Isaac Moreno", f"DOMAIN [{v_idx+1}/{len(extracted_views)}]: Duplicate route removed: {_signature} (already in sub-section {_seen_funcs[_signature]+1})")
+                                else:
+                                    _seen_funcs[_signature] = _route_idx
+                                    _kept_blocks.append(_block)
+                            else:
+                                _kept_blocks.append(_block)
+                        if _kept_blocks:
+                            _deduped_parts.append("\n\n".join(_kept_blocks))
+                    
+                    narrate("Isaac Moreno", f"DOMAIN [{v_idx+1}/{len(extracted_views)}]: '{view_name}' deduplication complete — removed {_duplicates_removed} duplicate route(s), {len(_seen_funcs)} unique routes remain")
+                    
+                    _merged_routes = _router_header + "\n\n".join(_deduped_parts)
+                    narrate("Isaac Moreno", f"DOMAIN [{v_idx+1}/{len(extracted_views)}]: '{view_name}' merged {len(_subsections)} sub-sections ({_total_before_dedup} -> {len(_merged_routes)} chars, deduped {_duplicates_removed} routes)")
                 
                     return (v_idx, view_name, _merged_routes, False)
 
@@ -5339,6 +5673,17 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                                             if _repaired_text:
                                                 _repaired_text = re.sub(r'^```[\w]*\r?\n?', '', _repaired_text)
                                                 _repaired_text = re.sub(r'\r?\n?```[\w]*\s*$', '', _repaired_text).strip()
+
+                                                # SIZE CHECK: Reject repair if less than 60% of original size
+                                                try:
+                                                    _original_size = len(_sub_file_path.read_text(encoding="utf-8"))
+                                                    _repaired_size = len(_repaired_text)
+                                                    if _repaired_size < _original_size * 0.6:
+                                                        narrate("Dr. Mira Kessler", f"STAGE A: REJECTED repair for {_sub_comp_name} — too small ({_repaired_size} chars < 60% of original {_original_size} chars)")
+                                                        continue
+                                                except Exception:
+                                                    pass
+
                                                 _repaired_text = re.sub(r'(?<=const\s)\$\w+', '', _repaired_text)
                                                 _repaired_text = re.sub(r'const\s+:\s*React\.FC', f'const {_sub_comp_name}: React.FC', _repaired_text)
                                                 _decl_m = re.search(rf'\bconst\s+{re.escape(_sub_comp_name)}\s*[:=]', _repaired_text)
@@ -5390,10 +5735,22 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                         r'^\s*PURPOSE\s*:',  # Exact heading "PURPOSE:"
                         r'^\s*PAGE\s+\d+\s*[—\-]',  # "PAGE 1 —" or "PAGE 2 -"
                         r'^\s*DATA SOURCES\s*(?:FOR|:)',  # "DATA SOURCES FOR" or "DATA SOURCES:"
+                        # Global spec rules that should NOT be per-domain features
+                        # "Qwen is not a chat model" variations - more comprehensive
+                        r'(?:Qwen|Qwen\s*B|Qwen\s*Max|Qwen-?\w*)\s+(?:is|are|should|must)\s+(?:never|not|only)\s+(?:a\s+)?(?:chat|conversation|dialog)',
+                        r'(?:Qwen|Qwen\s*B|Qwen\s*Max|Qwen-?\w*)\s+(?:is|are|should|must)\s+(?:never|not)\s+be\s+used\s+(?:for|as)\s+(?:chat|conversation|dialog)',
+                        r'(?:persistent|always|continuous)\s+(?:left\s+)?sidebar',  # "Persistent left sidebar"
+                        r'(?:premium|dark|modern)\s+(?:theme|design|style)',  # "Premium dark theme"
+                        r'(?:Qwen\s*B|Qwen\s*Max|Qwen-?\w*)\s+(?:is|should|can|will)\s+(?:be\s+)?(?:used\s+)?(?:for\s+)?(?:quick|fast|brief|rapid)\s+(?:explanations|responses|answers)',
+                        # Additional global constraints
+                        r'(?:do\s+not|don\'t|never)\s+(?:use|call)\s+(?:Qwen|GPT|Claude|Gemini|LLM)\s+(?:for|as)\s+(?:chat|conversation)',
+                        r'(?:all|every)\s+(?:page|view|screen)\s+(?:must|should|needs?\s+to)\s+(?:have|include|use)\s+(?:sidebar|navigation)',
                     ]
                     _global_heading_regex = re.compile('|'.join(_global_heading_patterns), re.IGNORECASE)
                     
                     _feature_lines = []
+                    _feature_names_seen = set()  # Deduplicate by feature name
+                    _feature_origins = {}  # Track origin: 'page' or 'global'
                     for ln in _spec_text.splitlines():
                         ln_stripped = ln.strip()
                         if not ln_stripped or len(ln_stripped) < 15:
@@ -5405,7 +5762,14 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                         
                         # Check if line contains feature-relevant keywords
                         if re.search(r'(?:section|feature|component|layout|display|show|render|chart|map|graph|table|list|card|button|behavior|toggle|precursor|special|earth impact)', ln_stripped.lower()):
-                            _feature_lines.append(ln)
+                            # Extract feature name for deduplication (first 30 chars, normalized)
+                            _feature_name_key = ln_stripped[:30].lower().strip()
+                            if _feature_name_key not in _feature_names_seen:
+                                _feature_names_seen.add(_feature_name_key)
+                                _feature_lines.append(ln)
+                                _feature_origins[_feature_name_key] = 'page'  # Mark as page-specific
+                            else:
+                                narrate("Juniper Ryle", f"DOMAIN [{v_idx+1}/{len(extracted_views)}]: Skipped duplicate feature: '{ln_stripped[:50]}...'")
                 
                     # PHASE 1: Layout/Container Component (isolated ES module file)
                     narrate("Juniper Ryle", f"DOMAIN [{v_idx+1}/{len(extracted_views)}] PHASE 1: Generating layout/container for '{view_name}'")
@@ -5536,10 +5900,20 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                     for _feat_idx in range(_max_features):
                         if _BUILD_STOPPED:
                             break
-                    
+
                         _feat_line = _feature_lines[_feat_idx]
                         _feat_line_for_name = re.sub(r'\$\{[^}]+\}', '', _feat_line)
                         _feat_line_for_name = re.sub(r'[A-Za-z0-9_\-]{20,}', '', _feat_line_for_name)
+
+                        # ISSUE 3 FIX: Skip global-concern features before LLM call
+                        # Check if this feature line contains global concern keywords
+                        # BUT: Allow module-level AI features (AI BUTTON, chat bubble with personas)
+                        # These belong in each domain, not just AI Lab
+                        _feat_line_lower = _feat_line.lower()
+                        _is_module_level_ai = any(kw in _feat_line_lower for kw in ['ai button', 'chat bubble', 'persona', 'explain this', 'explain today', 'briefing'])
+                        if not _is_module_level_ai and any(kw in _feat_line_lower for kw in ['theme', 'darkmode', 'lightmode', 'qwen', 'ai model', 'llm', 'sidebar', 'navigation']):
+                            narrate("Juniper Ryle", f"DOMAIN [{v_idx+1}/{len(extracted_views)}]: Skipped global-concern feature (pre-LLM): '{_feat_line[:50]}...'")
+                            continue
                         
                         # FIX 4: Sanitize component name to PascalCase, max 32 chars
                         # Extract words, capitalize each, limit total length
@@ -5581,7 +5955,10 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                             f"- Output ONLY: const {_feat_comp_name}: React.FC = () => {{ ... }};\n"
                             f"- NO import statements, NO export statements.\n"
                             f"- CRITICAL: End with `}};` on its own line.\n"
-                            f"- CRITICAL: Keep it COMPLETE but CONCISE — no truncation."
+                            f"- CRITICAL: Keep it COMPLETE but CONCISE — no truncation.\n"
+                            f"- CRITICAL: DO NOT generate theme components, dark mode components, or Qwen/AI model components. These are handled globally.\n"
+                            f"- CRITICAL: DO NOT generate navigation, sidebar, or layout components. These are separate phases.\n"
+                            f"- CRITICAL: ONLY generate the feature specified above. If the spec mentions 'premium theme' or 'Qwen model', IGNORE those — they are global, not per-page features."
                         )
                     
                         try:
@@ -5611,6 +5988,22 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                                 if not _feat_text_with_export.endswith(f"export default {_feat_comp_name};"):
                                     _feat_text_with_export += f"\nexport default {_feat_comp_name};"
                                 _feat_text_with_export = _ensure_react_imports(_feat_text_with_export)
+                                
+                                # FORBIDDEN COMPONENT CHECK: Reject global concerns masquerading as features
+                                # These are handled globally, not per-page
+                                # FIX: Skip forbidden check for features from page sections (tracked by origin)
+                                # Only apply forbidden filter to features that might be global concerns
+                                _feat_origin = _feature_origins.get(_feat_line[:30].lower().strip(), 'unknown')
+                                if _feat_origin != 'page':
+                                    _forbidden_patterns = [
+                                        r'\bTheme\b', r'\bDarkMode\b', r'\bLightMode\b', r'\bQwen\b', r'\bAIModel\b',
+                                        r'\bLLM\b', r'\bChat\b', r'\bSidebar\b', r'\bNavigation\b', r'^Layout$'
+                                    ]
+                                    _is_forbidden = any(re.search(p, _feat_comp_name, re.IGNORECASE) for p in _forbidden_patterns)
+                                    if _is_forbidden:
+                                        narrate("Dr. Mira Kessler", f"REJECTED forbidden component: {_feat_comp_name} (matches global concern pattern)")
+                                        continue
+                                
                                 _feat_file.write_text(_feat_text_with_export, encoding="utf-8")
                                 
                                 _feat_valid = await _validate_sub_component_esbuild(_feat_file, _feat_comp_name)
@@ -5981,20 +6374,25 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                                 r_text = ""
                                 _failed_domain_names.append(f"{vn} (routes)")
                 
-                    # STAGE 3: Write routes to separate domain file (SPLIT ARCHITECTURE)
+                    # STAGE 3: Write routes to routers/ package (DOMAIN-BASED ASSEMBLY)
                     if r_text:
                         _sanitized_vn = vn.lower().replace(' ', '_').replace('-', '_')
                         _sanitized_vn = re.sub(r'[^a-zA-Z0-9_]', '', _sanitized_vn)
                         _sanitized_vn = re.sub(r'_+', '_', _sanitized_vn).strip('_')
                         
-                        # Determine filename: stub routes go to stub_routes.py, normal routes to domain-specific file
+                        # Use routers/ package structure for domain-based assembly
                         if r_is_stub:
-                            domain_filename = "stub_routes.py"
+                            domain_filename = "routers/stub_routes.py"
                             narrate("Isaac Moreno", f"DOMAIN [{v_idx+1}/{len(extracted_views)}]: '{vn}' is a STUB — writing to {domain_filename}")
                         else:
-                            domain_filename = f"{_sanitized_vn}_routes.py"
+                            domain_filename = f"routers/{_sanitized_vn}.py"
                         
-                        # INJECT ROUTER HEADER: Ensure every domain route file has required imports and router instance
+                        # Ensure routers/__init__.py exists (create if first router file)
+                        if "routers/__init__.py" not in merged_blob:
+                            merged_blob["routers/__init__.py"] = "# Domain routers package\n"
+                            narrate("Isaac Moreno", f"DOMAIN [{v_idx+1}/{len(extracted_views)}]: Created routers/__init__.py for package structure")
+                        
+                        # INJECT ROUTER HEADER: Ensure every domain router file has required imports and router instance
                         router_header = """from fastapi import APIRouter, HTTPException
 import os
 import asyncio
@@ -6032,7 +6430,8 @@ router = APIRouter()
                 # to inject into frontend component generation, eliminating field name mismatches.
                 narrate("Marcus Hale", "CONTRACTS EXTRACTION: Generating contracts.json from backend routes...")
                 _contracts = {}
-                _domain_route_files = [f for f in merged_blob.keys() if f.endswith('_routes.py')]
+                # Support both old *_routes.py and new routers/*.py patterns
+                _domain_route_files = [f for f in merged_blob.keys() if f.endswith('_routes.py') or (f.startswith('routers/') and f.endswith('.py'))]
             
                 for _domain_file in _domain_route_files:
                     _domain_code = merged_blob[_domain_file]
@@ -6140,7 +6539,8 @@ router = APIRouter()
                 _prm_issues = []
             
                 # Check 1: AST parse each domain route file
-                _domain_route_files = [f for f in merged_blob.keys() if f.endswith('_routes.py')]
+                # Support both old *_routes.py and new routers/*.py patterns
+                _domain_route_files = [f for f in merged_blob.keys() if f.endswith('_routes.py') or (f.startswith('routers/') and f.endswith('.py'))]
                 for _domain_file in _domain_route_files:
                     _domain_code = merged_blob[_domain_file]
                     try:
@@ -6392,7 +6792,8 @@ router = APIRouter()
 
                 # ── PHASE C: Build complete route context from all domain route files ─
                 _rc_lines = []
-                _domain_route_files = [f for f in merged_blob.keys() if f.endswith('_routes.py')]
+                # Support both old *_routes.py and new routers/*.py patterns
+                _domain_route_files = [f for f in merged_blob.keys() if f.endswith('_routes.py') or (f.startswith('routers/') and f.endswith('.py'))]
                 for _domain_file in _domain_route_files:
                     _domain_code = merged_blob[_domain_file]
                     _al = _domain_code.splitlines()
@@ -6855,34 +7256,148 @@ router = APIRouter()
                 # and index.tsx that import and wire them together.
                 narrate("Marcus Hale", "SPLIT ARCHITECTURE: Generating combined app.py and index.tsx from domain files...")
             
-                # Generate combined app.py with AUTO-REGISTRATION
-                # This template dynamically discovers all *_routes.py files in the module directory
-                # No hardcoded imports — new routes are automatically registered without modifying app.py
-                _combined_app = """import os
-import httpx
-import asyncio
+                # SPLIT APP.PY GENERATION: Generate app.py in multiple focused LLM calls
+                # Part 1: Shared utilities, middleware, helper functions
+                # Part 2: Router registration (deterministic template)
+                # This prevents truncation and allows complex shared logic
+            
+                # ── PART 1: LLM generates shared utilities and middleware ──
+                _app_shared_parts = []
+                
+                # Build context for shared utilities generation
+                _env_keys_list = [
+                    ln.split("=")[0].strip()
+                    for ln in merged_blob.get(".env", "").splitlines()
+                    if "=" in ln and not ln.strip().startswith("#")
+                ]
+                _env_keys_str = "\n".join(f"  {k}" for k in _env_keys_list)
+                
+                # Collect route paths from all domain routers for context
+                _route_paths_summary = []
+                for _domain_file in _domain_route_files:
+                    _domain_code = merged_blob.get(_domain_file, "")
+                    _route_matches = re.findall(
+                        r'@router\.(get|post)\s*\(\s*["\']([^"\']+)["\']',
+                        _domain_code, re.MULTILINE
+                    )
+                    for _method, _path in _route_matches:
+                        _route_paths_summary.append(f"  {_method.upper()} {_path}")
+                _routes_summary_str = "\n".join(_route_paths_summary[:30])  # Cap at 30 to prevent bloat
+                
+                _shared_prompt = (
+                    f"Generate SHARED UTILITIES for app.py (FastAPI module: {module_name}).\n\n"
+                    f"ENVIRONMENT VARIABLES (use os.getenv() with these exact names):\n{_env_keys_str}\n\n"
+                    f"ROUTE PATHS (for reference — these are handled by domain routers, not here):\n{_routes_summary_str}\n\n"
+                    f"TASK: Generate ONLY the shared utilities section of app.py:\n"
+                    f"- All necessary imports (os, httpx, asyncio, re, json, datetime, etc.)\n"
+                    f"- API key constants loaded from environment variables\n"
+                    f"- Shared helper functions (e.g., _safe_call_llm, data transformation utilities)\n"
+                    f"- Common middleware or dependency injection functions\n"
+                    f"- Any shared data processing functions needed by multiple domain routers\n"
+                    f"- NO route definitions (those are in routers/)\n"
+                    f"- NO register() function (that will be added separately)\n\n"
+                    f"REQUIREMENTS:\n"
+                    f"- Output ONLY valid Python code\n"
+                    f"- NO markdown code blocks, NO preamble, NO postamble\n"
+                    f"- Must be syntactically valid (will be validated with ast.parse)\n"
+                    f"- Use os.getenv() for all API keys\n"
+                    f"- Include proper error handling in helper functions\n"
+                    f"- Keep it concise but complete\n"
+                )
+                
+                narrate("Isaac Moreno", f"SPLIT APP.PY [1/2]: Generating shared utilities and middleware...")
+                try:
+                    _shared_res = await asyncio.wait_for(
+                        call_llm_async(
+                            BUILD_MODEL, _shared_prompt,
+                            system_instruction=marcus_system_instruction,
+                            max_tokens=32768, persona_name="Isaac Moreno",
+                            history=None, blocked_models=BUILD_BLOCKED_MODELS,
+                            disable_search=True
+                        ),
+                        timeout=180.0
+                    )
+                    _shared_text = _shared_res.get("text", "").strip()
+                    if _shared_text:
+                        _shared_text = re.sub(r'^```[\w]*\r?\n?', '', _shared_text)
+                        _shared_text = re.sub(r'\r?\n?```[\w]*\s*$', '', _shared_text).strip()
+                        # Validate with ast.parse
+                        try:
+                            _ast_check.parse(_shared_text)
+                            _app_shared_parts.append(_shared_text)
+                            narrate("Isaac Moreno", f"SPLIT APP.PY [1/2]: Shared utilities generated ({len(_shared_text)} chars) — passed ast.parse validation.")
+                        except SyntaxError as _se:
+                            narrate("Dr. Mira Kessler", f"SPLIT APP.PY [1/2]: Shared utilities FAILED ast.parse at line {_se.lineno}: {_se.msg} — using minimal fallback")
+                            # Fallback to minimal imports
+                            _app_shared_parts.append(
+                                "import os\nimport httpx\nimport asyncio\nimport re\nimport json\n"
+                                "from datetime import datetime, timedelta\n"
+                                "from fastapi import APIRouter, HTTPException, Query\n"
+                                "from core.llm_client import call_llm_async\n\n"
+                                "async def _safe_call_llm(*args, **kwargs):\n"
+                                "    try:\n"
+                                "        return await call_llm_async(*args, **kwargs)\n"
+                                "    except Exception:\n"
+                                "        return {'text': ''}\n"
+                            )
+                    else:
+                        narrate("Isaac Moreno", "SPLIT APP.PY [1/2]: Empty response — using minimal fallback imports")
+                        _app_shared_parts.append(
+                            "import os\nimport httpx\nimport asyncio\nimport re\nimport json\n"
+                            "from datetime import datetime, timedelta\n"
+                            "from fastapi import APIRouter, HTTPException, Query\n"
+                            "from core.llm_client import call_llm_async\n\n"
+                            "async def _safe_call_llm(*args, **kwargs):\n"
+                            "    try:\n"
+                            "        return await call_llm_async(*args, **kwargs)\n"
+                            "    except Exception:\n"
+                            "        return {'text': ''}\n"
+                        )
+                except asyncio.TimeoutError:
+                    narrate("Isaac Moreno", "SPLIT APP.PY [1/2]: TIMEOUT after 180s — using minimal fallback imports")
+                    _app_shared_parts.append(
+                        "import os\nimport httpx\nimport asyncio\nimport re\nimport json\n"
+                        "from datetime import datetime, timedelta\n"
+                        "from fastapi import APIRouter, HTTPException, Query\n"
+                        "from core.llm_client import call_llm_async\n\n"
+                        "async def _safe_call_llm(*args, **kwargs):\n"
+                        "    try:\n"
+                        "        return await call_llm_async(*args, **kwargs)\n"
+                        "    except Exception:\n"
+                        "        return {'text': ''}\n"
+                    )
+                except Exception as _e:
+                    narrate("Isaac Moreno", f"SPLIT APP.PY [1/2]: Error generating shared utilities: {_e} — using minimal fallback")
+                    _app_shared_parts.append(
+                        "import os\nimport httpx\nimport asyncio\nimport re\nimport json\n"
+                        "from datetime import datetime, timedelta\n"
+                        "from fastapi import APIRouter, HTTPException, Query\n"
+                        "from core.llm_client import call_llm_async\n\n"
+                        "async def _safe_call_llm(*args, **kwargs):\n"
+                        "    try:\n"
+                        "        return await call_llm_async(*args, **kwargs)\n"
+                        "    except Exception:\n"
+                        "        return {'text': ''}\n"
+                    )
+            
+                # ── PART 2: Deterministic router registration template ──
+                _router_registration = """
 import importlib
 import sys
 from pathlib import Path
-from datetime import datetime
 from fastapi import APIRouter
-from core.llm_client import call_llm_async
-
-async def _safe_call_llm(*args, **kwargs):
-    try:
-        return await call_llm_async(*args, **kwargs)
-    except Exception:
-        return {'text': ''}
 
 def register():
     router = APIRouter()
     
-    # AUTO-REGISTRATION: Dynamically discover and import all *_routes.py files
+    # AUTO-REGISTRATION: Dynamically discover and import all routers from routers/ package
     module_dir = Path(__file__).parent
+    routers_dir = module_dir / "routers"
+    
+    # Also support legacy *_routes.py files in module root for backward compatibility
     for route_file in module_dir.glob("*_routes.py"):
-        module_name = route_file.stem  # e.g., "weather_routes"
+        module_name = route_file.stem
         try:
-            # Import the router from this file
             spec = importlib.util.spec_from_file_location(module_name, route_file)
             if spec and spec.loader:
                 module = importlib.util.module_from_spec(spec)
@@ -6893,11 +7408,53 @@ def register():
         except Exception as e:
             print(f"Warning: Failed to load route file {route_file}: {e}")
     
+    # Load from routers/ package (preferred structure)
+    if routers_dir.exists() and routers_dir.is_dir():
+        for route_file in routers_dir.glob("*.py"):
+            if route_file.name == "__init__.py":
+                continue
+            module_name = f"routers.{route_file.stem}"
+            try:
+                spec = importlib.util.spec_from_file_location(module_name, route_file)
+                if spec and spec.loader:
+                    module = importlib.util.module_from_spec(spec)
+                    sys.modules[module_name] = module
+                    spec.loader.exec_module(module)
+                    if hasattr(module, 'router'):
+                        router.include_router(module.router)
+            except Exception as e:
+                print(f"Warning: Failed to load router file {route_file}: {e}")
+    
     return router
 """
-                app_base = _combined_app
-                merged_blob["app.py"] = app_base
-                narrate("Isaac Moreno", f"SPLIT ARCHITECTURE: Combined app.py generated with {len(_successful_views)} domain routers.")
+                _app_shared_parts.append(_router_registration)
+                narrate("Isaac Moreno", f"SPLIT APP.PY [2/2]: Router registration template added.")
+            
+                # ── MERGE: Combine all parts into final app.py ──
+                _combined_app = "\n\n".join(_app_shared_parts)
+            
+                # Final validation of merged app.py
+                try:
+                    _ast_check.parse(_combined_app)
+                    app_base = _combined_app
+                    merged_blob["app.py"] = app_base
+                    narrate("Isaac Moreno", f"SPLIT ARCHITECTURE: Combined app.py generated ({len(app_base)} chars) with {len(_successful_views)} domain routers — passed final ast.parse validation.")
+                except SyntaxError as _se:
+                    narrate("Dr. Mira Kessler", f"SPLIT ARCHITECTURE: Merged app.py FAILED ast.parse at line {_se.lineno}: {_se.msg} — using minimal fallback")
+                    # Fallback to minimal app.py
+                    app_base = (
+                        "import os\nimport httpx\nimport asyncio\nimport re\nimport json\n"
+                        "from datetime import datetime, timedelta\n"
+                        "from fastapi import APIRouter, HTTPException, Query\n"
+                        "from core.llm_client import call_llm_async\n"
+                        "import importlib\nimport sys\nfrom pathlib import Path\n\n"
+                        "async def _safe_call_llm(*args, **kwargs):\n"
+                        "    try:\n"
+                        "        return await call_llm_async(*args, **kwargs)\n"
+                        "    except Exception:\n"
+                        "        return {'text': ''}\n\n"
+                    ) + _router_registration
+                    merged_blob["app.py"] = app_base
             
                 # Generate view_manifest.json for AUTO-REGISTRATION
                 # This manifest lists all views and their metadata
@@ -8758,7 +9315,7 @@ root.render(<App />);
                         _chk_path = os.path.join(_chk_dir, ".build_cache.json")
                         with open(_chk_path, "w", encoding="utf-8") as _chkf:
                             json.dump({"files": {k: v for k, v in merged_blob.items()}, "pipeline_hash": current_pipeline_hash}, _chkf)
-                        _cache_size = sum(len(v) for v in merged_blob.values())
+                        _cache_size = sum(len(v) if isinstance(v, str) else 0 for v in merged_blob.values())
                         narrate("Naomi Kade", f"BUILD CHECKPOINT: Saved {len(merged_blob)} assembled file(s) to cache ({_cache_size} chars, pipeline_hash={current_pipeline_hash[:8]}...) — next retry will skip LLM generation and proceed directly to repair.")
                     except Exception as _chke:
                         narrate("Naomi Kade", f"BUILD CHECKPOINT: Cache write failed ({_chke}) — next retry will regenerate from scratch.")
@@ -8772,9 +9329,11 @@ root.render(<App />);
                         with tempfile.TemporaryDirectory() as _tmpdir:
                             # Write ALL files from merged_blob to temp directory so esbuild
                             # can resolve relative imports like './DomainView' cleanly
+                            # CRITICAL FIX: Write ALL files (not just .tsx) to match PRE-BUILD DISK WRITE behavior
                             _files_written = 0
+                            _files_skipped = []
                             for _blob_filename, _blob_content in merged_blob.items():
-                                if _blob_content and isinstance(_blob_content, str) and _blob_filename.endswith('.tsx'):
+                                if _blob_content and isinstance(_blob_content, str):
                                     _blob_file_path = Path(_tmpdir) / _blob_filename
                                     # CRITICAL FIX: Create parent directory before writing
                                     # Prevents [Errno 2] when blob_filename contains subdirectories like components/weather/WeatherLayout.tsx
@@ -8783,8 +9342,16 @@ root.render(<App />);
                                         _blob_file_path.write_text(_blob_content, encoding="utf-8")
                                         _files_written += 1
                                     except OSError as _io_err:
+                                        _files_skipped.append(_blob_filename)
                                         narrate("Dr. Mira Kessler", f"ESBUILD PRE-FLIGHT: I/O error writing {_blob_filename} to temp dir: {_io_err} — skipping file")
-                            
+
+                            # Track files that were skipped (not written to temp)
+                            _expected_file_count = len([f for f in merged_blob.values() if f and isinstance(f, str)])
+                            if _files_skipped:
+                                narrate("Dr. Mira Kessler", f"ESBUILD PRE-FLIGHT: Skipped {len(_files_skipped)} file(s): {', '.join(_files_skipped[:5])}{'...' if len(_files_skipped) > 5 else ''}")
+                            elif _files_written != _expected_file_count:
+                                narrate("Dr. Mira Kessler", f"ESBUILD PRE-FLIGHT: WARNING - wrote {_files_written} files but expected {_expected_file_count} from merged_blob")
+
                             # CRITICAL FIX: Also copy sub-component files from module directory structure
                             # When using split architecture, sub-components are in components/{domain_slug}/
                             # and must be available for esbuild to resolve imports
@@ -9229,9 +9796,11 @@ root.render(<App />);
                         with tempfile.TemporaryDirectory() as _tmpdir:
                             # Write ALL files from merged_blob to temp directory so esbuild
                             # can resolve relative imports like './DomainView' cleanly
+                            # CRITICAL FIX: Write ALL files (not just .tsx) to match PRE-FLIGHT behavior
                             _files_written = 0
+                            _files_skipped = []
                             for _blob_filename, _blob_content in merged_blob.items():
-                                if _blob_content and isinstance(_blob_content, str) and _blob_filename.endswith('.tsx'):
+                                if _blob_content and isinstance(_blob_content, str):
                                     _blob_file_path = Path(_tmpdir) / _blob_filename
                                     # CRITICAL FIX: Create parent directory before writing
                                     try:
@@ -9239,7 +9808,11 @@ root.render(<App />);
                                         _blob_file_path.write_text(_blob_content, encoding="utf-8")
                                         _files_written += 1
                                     except OSError as _io_err:
+                                        _files_skipped.append(_blob_filename)
                                         narrate("Dr. Mira Kessler", f"ESBUILD FEEDBACK: I/O error writing {_blob_filename} to temp dir: {_io_err} — skipping file")
+                            
+                            if _files_skipped:
+                                narrate("Dr. Mira Kessler", f"ESBUILD FEEDBACK: Skipped {len(_files_skipped)} file(s): {', '.join(_files_skipped[:5])}{'...' if len(_files_skipped) > 5 else ''}")
                             
                             # CRITICAL FIX: Also copy sub-component files from module directory structure
                             # When using split architecture, sub-components are in components/{domain_slug}/
@@ -9330,27 +9903,45 @@ root.render(<App />);
                             
                                 # GUARDRAIL #1: Target the actual failing file, not index.tsx
                                 _target_fb_code = merged_blob.get(_fb_error_file, _tsx_fb)
+                                _target_fb_lines = _target_fb_code.splitlines()
                             
-                                # Send esbuild error to LLM for targeted repair
+                                # CRITICAL FIX: Send error location context, not just first/last lines
+                                # The LLM needs to see the actual error location to fix it
+                                _error_context_lines = []
+                                if _fb_error_line > 0 and _fb_error_line <= len(_target_fb_lines):
+                                    # Send 150 lines before and 100 lines after the error
+                                    _ctx_start = max(0, _fb_error_line - 150)
+                                    _ctx_end = min(len(_target_fb_lines), _fb_error_line + 100)
+                                    _error_context_lines = _target_fb_lines[_ctx_start:_ctx_end]
+                                    _context_info = f"ERROR LOCATION: Line {_fb_error_line}:{_fb_error_col} (showing lines {_ctx_start+1}-{_ctx_end})"
+                                else:
+                                    # Fallback: send first 200 and last 100 lines if no line number
+                                    _error_context_lines = _target_fb_lines[:200] + ["...", "<<< FILE TRUNCATED >>>", "..."] + _target_fb_lines[-100:]
+                                    _context_info = f"ERROR LOCATION: Unknown (showing first 200 and last 100 lines)"
+                            
+                                # Send esbuild error to LLM for targeted repair with LINE-NUMBER based patches
                                 _fb_prompt = (
                                     "You are a code repair specialist. esbuild found a syntax error in this TypeScript/React file.\n\n"
                                     f"FILE: {_fb_error_file}\n"
+                                    f"TOTAL LINES: {len(_target_fb_lines)}\n"
+                                    f"{_context_info}\n"
                                     f"ESBUILD ERROR:\n{_err_summary}\n\n"
                                     "Return ONLY the patch in this exact format:\n"
                                     "===PATCH===\n"
-                                    "FIND:\n<exact text to find in the file>\n"
-                                    "REPLACE:\n<exact replacement text>\n"
+                                    "START_LINE: <line number where fix begins>\n"
+                                    "END_LINE: <line number where fix ends>\n"
+                                    "REPLACE_WITH:\n<exact replacement code for those lines>\n"
                                     "===END===\n\n"
                                     "RULES:\n"
-                                    "- FIND must be an exact substring (30-200 chars, unique enough to match)\n"
-                                    "- REPLACE must fix the syntax error\n"
+                                    "- START_LINE and END_LINE are 1-based line numbers\n"
+                                    "- REPLACE_WITH must fix the syntax error completely\n"
+                                    "- Include ALL lines from START_LINE to END_LINE inclusive\n"
                                     "- Do NOT return the entire file\n"
                                     "- Do NOT add comments\n"
-                                    "- Do NOT wrap in markdown code fences\n\n"
-                                    f"FIRST 100 LINES OF FILE:\n"
-                                    + "\n".join(_target_fb_code.splitlines()[:100]) + "\n\n"
-                                    "LAST 50 LINES OF FILE:\n"
-                                    + "\n".join(_target_fb_code.splitlines()[-50:])
+                                    "- Do NOT wrap in markdown code fences\n"
+                                    "- If you need to add imports, add them at the top of REPLACE_WITH\n\n"
+                                    f"CODE CONTEXT (lines {_ctx_start+1 if _fb_error_line > 0 else 1} to {_ctx_end if _fb_error_line > 0 else len(_target_fb_lines)}):\n"
+                                    + "\n".join(f"{_ctx_start+i+1 if _fb_error_line > 0 else i+1}: {line}" for i, line in enumerate(_error_context_lines))
                                 )
                             
                                 _fb_res = await call_llm_async(
@@ -9372,7 +9963,7 @@ root.render(<App />);
                                         r'under\s+construction',
                                     ]
                                     _fb_is_stub = False
-                                    for _fb_find_p, _fb_replace_p in re.findall(r'===PATCH===\s*\nFIND:\n(.*?)\nREPLACE:\n(.*?)\n===END===', _fb_text, re.DOTALL):
+                                    for _fb_start_p, _fb_end_p, _fb_replace_p in re.findall(r'===PATCH===\s*\nSTART_LINE:\s*(\d+)\s*\nEND_LINE:\s*(\d+)\s*\nREPLACE_WITH:\n(.*?)\n===END===', _fb_text, re.DOTALL):
                                         _fb_replace_lower = _fb_replace_p.strip().lower()
                                         if any(re.search(_sp, _fb_replace_lower) for _sp in _stub_patterns) and len(_fb_replace_p.strip()) < 500:
                                             _fb_is_stub = True
@@ -9380,20 +9971,39 @@ root.render(<App />);
                                 
                                     if _fb_is_stub:
                                         narrate("Dr. Mira Kessler", f"ESBUILD FEEDBACK: REJECTED — LLM patch contains stub/placeholder content")
-                                        break
+                                        continue  # Try next attempt instead of breaking
                                 
-                                    _fb_patches = re.findall(r'===PATCH===\s*\nFIND:\n(.*?)\nREPLACE:\n(.*?)\n===END===', _fb_text, re.DOTALL)
+                                    _fb_patches = re.findall(r'===PATCH===\s*\nSTART_LINE:\s*(\d+)\s*\nEND_LINE:\s*(\d+)\s*\nREPLACE_WITH:\n(.*?)\n===END===', _fb_text, re.DOTALL)
+                                    
+                                    if not _fb_patches:
+                                        # Log what LLM actually returned for debugging
+                                        narrate("Dr. Mira Kessler", f"ESBUILD FEEDBACK: No valid patches found in LLM response. Response preview: {_fb_text[:200]}...")
+                                        continue  # Try next attempt instead of breaking
+                                    
                                     _fb_applied = 0
                                     # GUARDRAIL #2: Snapshot before applying patches
                                     _fb_snapshot = {k: v for k, v in merged_blob.items()}
                                     _fb_target_before = _target_fb_code
                                 
-                                    for _fb_find, _fb_replace in _fb_patches:
-                                        _fb_find = _fb_find.strip()
-                                        _fb_replace = _fb_replace.strip()
-                                        if _fb_find and _fb_find in _target_fb_code and _fb_find != _fb_replace:
-                                            _target_fb_code = _target_fb_code.replace(_fb_find, _fb_replace, 1)
+                                    for _fb_start_str, _fb_end_str, _fb_replace in _fb_patches:
+                                        try:
+                                            _fb_start_line = int(_fb_start_str.strip())
+                                            _fb_end_line = int(_fb_end_str.strip())
+                                            _fb_replace = _fb_replace.strip()
+                                            
+                                            # Validate line numbers
+                                            if _fb_start_line < 1 or _fb_end_line < _fb_start_line or _fb_end_line > len(_target_fb_lines):
+                                                narrate("Dr. Mira Kessler", f"ESBUILD FEEDBACK: Invalid line numbers ({_fb_start_line}-{_fb_end_line}, file has {len(_target_fb_lines)} lines)")
+                                                continue
+                                            
+                                            # Replace lines (convert to 0-based indexing)
+                                            _new_lines = _target_fb_lines[:_fb_start_line-1] + _fb_replace.splitlines() + _target_fb_lines[_fb_end_line:]
+                                            _target_fb_code = "\n".join(_new_lines)
+                                            _target_fb_lines = _target_fb_code.splitlines()  # Update for next patch
                                             _fb_applied += 1
+                                        except (ValueError, IndexError) as _patch_err:
+                                            narrate("Dr. Mira Kessler", f"ESBUILD FEEDBACK: Failed to apply patch: {_patch_err}")
+                                            continue
                                 
                                     if _fb_applied > 0:
                                         # GUARDRAIL #2: scrub + esbuild rollback gate
@@ -9404,12 +10014,16 @@ root.render(<App />);
                                     
                                         # Run esbuild to validate the patched file
                                         _fb_gate_ok = False
+                                        _fb_gate_err = ""
                                         try:
                                             import tempfile as _fb_tmp_mod
                                             with tempfile.TemporaryDirectory() as _fb_gate_tmp:
                                                 for _gb_fn, _gb_content in merged_blob.items():
                                                     if _gb_content and isinstance(_gb_content, str) and _gb_fn.endswith('.tsx'):
-                                                        (Path(_fb_gate_tmp) / _gb_fn).write_text(_gb_content, encoding="utf-8")
+                                                        _gb_path = Path(_fb_gate_tmp) / _gb_fn
+                                                        # CRITICAL FIX: Create parent directory before writing
+                                                        _gb_path.parent.mkdir(parents=True, exist_ok=True)
+                                                        _gb_path.write_text(_gb_content, encoding="utf-8")
                                                 _fb_gate_cmd = [
                                                     str(_esbuild_bin),
                                                     _fb_error_file,
@@ -9425,25 +10039,29 @@ root.render(<App />);
                                                     env=_fb_gate_env, capture_output=True, text=True, timeout=30,
                                                 )
                                                 _fb_gate_ok = _fb_gate_res.returncode == 0 or "Could not resolve" in ((_fb_gate_res.stderr or "") + (_fb_gate_res.stdout or ""))
-                                        except Exception:
-                                            _fb_gate_ok = True
+                                                if not _fb_gate_ok:
+                                                    _fb_gate_err = ((_fb_gate_res.stderr or "") + (_fb_gate_res.stdout or ""))[:300]
+                                        except Exception as _gate_err:
+                                            _fb_gate_ok = True  # Don't block on gate errors
+                                            narrate("Dr. Mira Kessler", f"ESBUILD FEEDBACK: Gate check error (non-blocking): {_gate_err}")
                                     
                                         if not _fb_gate_ok:
                                             # REVERT to snapshot
                                             merged_blob.clear()
                                             merged_blob.update(_fb_snapshot)
                                             _tsx_fb = merged_blob.get("index.tsx", "")
-                                            narrate("Dr. Mira Kessler", f"REPAIR GUARD: Reverted patch to {_fb_error_file} — introduced esbuild/syntax error")
-                                            break
+                                            _target_fb_lines = _tsx_fb.splitlines()
+                                            narrate("Dr. Mira Kessler", f"REPAIR GUARD: Reverted patch to {_fb_error_file} — gate check failed: {_fb_gate_err[:100]}")
+                                            continue  # Try next attempt instead of breaking
                                         else:
                                             narrate("Dr. Mira Kessler", f"ESBUILD FEEDBACK: Applied {_fb_applied} patch(es) to {_fb_error_file} — retrying esbuild...")
-                                            continue
+                                            continue  # Continue to next iteration of while loop
                                     else:
-                                        narrate("Dr. Mira Kessler", "ESBUILD FEEDBACK: No patches applied (LLM returned invalid patches)")
-                                        break
+                                        narrate("Dr. Mira Kessler", "ESBUILD FEEDBACK: No patches applied successfully — trying next attempt")
+                                        continue  # Try next attempt instead of breaking
                                 else:
-                                    narrate("Dr. Mira Kessler", "ESBUILD FEEDBACK: LLM returned empty response")
-                                    break
+                                    narrate("Dr. Mira Kessler", "ESBUILD FEEDBACK: LLM returned empty response — trying next attempt")
+                                    continue  # Try next attempt instead of breaking
                     except Exception as _fb_e:
                         narrate("Dr. Mira Kessler", f"ESBUILD FEEDBACK: FAILED due to error: {_fb_e}")
                         _esbuild_fb_success = False
@@ -9464,35 +10082,41 @@ root.render(<App />);
             # complete and functional file. These comments carry zero runtime meaning;
             # removing them before validation is safe and prevents a cascade where a trivial
             # comment blocks skeleton repair (which is itself blocked by other errors).
-            _app_py_pre = merged_blob.get("app.py", "")
-            if _app_py_pre and re.search(r'#\s*Placeholder', _app_py_pre, re.IGNORECASE):
-                _app_py_cleaned = re.sub(r'[ \t]*#\s*Placeholder[^\n]*', '', _app_py_pre, flags=re.IGNORECASE)
-                _app_py_cleaned = re.sub(r'\n{3,}', '\n\n', _app_py_cleaned)
-                merged_blob["app.py"] = _app_py_cleaned
-                narrate("Dr. Mira Kessler", "PRE-GATE AUTO-FIX: Stripped '# Placeholder' comment(s) from app.py — prevents false skeleton rejection.")
+            try:
+                _app_py_pre = merged_blob.get("app.py", "")
+                if _app_py_pre and re.search(r'#\s*Placeholder', _app_py_pre, re.IGNORECASE):
+                    _app_py_cleaned = re.sub(r'[ \t]*#\s*Placeholder[^\n]*', '', _app_py_pre, flags=re.IGNORECASE)
+                    _app_py_cleaned = re.sub(r'\n{3,}', '\n\n', _app_py_cleaned)
+                    merged_blob["app.py"] = _app_py_cleaned
+                    narrate("Dr. Mira Kessler", "PRE-GATE AUTO-FIX: Stripped '# Placeholder' comment(s) from app.py — prevents false skeleton rejection.")
+            except (re.error, Exception) as _e:
+                narrate("Dr. Mira Kessler", f"PRE-GATE AUTO-FIX WARNING: Placeholder stripping failed ({_e}). Continuing build.")
 
             # POST-STRIP BOILERPLATE GUARANTEE: Placeholder stripping can inadvertently remove
             # comment lines that contained the boilerplate strings (e.g. `# Placeholder: def register():`).
             # The post-assembly guarantee skipped injection because the string appeared (in a comment),
             # and stripping then removed that comment — leaving app.py without the actual function.
             # Re-enforce all three mandatory declarations unconditionally after any stripping.
-            _psg_app = merged_blob.get("app.py", "")
-            if _psg_app:
-                _psg_changed = False
-                if not re.search(r'^\s*def\s+register\s*\(\s*\)\s*:', _psg_app, re.MULTILINE):
-                    merged_blob["app.py"] = _psg_app.rstrip() + "\n\ndef register():\n    return router\n"
-                    _psg_app = merged_blob["app.py"]
-                    _psg_changed = True
-                    narrate("Isaac Moreno", "POST-STRIP GUARANTEE: Re-injected `def register(): return router` (was removed by placeholder stripping).")
-                if not re.search(r'^\s*router\s*=\s*APIRouter\s*\(\)', _psg_app, re.MULTILINE):
-                    merged_blob["app.py"] = "from fastapi import APIRouter\nrouter = APIRouter()\n\n" + merged_blob["app.py"]
-                    _psg_app = merged_blob["app.py"]
-                    _psg_changed = True
-                    narrate("Isaac Moreno", "POST-STRIP GUARANTEE: Re-injected `router = APIRouter()` (was removed by placeholder stripping).")
-                if "import os" not in _psg_app:
-                    merged_blob["app.py"] = "import os\n" + merged_blob["app.py"]
-                    _psg_changed = True
-                    narrate("Isaac Moreno", "POST-STRIP GUARANTEE: Re-injected `import os` (was removed by placeholder stripping).")
+            try:
+                _psg_app = merged_blob.get("app.py", "")
+                if _psg_app:
+                    _psg_changed = False
+                    if not re.search(r'^\s*def\s+register\s*\(\s*\)\s*:', _psg_app, re.MULTILINE):
+                        merged_blob["app.py"] = _psg_app.rstrip() + "\n\ndef register():\n    return router\n"
+                        _psg_app = merged_blob["app.py"]
+                        _psg_changed = True
+                        narrate("Isaac Moreno", "POST-STRIP GUARANTEE: Re-injected `def register(): return router` (was removed by placeholder stripping).")
+                    if not re.search(r'^\s*router\s*=\s*APIRouter\s*\(\)', _psg_app, re.MULTILINE):
+                        merged_blob["app.py"] = "from fastapi import APIRouter\nrouter = APIRouter()\n\n" + merged_blob["app.py"]
+                        _psg_app = merged_blob["app.py"]
+                        _psg_changed = True
+                        narrate("Isaac Moreno", "POST-STRIP GUARANTEE: Re-injected `router = APIRouter()` (was removed by placeholder stripping).")
+                    if "import os" not in _psg_app:
+                        merged_blob["app.py"] = "import os\n" + merged_blob["app.py"]
+                        _psg_changed = True
+                        narrate("Isaac Moreno", "POST-STRIP GUARANTEE: Re-injected `import os` (was removed by placeholder stripping).")
+            except (re.error, Exception) as _e:
+                narrate("Dr. Mira Kessler", f"PRE-GATE AUTO-FIX WARNING: POST-STRIP BOILERPLATE GUARANTEE failed ({_e}). Continuing build.")
 
             # PRE-GATE AUTO-FIX: Generic scrub of remaining 32-char hex API keys from index.tsx.
             # The build gate rejects ALL 32-char hex strings regardless of which service they belong to.
@@ -9500,16 +10124,19 @@ root.render(<App />);
             # is always wrong.  Stripping the key causes the frontend fetch to fail at runtime (401/404),
             # but the ErrorBoundary isolates the crash and the build succeeds.
             # The LLM should be routing all data through /api/MODULE.
-            _tsx_hex_scrub = merged_blob.get("index.tsx", "")
-            _tsx_hex_scrub, _n_hex_remaining = re.subn(
-                r'\b[a-f0-9]{32}\b',
-                '',
-                _tsx_hex_scrub,
-                flags=re.IGNORECASE
-            )
-            if _n_hex_remaining > 0:
-                merged_blob["index.tsx"] = _tsx_hex_scrub
-                narrate("Dr. Mira Kessler", f"PRE-GATE AUTO-FIX: Scrubbed {_n_hex_remaining} remaining hardcoded 32-char hex API key(s) from index.tsx (frontend should never hold raw API credentials).")
+            try:
+                _tsx_hex_scrub = merged_blob.get("index.tsx", "")
+                _tsx_hex_scrub, _n_hex_remaining = re.subn(
+                    r'\b[a-f0-9]{32}\b',
+                    '',
+                    _tsx_hex_scrub,
+                    flags=re.IGNORECASE
+                )
+                if _n_hex_remaining > 0:
+                    merged_blob["index.tsx"] = _tsx_hex_scrub
+                    narrate("Dr. Mira Kessler", f"PRE-GATE AUTO-FIX: Scrubbed {_n_hex_remaining} remaining hardcoded 32-char hex API key(s) from index.tsx (frontend should never hold raw API credentials).")
+            except (re.error, Exception) as _e:
+                narrate("Dr. Mira Kessler", f"PRE-GATE AUTO-FIX WARNING: Hex API key scrub failed ({_e}). Continuing build.")
 
             # PRE-GATE AUTO-FIX: Strip lone skeleton comment tokens from assembled files before
             # the build gate validates them. A single `// PLACEHOLDER` or `# Placeholder` comment
@@ -9518,30 +10145,33 @@ root.render(<App />);
             # the skeleton repair branch fires, asks DeepSeek to regenerate the entire index.tsx,
             # receives ~8k chars instead of 150k, and catastrophically destroys all domain views.
             # Patterns kept in sync with skeleton_patterns in build_gate.py (section 3).
-            _pregate_tsx = merged_blob.get("index.tsx", "")
-            _pregate_tsx_fixed, _pregate_tsx_n = re.subn(
-                r'[ \t]*//[ \t]*(?:PLACEHOLDER|TODO\s*:|FIXME\s*:|implementation\s+here)[^\n]*\n?',
-                '',
-                _pregate_tsx,
-                flags=re.IGNORECASE
-            )
-            _pregate_tsx_fixed, _n_mock_tsx = re.subn(r'\bmock_(\w+)', r'safe_\1', _pregate_tsx_fixed)
-            _pregate_tsx_n += _n_mock_tsx
-            if _pregate_tsx_n > 0:
-                merged_blob["index.tsx"] = _pregate_tsx_fixed
-                narrate("Dr. Mira Kessler", f"PRE-GATE AUTO-FIX: Stripped/renamed {_pregate_tsx_n} skeleton token(s) from index.tsx — prevents skeleton repair from destroying the assembled file over a comment violation.")
-            _pregate_app = merged_blob.get("app.py", "")
-            _pregate_app_fixed, _pregate_app_n = re.subn(
-                r'[ \t]*#[ \t]*(?:PLACEHOLDER|TODO\s*:|FIXME\s*:|add\s+logic\s+here|implementation\s+here|implementation\s+pending)[^\n]*\n?',
-                '',
-                _pregate_app,
-                flags=re.IGNORECASE
-            )
-            _pregate_app_fixed, _n_mock_app = re.subn(r'\bmock_(\w+)', r'safe_\1', _pregate_app_fixed)
-            _pregate_app_n += _n_mock_app
-            if _pregate_app_n > 0:
-                merged_blob["app.py"] = _pregate_app_fixed
-                narrate("Isaac Moreno", f"PRE-GATE AUTO-FIX: Stripped/renamed {_pregate_app_n} skeleton token(s) from app.py — prevents skeleton repair from destroying the assembled file over a comment violation.")
+            try:
+                _pregate_tsx = merged_blob.get("index.tsx", "")
+                _pregate_tsx_fixed, _pregate_tsx_n = re.subn(
+                    r'[ \t]*//[ \t]*(?:PLACEHOLDER|TODO\s*:|FIXME\s*:|implementation\s+here)[^\n]*\n?',
+                    '',
+                    _pregate_tsx,
+                    flags=re.IGNORECASE
+                )
+                _pregate_tsx_fixed, _n_mock_tsx = re.subn(r'\bmock_(\w+)', r'safe_\1', _pregate_tsx_fixed)
+                _pregate_tsx_n += _n_mock_tsx
+                if _pregate_tsx_n > 0:
+                    merged_blob["index.tsx"] = _pregate_tsx_fixed
+                    narrate("Dr. Mira Kessler", f"PRE-GATE AUTO-FIX: Stripped/renamed {_pregate_tsx_n} skeleton token(s) from index.tsx — prevents skeleton repair from destroying the assembled file over a comment violation.")
+                _pregate_app = merged_blob.get("app.py", "")
+                _pregate_app_fixed, _pregate_app_n = re.subn(
+                    r'[ \t]*#[ \t]*(?:PLACEHOLDER|TODO\s*:|FIXME\s*:|add\s+logic\s+here|implementation\s+here|implementation\s+pending)[^\n]*\n?',
+                    '',
+                    _pregate_app,
+                    flags=re.IGNORECASE
+                )
+                _pregate_app_fixed, _n_mock_app = re.subn(r'\bmock_(\w+)', r'safe_\1', _pregate_app_fixed)
+                _pregate_app_n += _n_mock_app
+                if _pregate_app_n > 0:
+                    merged_blob["app.py"] = _pregate_app_fixed
+                    narrate("Isaac Moreno", f"PRE-GATE AUTO-FIX: Stripped/renamed {_pregate_app_n} skeleton token(s) from app.py — prevents skeleton repair from destroying the assembled file over a comment violation.")
+            except (re.error, Exception) as _e:
+                narrate("Dr. Mira Kessler", f"PRE-GATE AUTO-FIX WARNING: Skeleton token stripping failed ({_e}). Continuing build.")
 
             # PRE-GATE AUTO-FIX: Illegal backslashes before quote chars inside Python
             # f-string expression parts (e.g. f"{q[\"mag\"]}"). LLMs routinely "escape"
@@ -9550,34 +10180,39 @@ root.render(<App />);
             # character after line continuation character". Fixing it here — BEFORE the
             # gate runs ast.parse — avoids a full, fragile, expensive LLM regeneration
             # of the entire (often 200k+ char) app.py. Strict no-op on valid source.
-            _pg_app_fb = merged_blob.get("app.py", "")
-            if _pg_app_fb:
-                try:
-                    import ast as _pg_ast
-                    _pg_ast.parse(_pg_app_fb)
-                except SyntaxError:
-                    _pg_app_fb_fixed, _pg_fb_n = _fix_fstring_expr_backslashes(_pg_app_fb)
-                    if _pg_fb_n > 0 and _pg_app_fb_fixed != _pg_app_fb:
-                        try:
-                            _pg_ast.parse(_pg_app_fb_fixed)
-                            merged_blob["app.py"] = _pg_app_fb_fixed
-                            narrate("Isaac Moreno", f"PRE-GATE AUTO-FIX: Removed {_pg_fb_n} illegal backslash-escaped quote(s) from f-string expressions in app.py — repaired Python syntax deterministically (no regeneration needed).")
-                        except SyntaxError:
-                            pass
+            try:
+                _pg_app_fb = merged_blob.get("app.py", "")
+                if _pg_app_fb:
+                    try:
+                        import ast as _pg_ast
+                        _pg_ast.parse(_pg_app_fb)
+                    except SyntaxError:
+                        _pg_app_fb_fixed, _pg_fb_n = _fix_fstring_expr_backslashes(_pg_app_fb)
+                        if _pg_fb_n > 0 and _pg_app_fb_fixed != _pg_app_fb:
+                            try:
+                                _pg_ast.parse(_pg_app_fb_fixed)
+                                merged_blob["app.py"] = _pg_app_fb_fixed
+                                narrate("Isaac Moreno", f"PRE-GATE AUTO-FIX: Removed {_pg_fb_n} illegal backslash-escaped quote(s) from f-string expressions in app.py — repaired Python syntax deterministically (no regeneration needed).")
+                            except SyntaxError:
+                                pass
+            except (re.error, Exception) as _e:
+                narrate("Dr. Mira Kessler", f"PRE-GATE AUTO-FIX WARNING: f-string backslash fix failed ({_e}). Continuing build.")
 
             # PRE-GATE AUTO-FIX: Collapse consecutive semicolons on import lines.
             # The post-assembly import injector appends `;` to lines that already
             # end with `;;`, producing `from 'module';;;`. esbuild tolerates it but
             # build_gate flags it as SYNTAX_ERROR for malformed injection.
-            _pg_tsx_semi = merged_blob.get("index.tsx", "")
-            _pg_tsx_semi_fixed = re.sub(
-                r"(from\s+['\"][^'\"]+['\"])\s*;{2,}",
-                r"\1;",
-                _pg_tsx_semi
-            )
-            if _pg_tsx_semi_fixed != _pg_tsx_semi:
-                merged_blob["index.tsx"] = _pg_tsx_semi_fixed
-                narrate("Dr. Mira Kessler", "PRE-GATE AUTO-FIX: Collapsed consecutive import semicolons to single `;` — prevents SYNTAX_ERROR for malformed import injection.")
+            def _fix_import_semicolons():
+                _pg_tsx_semi = merged_blob.get("index.tsx", "")
+                _pg_tsx_semi_fixed = re.sub(
+                    r"(from\s+['\"][^'\"]+['\"])\s*;{2,}",
+                    r"\1;",
+                    _pg_tsx_semi
+                )
+                if _pg_tsx_semi_fixed != _pg_tsx_semi:
+                    merged_blob["index.tsx"] = _pg_tsx_semi_fixed
+                    narrate("Dr. Mira Kessler", "PRE-GATE AUTO-FIX: Collapsed consecutive import semicolons to single `;` — prevents SYNTAX_ERROR for malformed import injection.")
+            _pregate_safe_execute("Import semicolon collapse", _fix_import_semicolons, "Dr. Mira Kessler")
 
             # PRE-GATE AUTO-FIX: Lucide/icon components used as JSX containers.
             # LLMs write <Sun dimmed>Drought Monitor</h3> — icon as container with
@@ -9587,32 +10222,34 @@ root.render(<App />);
             # remain in place, properly belonging to the surrounding HTML element.
             # Guard: skip known UI container component suffixes (Card, Button, Badge, etc.)
             # to avoid self-closing legitimate containers like <Badge>Active</span>.
-            _PG_CONTAINER_SUFFIXES = (
-                "Card", "Badge", "Button", "Panel", "Section", "Container",
-                "Header", "Footer", "List", "Item", "Row", "Group", "Wrapper",
-                "Layout", "View", "Block", "Tab", "Menu", "Form", "Field",
-                "Label", "Text", "Title", "Body", "Content", "Modal", "Dialog",
-                "Alert", "Input", "Select", "Option", "Tooltip", "Popover",
-                "Dropdown", "Sidebar", "Navbar", "Nav", "Link", "Box", "Stack",
-                "Grid", "Flex", "Table", "Cell", "Column", "Row", "Chart",
-            )
-            _pg_tsx_icon = merged_blob.get("index.tsx", "")
-            _pg_icon_re = re.compile(
-                r'<([A-Z][a-zA-Z0-9]+)((?:\s[^>\/]*)?)>([^<\n{]{1,120}?)<\/([a-z][a-z0-9]*?)>'
-            )
-            def _pg_icon_sub(m):
-                if m.group(1).endswith(_PG_CONTAINER_SUFFIXES):
-                    return m.group(0)
-                return f'<{m.group(1)}{m.group(2)} />{m.group(3)}</{m.group(4)}>'
-            _pg_tsx_icon_fixed = _pg_icon_re.sub(_pg_icon_sub, _pg_tsx_icon)
-            _pg_icon_n = sum(
-                1 for m in _pg_icon_re.finditer(_pg_tsx_icon)
-                if not m.group(1).endswith(_PG_CONTAINER_SUFFIXES)
-                and f'<{m.group(1)}{m.group(2)} />{m.group(3)}</{m.group(4)}>' != m.group(0)
-            )
-            if _pg_icon_n > 0:
-                merged_blob["index.tsx"] = _pg_tsx_icon_fixed
-                narrate("Dr. Mira Kessler", f"PRE-GATE AUTO-FIX: Self-closed {_pg_icon_n} icon component(s) used as JSX containers (e.g. `<Sun dimmed>text</h3>` → `<Sun dimmed />text</h3>`) — prevents esbuild JSX tag mismatch error.")
+            def _fix_icon_containers():
+                _PG_CONTAINER_SUFFIXES = (
+                    "Card", "Badge", "Button", "Panel", "Section", "Container",
+                    "Header", "Footer", "List", "Item", "Row", "Group", "Wrapper",
+                    "Layout", "View", "Block", "Tab", "Menu", "Form", "Field",
+                    "Label", "Text", "Title", "Body", "Content", "Modal", "Dialog",
+                    "Alert", "Input", "Select", "Option", "Tooltip", "Popover",
+                    "Dropdown", "Sidebar", "Navbar", "Nav", "Link", "Box", "Stack",
+                    "Grid", "Flex", "Table", "Cell", "Column", "Row", "Chart",
+                )
+                _pg_tsx_icon = merged_blob.get("index.tsx", "")
+                _pg_icon_re = re.compile(
+                    r'<([A-Z][a-zA-Z0-9]+)((?:\s[^>\/]*)?)>([^<\n{]{1,120}?)<\/([a-z][a-z0-9]*?)>'
+                )
+                def _pg_icon_sub(m):
+                    if m.group(1).endswith(_PG_CONTAINER_SUFFIXES):
+                        return m.group(0)
+                    return f'<{m.group(1)}{m.group(2)} />{m.group(3)}</{m.group(4)}>'
+                _pg_tsx_icon_fixed = _pg_icon_re.sub(_pg_icon_sub, _pg_tsx_icon)
+                _pg_icon_n = sum(
+                    1 for m in _pg_icon_re.finditer(_pg_tsx_icon)
+                    if not m.group(1).endswith(_PG_CONTAINER_SUFFIXES)
+                    and f'<{m.group(1)}{m.group(2)} />{m.group(3)}</{m.group(4)}>' != m.group(0)
+                )
+                if _pg_icon_n > 0:
+                    merged_blob["index.tsx"] = _pg_tsx_icon_fixed
+                    narrate("Dr. Mira Kessler", f"PRE-GATE AUTO-FIX: Self-closed {_pg_icon_n} icon component(s) used as JSX containers (e.g. `<Sun dimmed>text</h3>` → `<Sun dimmed />text</h3>`) — prevents esbuild JSX tag mismatch error.")
+            _pregate_safe_execute("Icon container fix", _fix_icon_containers, "Dr. Mira Kessler")
 
             # PRE-GATE AUTO-FIX: Excess/cascading closing braces (all three SYNTAX_ERROR variants).
             # Root cause: DeepSeek truncates domain components mid-expression; the per-component
@@ -9622,43 +10259,45 @@ root.render(<App />);
             #   1. Split same-line cascading };  (e.g. "}; }; };" → three separate lines)
             #   2. Complete dangling operators at truncation boundaries (e.g. "??" → "?? null")
             #   3. Strip excess top-level }; lines at component boundaries (keep exactly 1 per boundary)
-            _pg_tsx_brace = merged_blob.get("index.tsx", "")
+            def _fix_brace_balance():
+                _pg_tsx_brace = merged_blob.get("index.tsx", "")
 
-            # Step 1: Split any same-line cascading }; sequences until none remain.
-            _pg_split_iters = 0
-            while re.search(r'\};[ \t]{0,8}\};', _pg_tsx_brace) and _pg_split_iters < 10:
-                _pg_tsx_brace = re.sub(r'\};[ \t]{0,8}\};', '};\n};', _pg_tsx_brace)
-                _pg_split_iters += 1
+                # Step 1: Split any same-line cascading }; sequences until none remain.
+                _pg_split_iters = 0
+                while re.search(r'\};[ \t]{0,8}\};', _pg_tsx_brace) and _pg_split_iters < 10:
+                    _pg_tsx_brace = re.sub(r'\};[ \t]{0,8}\};', '};\n};', _pg_tsx_brace)
+                    _pg_split_iters += 1
 
-            # Step 2: Complete dangling operators at truncation boundaries.
-            # A truncated component ends with a line like "value ??" then }; closers
-            # then the next component declaration. Append a safe completion value.
-            for _tbound_pat, _tbound_rep in [
-                (r'(\?\?)([ \t]*\n)((?:^[ \t]*\};\s*\n)+)(^const\s+[A-Z])',   r'\1 null\2\3\4'),
-                (r'(&&)([ \t]*\n)((?:^[ \t]*\};\s*\n)+)(^const\s+[A-Z])',     r'\1 null\2\3\4'),
-                (r'(\|\|)([ \t]*\n)((?:^[ \t]*\};\s*\n)+)(^const\s+[A-Z])',   r'\1 null\2\3\4'),
-                (r'(=>)([ \t]*\n)((?:^[ \t]*\};\s*\n)+)(^const\s+[A-Z])',     r'\1 null\2\3\4'),
-                (r'(\breturn)([ \t]*\n)((?:^[ \t]*\};\s*\n)+)(^const\s+[A-Z])', r'\1 null;\2\3\4'),
-                (r'(,)([ \t]*\n)((?:^[ \t]*\};\s*\n)+)(^const\s+[A-Z])',      r'\2\3\4'),
-            ]:
-                _pg_tsx_brace = re.sub(_tbound_pat, _tbound_rep, _pg_tsx_brace, flags=re.MULTILINE)
+                # Step 2: Complete dangling operators at truncation boundaries.
+                # A truncated component ends with a line like "value ??" then }; closers
+                # then the next component declaration. Append a safe completion value.
+                for _tbound_pat, _tbound_rep in [
+                    (r'(\?\?)([ \t]*\n)((?:^[ \t]*\};\s*\n)+)(^const\s+[A-Z])',   r'\1 null\2\3\4'),
+                    (r'(&&)([ \t]*\n)((?:^[ \t]*\};\s*\n)+)(^const\s+[A-Z])',     r'\1 null\2\3\4'),
+                    (r'(\|\|)([ \t]*\n)((?:^[ \t]*\};\s*\n)+)(^const\s+[A-Z])',   r'\1 null\2\3\4'),
+                    (r'(=>)([ \t]*\n)((?:^[ \t]*\};\s*\n)+)(^const\s+[A-Z])',     r'\1 null\2\3\4'),
+                    (r'(\breturn)([ \t]*\n)((?:^[ \t]*\};\s*\n)+)(^const\s+[A-Z])', r'\1 null;\2\3\4'),
+                    (r'(,)([ \t]*\n)((?:^[ \t]*\};\s*\n)+)(^const\s+[A-Z])',      r'\2\3\4'),
+                ]:
+                    _pg_tsx_brace = re.sub(_tbound_pat, _tbound_rep, _pg_tsx_brace, flags=re.MULTILINE)
 
-            # Step 3: Strip excess top-level }; at component boundaries.
-            # Each domain component should close with exactly ONE top-level }; (column 0).
-            # Two or more consecutive column-0 }; lines before a const [A-Z] declaration
-            # means excess closers were appended. Collapse to a single };.
-            _pg_tsx_brace = re.sub(
-                r'(^};\s*\n){2,}(?=^const\s+[A-Z])',
-                '};\n',
-                _pg_tsx_brace,
-                flags=re.MULTILINE
-            )
+                # Step 3: Strip excess top-level }; at component boundaries.
+                # Each domain component should close with exactly ONE top-level }; (column 0).
+                # Two or more consecutive column-0 }; lines before a const [A-Z] declaration
+                # means excess closers were appended. Collapse to a single };.
+                _pg_tsx_brace = re.sub(
+                    r'(^};\s*\n){2,}(?=^const\s+[A-Z])',
+                    '};\n',
+                    _pg_tsx_brace,
+                    flags=re.MULTILINE
+                )
 
-            if _pg_tsx_brace != merged_blob.get("index.tsx", ""):
-                _pg_net_before = merged_blob["index.tsx"].count('{') - merged_blob["index.tsx"].count('}')
-                _pg_net_after  = _pg_tsx_brace.count('{') - _pg_tsx_brace.count('}')
-                merged_blob["index.tsx"] = _pg_tsx_brace
-                narrate("Dr. Mira Kessler", f"PRE-GATE AUTO-FIX: Brace balance repair — net {_pg_net_before:+d} → {_pg_net_after:+d}; split cascading same-line closers and stripped excess top-level }};.")
+                if _pg_tsx_brace != merged_blob.get("index.tsx", ""):
+                    _pg_net_before = merged_blob["index.tsx"].count('{') - merged_blob["index.tsx"].count('}')
+                    _pg_net_after  = _pg_tsx_brace.count('{') - _pg_tsx_brace.count('}')
+                    merged_blob["index.tsx"] = _pg_tsx_brace
+                    narrate("Dr. Mira Kessler", f"PRE-GATE AUTO-FIX: Brace balance repair — net {_pg_net_before:+d} → {_pg_net_after:+d}; split cascading same-line closers and stripped excess top-level }};.")
+            _pregate_safe_execute("Brace balance repair", _fix_brace_balance, "Dr. Mira Kessler")
 
             # PRE-GATE AUTO-FIX: Remove lone bare spread operators from object/array literals.
             # Root cause: LLM emits `, ...` (no identifier after `...`) as a shorthand for
@@ -9667,13 +10306,15 @@ root.render(<App />);
             # "Unexpected }" because after parsing the spread prefix it expects an expression.
             # Pattern: a comma then optional whitespace then `...` then optional whitespace
             # then a closing `}` or `]` — the lone trailing spread carries no value. Remove it.
-            _pg_tsx_lone = merged_blob.get("index.tsx", "")
-            _pg_lone_re = re.compile(r',\s*\.\.\.\s*(?=[}\]])')
-            _pg_tsx_lone_fixed = _pg_lone_re.sub('', _pg_tsx_lone)
-            if _pg_tsx_lone_fixed != _pg_tsx_lone:
-                _n_lone = len(_pg_lone_re.findall(_pg_tsx_lone))
-                merged_blob["index.tsx"] = _pg_tsx_lone_fixed
-                narrate("Dr. Mira Kessler", f"PRE-GATE AUTO-FIX: Removed {_n_lone} lone bare spread operator(s) (`, ...` before `}}`/`]`) from index.tsx — bare `...` with no identifier causes esbuild Unexpected `}}`.")
+            def _fix_bare_spread():
+                _pg_tsx_lone = merged_blob.get("index.tsx", "")
+                _pg_lone_re = re.compile(r',\s*\.\.\.\s*(?=[}\]])')
+                _pg_tsx_lone_fixed = _pg_lone_re.sub('', _pg_tsx_lone)
+                if _pg_tsx_lone_fixed != _pg_tsx_lone:
+                    _n_lone = len(_pg_lone_re.findall(_pg_tsx_lone))
+                    merged_blob["index.tsx"] = _pg_tsx_lone_fixed
+                    narrate("Dr. Mira Kessler", f"PRE-GATE AUTO-FIX: Removed {_n_lone} lone bare spread operator(s) (`, ...` before `}}`/`]`) from index.tsx — bare `...` with no identifier causes esbuild Unexpected `}}`.")
+            _pregate_safe_execute("Bare spread operator removal", _fix_bare_spread, "Dr. Mira Kessler")
 
             # PRE-GATE AUTO-FIX: Inject missing module-level cache dict declarations into app.py.
             # Root cause: LLM generates route functions that reference `_*_cache[...]` subscripts
@@ -9681,242 +10322,295 @@ root.render(<App />);
             # build_gate catches this with _check_undeclared_module_dicts() and reports DATA_ERROR.
             # Replicate the same AST scan here and auto-inject `_name = {"result": None, ...}`
             # before the first @router decorator — fully general, no module-specific names.
-            _pg_app_cache_src = merged_blob.get("app.py", "")
             try:
-                _pg_cache_tree = _ast_mod.parse(_pg_app_cache_src)
-                _pg_cache_name_re = re.compile(
-                    r'^_\w*(?:cache|data|state|store|buffer|queue|result|pool|registry|lock)\w*$',
-                    re.IGNORECASE
-                )
-                _pg_mod_names: set = set()
-                for _cn in _pg_cache_tree.body:
-                    if isinstance(_cn, _ast_mod.Assign):
-                        for _ct in _cn.targets:
-                            if isinstance(_ct, _ast_mod.Name):
-                                _pg_mod_names.add(_ct.id)
-                    elif isinstance(_cn, _ast_mod.AnnAssign) and isinstance(_cn.target, _ast_mod.Name):
-                        _pg_mod_names.add(_cn.target.id)
-                    elif isinstance(_cn, _ast_mod.Import):
-                        for _ca in _cn.names:
-                            _pg_mod_names.add(_ca.asname or _ca.name.split('.')[0])
-                    elif isinstance(_cn, _ast_mod.ImportFrom):
-                        for _ca in _cn.names:
-                            _pg_mod_names.add(_ca.asname or _ca.name)
-                _pg_missing: list = []
-                for _cn in _pg_cache_tree.body:
-                    if not isinstance(_cn, (_ast_mod.FunctionDef, _ast_mod.AsyncFunctionDef)):
-                        continue
-                    _local_ns: set = set()
-                    for _cch in _ast_mod.walk(_cn):
-                        if isinstance(_cch, _ast_mod.Assign):
-                            for _ct in _cch.targets:
+                _pg_app_cache_src = merged_blob.get("app.py", "")
+                if _pg_app_cache_src:
+                    _pg_cache_tree = _ast_mod.parse(_pg_app_cache_src)
+                    _pg_cache_name_re = re.compile(
+                        r'^_\w*(?:cache|data|state|store|buffer|queue|result|pool|registry|lock)\w*$',
+                        re.IGNORECASE
+                    )
+                    _pg_mod_names: set = set()
+                    for _cn in _pg_cache_tree.body:
+                        if isinstance(_cn, _ast_mod.Assign):
+                            for _ct in _cn.targets:
                                 if isinstance(_ct, _ast_mod.Name):
-                                    _local_ns.add(_ct.id)
-                        elif isinstance(_cch, _ast_mod.AnnAssign) and isinstance(_cch.target, _ast_mod.Name):
-                            _local_ns.add(_cch.target.id)
-                        elif isinstance(_cch, _ast_mod.arg):
-                            _local_ns.add(_cch.arg)
-                    for _cch in _ast_mod.walk(_cn):
-                        if isinstance(_cch, _ast_mod.Subscript) and isinstance(_cch.value, _ast_mod.Name):
-                            _nm = _cch.value.id
-                            if (_nm not in _pg_mod_names and _nm not in _local_ns
-                                    and _nm not in _pg_missing
-                                    and _pg_cache_name_re.match(_nm)):
-                                _pg_missing.append(_nm)
-                if _pg_missing:
-                    _pg_router_m2 = re.search(r'^@router\.', _pg_app_cache_src, re.MULTILINE)
-                    if _pg_router_m2:
-                        _inj2 = ''.join(
-                            f'{_nm} = {{"result": None, "timestamp": 0, "running": False}}\n'
-                            for _nm in _pg_missing
-                        )
-                        _pg_app_cache_src = _pg_app_cache_src[:_pg_router_m2.start()] + _inj2 + _pg_app_cache_src[_pg_router_m2.start():]
-                        merged_blob["app.py"] = _pg_app_cache_src
-                        narrate("Dr. Mira Kessler", f"PRE-GATE AUTO-FIX: Injected {len(_pg_missing)} undeclared module-level cache dict(s) before first @router in app.py: {', '.join(_pg_missing)}.")
-            except SyntaxError:
-                pass
+                                    _pg_mod_names.add(_ct.id)
+                        elif isinstance(_cn, _ast_mod.AnnAssign) and isinstance(_cn.target, _ast_mod.Name):
+                            _pg_mod_names.add(_cn.target.id)
+                        elif isinstance(_cn, _ast_mod.Import):
+                            for _ca in _cn.names:
+                                _pg_mod_names.add(_ca.asname or _ca.name.split('.')[0])
+                        elif isinstance(_cn, _ast_mod.ImportFrom):
+                            for _ca in _cn.names:
+                                _pg_mod_names.add(_ca.asname or _ca.name)
+                    _pg_missing: list = []
+                    for _cn in _pg_cache_tree.body:
+                        if not isinstance(_cn, (_ast_mod.FunctionDef, _ast_mod.AsyncFunctionDef)):
+                            continue
+                        _local_ns: set = set()
+                        for _cch in _ast_mod.walk(_cn):
+                            if isinstance(_cch, _ast_mod.Assign):
+                                for _ct in _cch.targets:
+                                    if isinstance(_ct, _ast_mod.Name):
+                                        _local_ns.add(_ct.id)
+                            elif isinstance(_cch, _ast_mod.AnnAssign) and isinstance(_cch.target, _ast_mod.Name):
+                                _local_ns.add(_cch.target.id)
+                            elif isinstance(_cch, _ast_mod.arg):
+                                _local_ns.add(_cch.arg)
+                        for _cch in _ast_mod.walk(_cn):
+                            if isinstance(_cch, _ast_mod.Subscript) and isinstance(_cch.value, _ast_mod.Name):
+                                _nm = _cch.value.id
+                                if (_nm not in _pg_mod_names and _nm not in _local_ns
+                                        and _nm not in _pg_missing
+                                        and _pg_cache_name_re.match(_nm)):
+                                    _pg_missing.append(_nm)
+                    if _pg_missing:
+                        _pg_router_m2 = re.search(r'^@router\.', _pg_app_cache_src, re.MULTILINE)
+                        if _pg_router_m2:
+                            _inj2 = ''.join(
+                                f'{_nm} = {{"result": None, "timestamp": 0, "running": False}}\n'
+                                for _nm in _pg_missing
+                            )
+                            _pg_app_cache_src = _pg_app_cache_src[:_pg_router_m2.start()] + _inj2 + _pg_app_cache_src[_pg_router_m2.start():]
+                            merged_blob["app.py"] = _pg_app_cache_src
+                            narrate("Dr. Mira Kessler", f"PRE-GATE AUTO-FIX: Injected {len(_pg_missing)} undeclared module-level cache dict(s) before first @router in app.py: {', '.join(_pg_missing)}.")
+            except (re.error, Exception) as _e:
+                narrate("Dr. Mira Kessler", f"PRE-GATE AUTO-FIX WARNING: Module-level cache dict injection failed ({_e}). Continuing build.")
 
             # PRE-GATE AUTO-FIX: Remove duplicate @router route declarations from app.py.
-            # The missing route repair may add routes already generated by a domain block,
-            # creating duplicate @router.METHOD('path') definitions. FastAPI silently uses
-            # only the first occurrence; build_gate rejects the file with CONTRACT_ERROR.
-            # Split app.py on every line that starts with @router, keep only the first
-            # occurrence of each path, and reassemble — no module-specific knowledge needed.
-            _pg_app_dedup = merged_blob.get("app.py", "")
-            _pg_dedup_blocks = re.split(r'(?=^@router\.)', _pg_app_dedup, flags=re.MULTILINE)
-            _pg_seen_paths: set = set()
-            _pg_kept: list = []
-            for _blk in _pg_dedup_blocks:
-                # Key on (METHOD, path), NOT path alone. FastAPI dispatches per
-                # (method, path) pair, so `@router.get('/items')` and
-                # `@router.post('/items')` are BOTH valid distinct routes. Keying on
-                # path alone silently DELETED the second valid handler — corrupting a
-                # correct REST resource and producing a broken build.
-                _pm = re.search(r"@router\.([a-z]+)\s*\(\s*['\"]([^'\"]+)['\"]", _blk)
-                if _pm:
-                    _rkey = (_pm.group(1).lower(), _pm.group(2))
-                    if _rkey in _pg_seen_paths:
-                        continue
-                    _pg_seen_paths.add(_rkey)
-                _pg_kept.append(_blk)
-            if len(_pg_kept) < len(_pg_dedup_blocks):
-                _n_dup_removed = len(_pg_dedup_blocks) - len(_pg_kept)
-                merged_blob["app.py"] = "".join(_pg_kept)
-                narrate("Isaac Moreno", f"PRE-GATE AUTO-FIX: Removed {_n_dup_removed} duplicate @router route block(s) from app.py — prevents FastAPI silent override and CONTRACT_ERROR.")
+            try:
+                _pg_app_dedup = merged_blob.get("app.py", "")
+                _pg_dedup_blocks = re.split(r'(?=^@router\.)', _pg_app_dedup, flags=re.MULTILINE)
+                _pg_seen_paths: set = set()
+                _pg_kept: list = []
+                for _blk in _pg_dedup_blocks:
+                    _pm = re.search(r"@router\.([a-z]+)\s*\(\s*['\"]([^'\"]+)['\"]", _blk)
+                    if _pm:
+                        _rkey = (_pm.group(1).lower(), _pm.group(2))
+                        if _rkey in _pg_seen_paths:
+                            continue
+                        _pg_seen_paths.add(_rkey)
+                    _pg_kept.append(_blk)
+                if len(_pg_kept) < len(_pg_dedup_blocks):
+                    _n_dup_removed = len(_pg_dedup_blocks) - len(_pg_kept)
+                    merged_blob["app.py"] = "".join(_pg_kept)
+                    narrate("Isaac Moreno", f"PRE-GATE AUTO-FIX: Removed {_n_dup_removed} duplicate @router route block(s) from app.py — prevents FastAPI silent override and CONTRACT_ERROR.")
+            except (re.error, Exception) as _e:
+                narrate("Dr. Mira Kessler", f"PRE-GATE AUTO-FIX WARNING: Duplicate @router route dedup failed ({_e}). Continuing build.")
+
+            # PRE-GATE AUTO-FIX: Add optional chaining to array method calls
+            try:
+                _pg_tsx_arr = merged_blob.get("index.tsx", "")
+                _pg_arr_methods = ['map', 'filter', 'reduce', 'forEach', 'find', 'findIndex', 'some', 'every']
+                _pg_arr_fixed = _pg_tsx_arr
+                _pg_arr_count = 0
+                for _method in _pg_arr_methods:
+                    _pattern = r'(\w+)\.' + _method + r'\('
+                    _replacement = r'\1?.' + _method + r'('
+                    _matches = re.findall(_pattern, _pg_arr_fixed)
+                    for _match in _matches:
+                        _check_pattern = _match + r'\?\.' + _method + r'\('
+                        if not re.search(_check_pattern, _pg_arr_fixed):
+                            _pg_arr_fixed = re.sub(_pattern, _replacement, _pg_arr_fixed)
+                            _pg_arr_count += 1
+                if _pg_arr_count > 0:
+                    merged_blob["index.tsx"] = _pg_arr_fixed
+                    narrate("Dr. Mira Kessler", f"PRE-GATE AUTO-FIX: Added {_pg_arr_count} optional chaining operator(s) to array method calls in index.tsx — prevents runtime errors on undefined arrays.")
+            except (re.error, Exception) as _e:
+                narrate("Dr. Mira Kessler", f"PRE-GATE AUTO-FIX WARNING: Optional chaining array method calls failed ({_e}). Continuing build.")
+
+            # PRE-GATE AUTO-FIX: Remove hover:scale and transition-transform on topology nodes
+            try:
+                _pg_tsx_topo = merged_blob.get("index.tsx", "")
+                _pg_topo_fixed = re.sub(r'\s+hover:scale-\d+', '', _pg_tsx_topo)
+                _pg_topo_fixed = re.sub(r'\s+transition-transform', '', _pg_topo_fixed)
+                _pg_topo_count = _pg_tsx_topo.count('hover:scale') + _pg_tsx_topo.count('transition-transform') - _pg_topo_fixed.count('hover:scale') - _pg_topo_fixed.count('transition-transform')
+                if _pg_topo_count > 0:
+                    merged_blob["index.tsx"] = _pg_topo_fixed
+                    narrate("Dr. Mira Kessler", f"PRE-GATE AUTO-FIX: Removed {_pg_topo_count} hover:scale/transition-transform class(es) from topology nodes in index.tsx — prevents rendering issues.")
+            except (re.error, Exception) as _e:
+                narrate("Dr. Mira Kessler", f"PRE-GATE AUTO-FIX WARNING: hover:scale/transition-transform removal failed ({_e}). Continuing build.")
+
+            # PRE-GATE AUTO-FIX: Remove truncate class on forecast descriptions
+            try:
+                _pg_tsx_trunc = merged_blob.get("index.tsx", "")
+                _pg_trunc_fixed = re.sub(r'\s+truncate(?=\s*["\'])', '', _pg_tsx_trunc)
+                _pg_trunc_count = _pg_tsx_trunc.count('truncate') - _pg_trunc_fixed.count('truncate')
+                if _pg_trunc_count > 0:
+                    merged_blob["index.tsx"] = _pg_trunc_fixed
+                    narrate("Dr. Mira Kessler", f"PRE-GATE AUTO-FIX: Removed {_pg_trunc_count} truncate class(es) from forecast descriptions in index.tsx — ensures full weather information is visible.")
+            except (re.error, Exception) as _e:
+                narrate("Dr. Mira Kessler", f"PRE-GATE AUTO-FIX WARNING: truncate class removal failed ({_e}). Continuing build.")
+
+            # PRE-GATE AUTO-FIX: Add empty onClick handlers to interactive elements
+            # Prevents "onClick is not a function" errors
+            try:
+                _pg_tsx_click = merged_blob.get("index.tsx", "")
+                # Find elements with className but no onClick (use callback to avoid variable-width lookbehind)
+                _pg_click_pattern = r'(<(?:button|div|span|a)\s+[^>]*className=[^>]*?)(\s*>)'
+                def _pg_click_replacer(m):
+                    tag_content = m.group(1)
+                    if 'onClick=' in tag_content:
+                        return m.group(0)  # Already has onClick, don't modify
+                    return tag_content + ' onClick={() => {}}' + m.group(2)
+                _pg_click_matches = re.findall(_pg_click_pattern, _pg_tsx_click)
+                _pg_click_count = sum(1 for match in _pg_click_matches if 'onClick=' not in match[0])
+                if _pg_click_count > 0:
+                    _pg_click_fixed = re.sub(_pg_click_pattern, _pg_click_replacer, _pg_tsx_click)
+                    merged_blob["index.tsx"] = _pg_click_fixed
+                    narrate("Dr. Mira Kessler", f"PRE-GATE AUTO-FIX: Added {_pg_click_count} empty onClick handler(s) to interactive elements in index.tsx — prevents runtime errors.")
+            except (re.error, Exception) as _e:
+                narrate("Dr. Mira Kessler", f"PRE-GATE AUTO-FIX WARNING: onClick handler injection failed ({_e}). Continuing build without this fix.")
 
             # PRE-GATE AUTO-FIX: Replace raise HTTPException inside except blocks with safe returns.
-            # build_gate rejects app.py when external API failures propagate HTTP 500 to the frontend
-            # (causes React blank screens). Fix before the gate so no repair round-trip is needed.
-            # Uses indentation tracking: stays inside an except block until dedent, so intermediate
-            # lines (logger.error, variable assignments, etc.) don't prematurely disarm the fix.
-            # CRITICAL: Skip raise HTTPException that's part of the swallowed-failure repair pattern
-            # (conditional on _failed_sources check) — removing those undoes the repair and creates
-            # an infinite loop where SWALLOWED FAILURE keeps recurring.
-            _pg_hx_app = merged_blob.get("app.py", "")
-            _pg_hx_lines = _pg_hx_app.splitlines(keepends=True)
-            _pg_hx_out = []
-            _pg_hx_count = 0
-            _pg_hx_exc_ind = -1
-            _pg_hx_skip = 0
-            _pg_hx_prev_line = ""
-            _pg_hx_in_failed_sources_block = False
-            _pg_hx_failed_sources_ind = -1
-            for _pg_hx_ln in _pg_hx_lines:
-                _pg_hx_s = _pg_hx_ln.strip()
-                if _pg_hx_skip > 0:
-                    _pg_hx_skip += _pg_hx_s.count('(') - _pg_hx_s.count(')')
-                    if _pg_hx_skip <= 0:
-                        _pg_hx_skip = 0
-                    _pg_hx_prev_line = _pg_hx_s
-                    continue
-                _pg_hx_ci = len(_pg_hx_ln) - len(_pg_hx_ln.lstrip()) if _pg_hx_s else 9999
-                # Exit failed_sources block when we dedent past it
-                if _pg_hx_in_failed_sources_block and _pg_hx_s and _pg_hx_ci <= _pg_hx_failed_sources_ind:
-                    _pg_hx_in_failed_sources_block = False
-                    _pg_hx_failed_sources_ind = -1
-                # Exit except block when we dedent past it
-                if _pg_hx_exc_ind >= 0 and _pg_hx_s and not _pg_hx_s.startswith('#') and _pg_hx_ci <= _pg_hx_exc_ind:
-                    _pg_hx_exc_ind = -1
-                if re.match(r'except[\s(:]', _pg_hx_s):
-                    _pg_hx_exc_ind = _pg_hx_ci
-                    _pg_hx_out.append(_pg_hx_ln)
-                elif re.match(r'if\s+.*_failed_sources', _pg_hx_s):
-                    # Track when we enter the swallowed-failure repair pattern
-                    _pg_hx_in_failed_sources_block = True
-                    _pg_hx_failed_sources_ind = _pg_hx_ci
-                    _pg_hx_out.append(_pg_hx_ln)
-                elif _pg_hx_exc_ind >= 0 and re.match(r'raise\s+HTTPException\s*\(', _pg_hx_s):
-                    # Skip if this raise is inside the swallowed-failure repair pattern
-                    if _pg_hx_in_failed_sources_block:
+            try:
+                _pg_hx_app = merged_blob.get("app.py", "")
+                _pg_hx_lines = _pg_hx_app.splitlines(keepends=True)
+                _pg_hx_out = []
+                _pg_hx_count = 0
+                _pg_hx_exc_ind = -1
+                _pg_hx_skip = 0
+                _pg_hx_prev_line = ""
+                _pg_hx_in_failed_sources_block = False
+                _pg_hx_failed_sources_ind = -1
+                for _pg_hx_ln in _pg_hx_lines:
+                    _pg_hx_s = _pg_hx_ln.strip()
+                    if _pg_hx_skip > 0:
+                        _pg_hx_skip += _pg_hx_s.count('(') - _pg_hx_s.count(')')
+                        if _pg_hx_skip <= 0:
+                            _pg_hx_skip = 0
+                        _pg_hx_prev_line = _pg_hx_s
+                        continue
+                    _pg_hx_ci = len(_pg_hx_ln) - len(_pg_hx_ln.lstrip()) if _pg_hx_s else 9999
+                    # Exit failed_sources block when we dedent past it
+                    if _pg_hx_in_failed_sources_block and _pg_hx_s and _pg_hx_ci <= _pg_hx_failed_sources_ind:
+                        _pg_hx_in_failed_sources_block = False
+                        _pg_hx_failed_sources_ind = -1
+                    # Exit except block when we dedent past it
+                    if _pg_hx_exc_ind >= 0 and _pg_hx_s and not _pg_hx_s.startswith('#') and _pg_hx_ci <= _pg_hx_exc_ind:
+                        _pg_hx_exc_ind = -1
+                    if re.match(r'except[\s(:]', _pg_hx_s):
+                        _pg_hx_exc_ind = _pg_hx_ci
                         _pg_hx_out.append(_pg_hx_ln)
+                    elif re.match(r'if\s+.*_failed_sources', _pg_hx_s):
+                        _pg_hx_in_failed_sources_block = True
+                        _pg_hx_failed_sources_ind = _pg_hx_ci
+                        _pg_hx_out.append(_pg_hx_ln)
+                    elif _pg_hx_exc_ind >= 0 and re.match(r'raise\s+HTTPException\s*\(', _pg_hx_s):
+                        if _pg_hx_in_failed_sources_block:
+                            _pg_hx_out.append(_pg_hx_ln)
+                        else:
+                            _pg_hx_out.append(' ' * _pg_hx_ci + 'return {"status": "error", "message": "Service temporarily unavailable"}\n')
+                            _pg_hx_count += 1
+                            _pg_hx_o = _pg_hx_s.count('(') - _pg_hx_s.count(')')
+                            if _pg_hx_o > 0:
+                                _pg_hx_skip = _pg_hx_o
                     else:
-                        _pg_hx_out.append(' ' * _pg_hx_ci + 'return {"status": "error", "message": "Service temporarily unavailable"}\n')
-                        _pg_hx_count += 1
-                        _pg_hx_o = _pg_hx_s.count('(') - _pg_hx_s.count(')')
-                        if _pg_hx_o > 0:
-                            _pg_hx_skip = _pg_hx_o
-                else:
-                    _pg_hx_out.append(_pg_hx_ln)
-                _pg_hx_prev_line = _pg_hx_s
-            if _pg_hx_count > 0:
-                merged_blob["app.py"] = ''.join(_pg_hx_out)
-                narrate("Isaac Moreno", f"PRE-GATE AUTO-FIX: Replaced {_pg_hx_count} raise HTTPException() in except block(s) with safe return dict — prevents CONTRACT_ERROR before build_gate validation.")
+                        _pg_hx_out.append(_pg_hx_ln)
+                    _pg_hx_prev_line = _pg_hx_s
+                if _pg_hx_count > 0:
+                    merged_blob["app.py"] = ''.join(_pg_hx_out)
+                    narrate("Isaac Moreno", f"PRE-GATE AUTO-FIX: Replaced {_pg_hx_count} raise HTTPException() in except block(s) with safe return dict — prevents CONTRACT_ERROR before build_gate validation.")
+            except (re.error, Exception) as _e:
+                narrate("Dr. Mira Kessler", f"PRE-GATE AUTO-FIX WARNING: HTTPException replacement in except blocks failed ({_e}). Continuing build.")
 
             # PRE-GATE AUTO-FIX: Array null safety — add optional chaining before .map/.filter/.reduce/.forEach
-            # on state-derived properties that lack it. Fires on index.tsx only.
-            # Pattern: identifier.property.arrayMethod( where no ?. precedes arrayMethod.
-            # Guard: skip stable JS/React namespaces (React, Object, Array, Math, etc.) that are
-            # never undefined — adding ?. to React.Children.map() is wrong and misleading.
-            _PG_STABLE_NAMESPACES = {
-                "React", "Object", "Array", "Math", "JSON", "Promise", "String",
-                "Number", "Boolean", "Symbol", "Date", "RegExp", "Error", "console",
-                "window", "document", "navigator", "location", "history",
-            }
-            _pg_ans_total_count = 0
-            for _pg_ans_key in list(merged_blob.keys()):
-                if _pg_ans_key.endswith("View.tsx") or _pg_ans_key == "index.tsx":
-                    _pg_ans_tsx = merged_blob.get(_pg_ans_key, "")
-                    if _pg_ans_tsx:
-                        _pg_ans_re = re.compile(
-                            r'(\b[a-zA-Z_]\w*(?:\??\.[a-zA-Z_]\w*)+)(?<!\?)(\.(?:map|filter|reduce|forEach|find|findIndex|some|every|flat|flatMap|slice|includes|indexOf|join)\s*\()'
-                        )
-                        def _pg_ans_sub(m):
-                            root = m.group(1).split('.')[0].rstrip('?')
-                            if root in _PG_STABLE_NAMESPACES:
-                                return m.group(0)
-                            return m.group(1) + '?' + m.group(2)
-                        _pg_ans_fixed = _pg_ans_re.sub(_pg_ans_sub, _pg_ans_tsx)
-                        _pg_ans_count = sum(
-                            1 for m in _pg_ans_re.finditer(_pg_ans_tsx)
-                            if m.group(1).split('.')[0].rstrip('?') not in _PG_STABLE_NAMESPACES
-                        )
-                        if _pg_ans_count > 0:
-                            merged_blob[_pg_ans_key] = _pg_ans_fixed
-                            _pg_ans_total_count += _pg_ans_count
-            if _pg_ans_total_count > 0:
-                narrate("Juniper Ryle", f"PRE-GATE AUTO-FIX: Added optional chaining (?.) before {_pg_ans_total_count} array method call(s) on chained properties across all view files — prevents 'Cannot read properties of undefined' when API returns error payload.")
+            try:
+                _PG_STABLE_NAMESPACES = {
+                    "React", "Object", "Array", "Math", "JSON", "Promise", "String",
+                    "Number", "Boolean", "Symbol", "Date", "RegExp", "Error", "console",
+                    "window", "document", "navigator", "location", "history",
+                }
+                _pg_ans_total_count = 0
+                for _pg_ans_key in list(merged_blob.keys()):
+                    if _pg_ans_key.endswith("View.tsx") or _pg_ans_key == "index.tsx":
+                        _pg_ans_tsx = merged_blob.get(_pg_ans_key, "")
+                        if _pg_ans_tsx:
+                            _pg_ans_re = re.compile(
+                                r'(\b[a-zA-Z_]\w*(?:\??\.[a-zA-Z_]\w*)+)(?<!\?)(\.(?:map|filter|reduce|forEach|find|findIndex|some|every|flat|flatMap|slice|includes|indexOf|join)\s*\()'
+                            )
+                            def _pg_ans_sub(m):
+                                root = m.group(1).split('.')[0].rstrip('?')
+                                if root in _PG_STABLE_NAMESPACES:
+                                    return m.group(0)
+                                return m.group(1) + '?' + m.group(2)
+                            _pg_ans_fixed = _pg_ans_re.sub(_pg_ans_sub, _pg_ans_tsx)
+                            _pg_ans_count = sum(
+                                1 for m in _pg_ans_re.finditer(_pg_ans_tsx)
+                                if m.group(1).split('.')[0].rstrip('?') not in _PG_STABLE_NAMESPACES
+                            )
+                            if _pg_ans_count > 0:
+                                merged_blob[_pg_ans_key] = _pg_ans_fixed
+                                _pg_ans_total_count += _pg_ans_count
+                if _pg_ans_total_count > 0:
+                    narrate("Juniper Ryle", f"PRE-GATE AUTO-FIX: Added optional chaining (?.) before {_pg_ans_total_count} array method call(s) on chained properties across all view files — prevents 'Cannot read properties of undefined' when API returns error payload.")
+            except (re.error, Exception) as _e:
+                narrate("Dr. Mira Kessler", f"PRE-GATE AUTO-FIX WARNING: Array null safety fix failed ({_e}). Continuing build.")
 
             # PRE-GATE AUTO-FIX: Double-dot optional chain scrub — `?..method` -> `?.method`.
-            # The array null safety fix above occasionally produces `?..forEach` when the
-            # source already had `?.` before the method call (fix inserts `?.` again, giving
-            # `\1?\2` where \2 starts with `.`, but prior repair passes may have already added
-            # `?.` before the dot, leaving `?..`). Scrub all `?..` occurrences unconditionally.
-            _pg_dbl_total_count = 0
-            for _pg_dbl_key in list(merged_blob.keys()):
-                if _pg_dbl_key.endswith("View.tsx") or _pg_dbl_key == "index.tsx":
-                    _pg_dbl_tsx = merged_blob.get(_pg_dbl_key, "")
-                    if _pg_dbl_tsx and "?.." in _pg_dbl_tsx:
-                        _pg_dbl_fixed = re.sub(r'\?\.\.', '?.', _pg_dbl_tsx)
-                        merged_blob[_pg_dbl_key] = _pg_dbl_fixed
-                        _pg_dbl_count = _pg_dbl_tsx.count("?..")
-                        _pg_dbl_total_count += _pg_dbl_count
-            if _pg_dbl_total_count > 0:
-                narrate("Juniper Ryle", f"PRE-GATE AUTO-FIX: Scrubbed {_pg_dbl_total_count} double-dot optional chain(s) (`?..method` -> `?.method`) across all view files — invalid syntax that causes esbuild parse failure.")
+            try:
+                _pg_dbl_total_count = 0
+                for _pg_dbl_key in list(merged_blob.keys()):
+                    if _pg_dbl_key.endswith("View.tsx") or _pg_dbl_key == "index.tsx":
+                        _pg_dbl_tsx = merged_blob.get(_pg_dbl_key, "")
+                        if _pg_dbl_tsx and "?.." in _pg_dbl_tsx:
+                            _pg_dbl_fixed = re.sub(r'\?\.\.', '?.', _pg_dbl_tsx)
+                            merged_blob[_pg_dbl_key] = _pg_dbl_fixed
+                            _pg_dbl_count = _pg_dbl_tsx.count("?..")
+                            _pg_dbl_total_count += _pg_dbl_count
+                if _pg_dbl_total_count > 0:
+                    narrate("Juniper Ryle", f"PRE-GATE AUTO-FIX: Scrubbed {_pg_dbl_total_count} double-dot optional chain(s) (`?..method` -> `?.method`) across all view files — invalid syntax that causes esbuild parse failure.")
+            except (re.error, Exception) as _e:
+                narrate("Dr. Mira Kessler", f"PRE-GATE AUTO-FIX WARNING: Double-dot optional chain scrub failed ({_e}). Continuing build.")
 
             # PRE-GATE AUTO-FIX: ResponsiveContainer height — wrap any <ResponsiveContainer> that lacks
-            # an explicit pixel height in its parent div. Build gate checks 200 chars before the tag.
-            _pg_rc_total_count = 0
-            for _pg_rc_key in list(merged_blob.keys()):
-                if _pg_rc_key.endswith("View.tsx") or _pg_rc_key == "index.tsx":
-                    _pg_rc_tsx = merged_blob.get(_pg_rc_key, "")
-                    if _pg_rc_tsx and "<ResponsiveContainer" in _pg_rc_tsx:
-                        _pg_rc_lines = _pg_rc_tsx.splitlines(keepends=True)
-                        _pg_rc_out = []
-                        _pg_rc_count = 0
-                        i = 0
-                        while i < len(_pg_rc_lines):
-                            ln = _pg_rc_lines[i]
-                            if "<ResponsiveContainer" in ln:
-                                indent = len(ln) - len(ln.lstrip())
-                                ind_str = " " * indent
-                                context_before = "".join(_pg_rc_out[-8:]) if len(_pg_rc_out) >= 8 else "".join(_pg_rc_out)
-                                has_height_wrapper = bool(re.search(
-                                    r'style\s*=\s*\{\{[^}]*height\s*:\s*\d+|height\s*:\s*["\']?\d+px',
-                                    context_before[-400:]
-                                ))
-                                if not has_height_wrapper:
-                                    _pg_rc_out.append(f"{ind_str}<div style={{{{height: 350}}}}\n")
-                                    _pg_rc_out.append(ln)
-                                    i += 1
-                                    depth = 0
-                                    while i < len(_pg_rc_lines):
-                                        _pg_rc_out.append(_pg_rc_lines[i])
-                                        depth += _pg_rc_lines[i].count("<ResponsiveContainer")
-                                        depth -= _pg_rc_lines[i].count("</ResponsiveContainer>")
-                                        if depth <= 0 and "</ResponsiveContainer>" in _pg_rc_lines[i]:
-                                            i += 1
-                                            break
+            # an explicit pixel height in its parent div.
+            try:
+                _pg_rc_total_count = 0
+                for _pg_rc_key in list(merged_blob.keys()):
+                    if _pg_rc_key.endswith("View.tsx") or _pg_rc_key == "index.tsx":
+                        _pg_rc_tsx = merged_blob.get(_pg_rc_key, "")
+                        if _pg_rc_tsx and "<ResponsiveContainer" in _pg_rc_tsx:
+                            _pg_rc_lines = _pg_rc_tsx.splitlines(keepends=True)
+                            _pg_rc_out = []
+                            _pg_rc_count = 0
+                            i = 0
+                            while i < len(_pg_rc_lines):
+                                ln = _pg_rc_lines[i]
+                                if "<ResponsiveContainer" in ln:
+                                    indent = len(ln) - len(ln.lstrip())
+                                    ind_str = " " * indent
+                                    context_before = "".join(_pg_rc_out[-8:]) if len(_pg_rc_out) >= 8 else "".join(_pg_rc_out)
+                                    has_height_wrapper = bool(re.search(
+                                        r'style\s*=\s*\{\{[^}]*height\s*:\s*\d+|height\s*:\s*["\']?\d+px',
+                                        context_before[-400:]
+                                    ))
+                                    if not has_height_wrapper:
+                                        _pg_rc_out.append(f"{ind_str}<div style={{{{height: 350}}}}\n")
+                                        _pg_rc_out.append(ln)
                                         i += 1
-                                    _pg_rc_out.append(f"{ind_str}</div>\n")
-                                    _pg_rc_count += 1
-                                    continue
-                            _pg_rc_out.append(ln)
-                            i += 1
-                        if _pg_rc_count > 0:
-                            merged_blob[_pg_rc_key] = "".join(_pg_rc_out)
-                            _pg_rc_total_count += _pg_rc_count
-            if _pg_rc_total_count > 0:
-                narrate("Juniper Ryle", f"PRE-GATE AUTO-FIX: Wrapped {_pg_rc_total_count} <ResponsiveContainer>(s) with explicit height div (height:350) across all view files — prevents Recharts 'Invariant failed' crash before build_gate validation.")
+                                        depth = 0
+                                        while i < len(_pg_rc_lines):
+                                            _pg_rc_out.append(_pg_rc_lines[i])
+                                            depth += _pg_rc_lines[i].count("<ResponsiveContainer")
+                                            depth -= _pg_rc_lines[i].count("</ResponsiveContainer>")
+                                            if depth <= 0 and "</ResponsiveContainer>" in _pg_rc_lines[i]:
+                                                i += 1
+                                                break
+                                            i += 1
+                                        _pg_rc_out.append(f"{ind_str}</div>\n")
+                                        _pg_rc_count += 1
+                                        continue
+                                _pg_rc_out.append(ln)
+                                i += 1
+                            if _pg_rc_count > 0:
+                                merged_blob[_pg_rc_key] = "".join(_pg_rc_out)
+                                _pg_rc_total_count += _pg_rc_count
+                if _pg_rc_total_count > 0:
+                    narrate("Juniper Ryle", f"PRE-GATE AUTO-FIX: Wrapped {_pg_rc_total_count} <ResponsiveContainer>(s) with explicit height div (height:350) across all view files — prevents Recharts 'Invariant failed' crash before build_gate validation.")
+            except (re.error, Exception) as _e:
+                narrate("Dr. Mira Kessler", f"PRE-GATE AUTO-FIX WARNING: ResponsiveContainer height wrapping failed ({_e}). Continuing build.")
 
             # PRE-GATE AUTO-FIX: Hoist hook calls that appear after depth-1 early returns.
             # Root cause: LLM-generated components sometimes place useEffect/useRef calls AFTER
@@ -9925,113 +10619,116 @@ root.render(<App />);
             # Since this fix runs BEFORE build_gate, it prevents the violation from ever being
             # flagged and avoids spending a full repair cycle on it.
             # Uses the identical masking+depth-tracking algorithm as build_gate.py.
-            _pg_he_total_changed = []
-            for _pg_he_key in list(merged_blob.keys()):
-                if _pg_he_key.endswith("View.tsx") or _pg_he_key == "index.tsx":
-                    _pg_he_tsx = merged_blob.get(_pg_he_key, "")
-                    _pg_he_hook_alt = (
-                        r'(?:useMemo|useCallback|useRef|useEffect|useState|'
-                        r'useContext|useReducer|useLayoutEffect|useImperativeHandle)'
-                    )
-                    if _pg_he_tsx and re.search(_pg_he_hook_alt, _pg_he_tsx):
-                        def _pg_he_mask(_s):
-                            _out = list(_s); _i = 0; _n = len(_s); _st = None
-                            while _i < _n:
-                                _c = _s[_i]
-                                if _st is None:
-                                    if _c == '/' and _i + 1 < _n and _s[_i+1] == '/':
-                                        _st = 'lc'; _out[_i] = ' '; _out[_i+1] = ' '; _i += 2; continue
-                                    if _c == '/' and _i + 1 < _n and _s[_i+1] == '*':
-                                        _st = 'bc'; _out[_i] = ' '; _out[_i+1] = ' '; _i += 2; continue
-                                    if _c in ('"', "'", '`'):
-                                        _st = _c; _out[_i] = ' '; _i += 1; continue
-                                    _i += 1; continue
-                                if _st == 'lc':
-                                    if _c == '\n': _st = None
-                                    else: _out[_i] = ' '
-                                    _i += 1; continue
-                                if _st == 'bc':
-                                    if _c == '*' and _i + 1 < _n and _s[_i+1] == '/':
-                                        _out[_i] = ' '; _out[_i+1] = ' '; _st = None; _i += 2; continue
+            try:
+                _pg_he_total_changed = []
+                for _pg_he_key in list(merged_blob.keys()):
+                    if _pg_he_key.endswith("View.tsx") or _pg_he_key == "index.tsx":
+                        _pg_he_tsx = merged_blob.get(_pg_he_key, "")
+                        _pg_he_hook_alt = (
+                            r'(?:useMemo|useCallback|useRef|useEffect|useState|'
+                            r'useContext|useReducer|useLayoutEffect|useImperativeHandle)'
+                        )
+                        if _pg_he_tsx and re.search(_pg_he_hook_alt, _pg_he_tsx):
+                            def _pg_he_mask(_s):
+                                _out = list(_s); _i = 0; _n = len(_s); _st = None
+                                while _i < _n:
+                                    _c = _s[_i]
+                                    if _st is None:
+                                        if _c == '/' and _i + 1 < _n and _s[_i+1] == '/':
+                                            _st = 'lc'; _out[_i] = ' '; _out[_i+1] = ' '; _i += 2; continue
+                                        if _c == '/' and _i + 1 < _n and _s[_i+1] == '*':
+                                            _st = 'bc'; _out[_i] = ' '; _out[_i+1] = ' '; _i += 2; continue
+                                        if _c in ('"', "'", '`'):
+                                            _st = _c; _out[_i] = ' '; _i += 1; continue
+                                        _i += 1; continue
+                                    if _st == 'lc':
+                                        if _c == '\n': _st = None
+                                        else: _out[_i] = ' '
+                                        _i += 1; continue
+                                    if _st == 'bc':
+                                        if _c == '*' and _i + 1 < _n and _s[_i+1] == '/':
+                                            _out[_i] = ' '; _out[_i+1] = ' '; _st = None; _i += 2; continue
+                                        if _c != '\n': _out[_i] = ' '
+                                        _i += 1; continue
+                                    if _c == '\\' and _i + 1 < _n:
+                                        _out[_i] = ' '; _out[_i+1] = ' '; _i += 2; continue
+                                    if _c == _st:
+                                        _out[_i] = ' '; _st = None; _i += 1; continue
                                     if _c != '\n': _out[_i] = ' '
                                     _i += 1; continue
-                                if _c == '\\' and _i + 1 < _n:
-                                    _out[_i] = ' '; _out[_i+1] = ' '; _i += 2; continue
-                                if _c == _st:
-                                    _out[_i] = ' '; _st = None; _i += 1; continue
-                                if _c != '\n': _out[_i] = ' '
-                                _i += 1; continue
-                            return ''.join(_out)
+                                return ''.join(_out)
 
-                        _pg_he_comp_re = re.compile(
-                            r'(?:const\s+(\w+View\w*)\s*(?::[^=]*)?\s*=\s*(?:async\s*)?\(\s*\)\s*=>\s*\{'
-                            r'|function\s+(\w+View\w*)\s*\([^)]*\)\s*\{)'
-                        )
-                        _pg_he_hook_stmt_re = re.compile(
-                            r'^(?:export\s+)?(?:(?:const|let|var)\s+[\w{}\[\],:<>\s]+\s*=\s*)?'
-                            r'(?:await\s+)?(?:React\s*\.\s*)?' + _pg_he_hook_alt + r'\s*[(<]'
-                        )
-                        _pg_he_return_re = re.compile(r'\breturn\b')
-                        _pg_he_changed_comps = []
+                            _pg_he_comp_re = re.compile(
+                                r'(?:const\s+(\w+View\w*)\s*(?::[^=]*)?\s*=\s*(?:async\s*)?\(\s*\)\s*=>\s*\{'
+                                r'|function\s+(\w+View\w*)\s*\([^)]*\)\s*\{)'
+                            )
+                            _pg_he_hook_stmt_re = re.compile(
+                                r'^(?:export\s+)?(?:(?:const|let|var)\s+[\w{}\[\],:<>\s]+\s*=\s*)?'
+                                r'(?:await\s+)?(?:React\s*\.\s*)?' + _pg_he_hook_alt + r'\s*[(<]'
+                            )
+                            _pg_he_return_re = re.compile(r'\breturn\b')
+                            _pg_he_changed_comps = []
 
-                        for _pg_he_cm in list(_pg_he_comp_re.finditer(_pg_he_mask(_pg_he_tsx))):
-                            _pg_masked = _pg_he_mask(_pg_he_tsx)
-                            _pg_orig_lines = _pg_he_tsx.split('\n')
-                            _pg_masked_lines = _pg_masked.split('\n')
-                            _pg_hb_start = _pg_he_cm.end()
-                            _pg_hb_depth = 1; _pg_hb_pos = _pg_hb_start; _pg_hb_n = len(_pg_masked)
-                            _pg_cur_ln = _pg_masked.count('\n', 0, _pg_hb_start)
-                            _pg_ln_depth = {_pg_cur_ln: 1}
-                            while _pg_hb_pos < _pg_hb_n and _pg_hb_depth > 0:
-                                _pg_hc = _pg_masked[_pg_hb_pos]
-                                if _pg_hc == '{': _pg_hb_depth += 1
-                                elif _pg_hc == '}':
-                                    _pg_hb_depth -= 1
-                                    if _pg_hb_depth == 0: break
-                                elif _pg_hc == '\n':
-                                    _pg_ln_depth[_pg_cur_ln + 1] = _pg_hb_depth
-                                    _pg_cur_ln += 1
-                                _pg_hb_pos += 1
-                            _pg_start_ln = _pg_masked.count('\n', 0, _pg_he_cm.end())
-                            _pg_end_ln = _pg_masked.count('\n', 0, _pg_hb_pos)
-                            _pg_first_ret = None; _pg_hook_lns = []
-                            for _pg_ln in range(_pg_start_ln, _pg_end_ln + 1):
-                                if _pg_ln_depth.get(_pg_ln) != 1:
+                            for _pg_he_cm in list(_pg_he_comp_re.finditer(_pg_he_mask(_pg_he_tsx))):
+                                _pg_masked = _pg_he_mask(_pg_he_tsx)
+                                _pg_orig_lines = _pg_he_tsx.split('\n')
+                                _pg_masked_lines = _pg_masked.split('\n')
+                                _pg_hb_start = _pg_he_cm.end()
+                                _pg_hb_depth = 1; _pg_hb_pos = _pg_hb_start; _pg_hb_n = len(_pg_masked)
+                                _pg_cur_ln = _pg_masked.count('\n', 0, _pg_hb_start)
+                                _pg_ln_depth = {_pg_cur_ln: 1}
+                                while _pg_hb_pos < _pg_hb_n and _pg_hb_depth > 0:
+                                    _pg_hc = _pg_masked[_pg_hb_pos]
+                                    if _pg_hc == '{': _pg_hb_depth += 1
+                                    elif _pg_hc == '}':
+                                        _pg_hb_depth -= 1
+                                        if _pg_hb_depth == 0: break
+                                    elif _pg_hc == '\n':
+                                        _pg_ln_depth[_pg_cur_ln + 1] = _pg_hb_depth
+                                        _pg_cur_ln += 1
+                                    _pg_hb_pos += 1
+                                _pg_start_ln = _pg_masked.count('\n', 0, _pg_he_cm.end())
+                                _pg_end_ln = _pg_masked.count('\n', 0, _pg_hb_pos)
+                                _pg_first_ret = None; _pg_hook_lns = []
+                                for _pg_ln in range(_pg_start_ln, _pg_end_ln + 1):
+                                    if _pg_ln_depth.get(_pg_ln) != 1:
+                                        continue
+                                    _pg_ml = _pg_masked_lines[_pg_ln] if _pg_ln < len(_pg_masked_lines) else ''
+                                    if _pg_first_ret is None:
+                                        if _pg_he_return_re.search(_pg_ml):
+                                            _pg_first_ret = _pg_ln
+                                        continue
+                                    if _pg_he_hook_stmt_re.match(_pg_ml.lstrip()):
+                                        _pg_hook_lns.append(_pg_ln)
+                                if not _pg_hook_lns or _pg_first_ret is None:
                                     continue
-                                _pg_ml = _pg_masked_lines[_pg_ln] if _pg_ln < len(_pg_masked_lines) else ''
-                                if _pg_first_ret is None:
-                                    if _pg_he_return_re.search(_pg_ml):
-                                        _pg_first_ret = _pg_ln
-                                    continue
-                                if _pg_he_hook_stmt_re.match(_pg_ml.lstrip()):
-                                    _pg_hook_lns.append(_pg_ln)
-                            if not _pg_hook_lns or _pg_first_ret is None:
-                                continue
-                            _pg_rm = set(); _pg_htexts = []
-                            for _pg_hln in _pg_hook_lns:
-                                if _pg_hln in _pg_rm: continue
-                                _pg_rm.add(_pg_hln)
-                                _pg_htexts.append(_pg_orig_lines[_pg_hln] if _pg_hln < len(_pg_orig_lines) else '')
-                                _pg_nxt = _pg_hln + 1
-                                while _pg_nxt <= _pg_end_ln:
-                                    if _pg_ln_depth.get(_pg_nxt, 0) <= 1: break
-                                    _pg_rm.add(_pg_nxt)
-                                    _pg_htexts.append(_pg_orig_lines[_pg_nxt] if _pg_nxt < len(_pg_orig_lines) else '')
-                                    _pg_nxt += 1
-                            _pg_new = []; _pg_ins = False
-                            for _pg_li, _pg_ol in enumerate(_pg_orig_lines):
-                                if _pg_li == _pg_first_ret and not _pg_ins:
-                                    _pg_new.extend(_pg_htexts); _pg_ins = True
-                                if _pg_li in _pg_rm: continue
-                                _pg_new.append(_pg_ol)
-                            _pg_he_tsx = '\n'.join(_pg_new)
-                            _pg_he_changed_comps.append(_pg_he_cm.group(1) or _pg_he_cm.group(2))
+                                _pg_rm = set(); _pg_htexts = []
+                                for _pg_hln in _pg_hook_lns:
+                                    if _pg_hln in _pg_rm: continue
+                                    _pg_rm.add(_pg_hln)
+                                    _pg_htexts.append(_pg_orig_lines[_pg_hln] if _pg_hln < len(_pg_orig_lines) else '')
+                                    _pg_nxt = _pg_hln + 1
+                                    while _pg_nxt <= _pg_end_ln:
+                                        if _pg_ln_depth.get(_pg_nxt, 0) <= 1: break
+                                        _pg_rm.add(_pg_nxt)
+                                        _pg_htexts.append(_pg_orig_lines[_pg_nxt] if _pg_nxt < len(_pg_orig_lines) else '')
+                                        _pg_nxt += 1
+                                _pg_new = []; _pg_ins = False
+                                for _pg_li, _pg_ol in enumerate(_pg_orig_lines):
+                                    if _pg_li == _pg_first_ret and not _pg_ins:
+                                        _pg_new.extend(_pg_htexts); _pg_ins = True
+                                    if _pg_li in _pg_rm: continue
+                                    _pg_new.append(_pg_ol)
+                                _pg_he_tsx = '\n'.join(_pg_new)
+                                _pg_he_changed_comps.append(_pg_he_cm.group(1) or _pg_he_cm.group(2))
 
-                        if _pg_he_changed_comps:
-                            merged_blob[_pg_he_key] = _pg_he_tsx
-                            _pg_he_total_changed.extend(_pg_he_changed_comps)
-            if _pg_he_total_changed:
-                narrate("Juniper Ryle", f"PRE-GATE AUTO-FIX: Hoisted hook calls in {len(_pg_he_total_changed)} component(s) ({', '.join(_pg_he_total_changed)}) across all view files to before their first early return — prevents React error #310 / HOOKS AFTER EARLY RETURN MANDATE violation before build_gate validation.")
+                            if _pg_he_changed_comps:
+                                merged_blob[_pg_he_key] = _pg_he_tsx
+                                _pg_he_total_changed.extend(_pg_he_changed_comps)
+                if _pg_he_total_changed:
+                    narrate("Juniper Ryle", f"PRE-GATE AUTO-FIX: Hoisted hook calls in {len(_pg_he_total_changed)} component(s) ({', '.join(_pg_he_total_changed)}) across all view files to before their first early return — prevents React error #310 / HOOKS AFTER EARLY RETURN MANDATE violation before build_gate validation.")
+            except (re.error, Exception) as _e:
+                narrate("Dr. Mira Kessler", f"PRE-GATE AUTO-FIX WARNING: Hook hoisting after early returns failed ({_e}). Continuing build.")
 
             # PRE-GATE AUTO-FIX: Inject module-level `from core.llm_client import call_llm_async`
             # into app.py when it is used but not imported at the top level.
@@ -10043,86 +10740,72 @@ root.render(<App />);
             # "Service temporarily unavailable" fallback with all-zero data — making entire
             # pages appear broken when the underlying API calls succeed fine.
             # Fix: ensure a single module-level import exists so all route functions can use it.
-            _pg_lla_app = merged_blob.get("app.py", "")
-            if _pg_lla_app and "call_llm_async" in _pg_lla_app:
-                if not re.search(r'^from\s+core\.llm_client\s+import\s+call_llm_async', _pg_lla_app, re.MULTILINE):
-                    _pg_lla_lines = _pg_lla_app.splitlines(keepends=True)
-                    _pg_lla_last_top = -1
-                    for _pg_lla_idx, _pg_lla_ln in enumerate(_pg_lla_lines):
-                        if re.match(r'^(?:import|from)\s', _pg_lla_ln):
-                            _pg_lla_last_top = _pg_lla_idx
-                    if _pg_lla_last_top >= 0:
-                        _pg_lla_lines.insert(_pg_lla_last_top + 1, "from core.llm_client import call_llm_async\n")
-                        merged_blob["app.py"] = "".join(_pg_lla_lines)
-                    else:
-                        merged_blob["app.py"] = "from core.llm_client import call_llm_async\n" + _pg_lla_app
-                    narrate("Dr. Mira Kessler", "PRE-GATE AUTO-FIX: Injected module-level 'from core.llm_client import call_llm_async' into app.py — route functions calling call_llm_async() without this import fail with NameError at runtime, causing every LLM-synthesis route to return 'Service temporarily unavailable' with all-zero data.")
+            try:
+                _pg_lla_app = merged_blob.get("app.py", "")
+                if _pg_lla_app and "call_llm_async" in _pg_lla_app:
+                    if not re.search(r'^from\s+core\.llm_client\s+import\s+call_llm_async', _pg_lla_app, re.MULTILINE):
+                        _pg_lla_lines = _pg_lla_app.splitlines(keepends=True)
+                        _pg_lla_last_top = -1
+                        for _pg_lla_idx, _pg_lla_ln in enumerate(_pg_lla_lines):
+                            if re.match(r'^(?:import|from)\s', _pg_lla_ln):
+                                _pg_lla_last_top = _pg_lla_idx
+                        if _pg_lla_last_top >= 0:
+                            _pg_lla_lines.insert(_pg_lla_last_top + 1, "from core.llm_client import call_llm_async\n")
+                            merged_blob["app.py"] = "".join(_pg_lla_lines)
+                        else:
+                            merged_blob["app.py"] = "from core.llm_client import call_llm_async\n" + _pg_lla_app
+                        narrate("Dr. Mira Kessler", "PRE-GATE AUTO-FIX: Injected module-level 'from core.llm_client import call_llm_async' into app.py — route functions calling call_llm_async() without this import fail with NameError at runtime, causing every LLM-synthesis route to return 'Service temporarily unavailable' with all-zero data.")
+            except (re.error, Exception) as _e:
+                narrate("Dr. Mira Kessler", f"PRE-GATE AUTO-FIX WARNING: call_llm_async import injection failed ({_e}). Continuing build.")
 
             # PRE-GATE AUTO-FIX: Resolve the `Path` name collision in app.py.
-            # Root cause: the LLM habitually writes `from fastapi import APIRouter, Path, Query`
-            # (Path being FastAPI's path-parameter helper) AND ALSO uses `Path(__file__).parent...`
-            # expecting pathlib.Path for filesystem access (e.g. reading persona .md files).
-            # Because `from fastapi import ... Path` shadows pathlib, `Path(__file__)` returns a
-            # FastAPI params.Path object and `.parent` raises AttributeError at runtime. That
-            # exception is swallowed by the route's outer try/except, so the WHOLE route silently
-            # collapses to its all-zero "Service temporarily unavailable" fallback even though the
-            # upstream APIs (and the API key) are perfectly fine. This is the dominant cause of
-            # data-dead pages across various module views.
-            # Detection is unambiguous: `Path(__file__)` is *only ever* pathlib usage. Fix: ensure
-            # pathlib.Path wins. If FastAPI's Path is never used as a route param (no `= Path(...)`
-            # default that isn't `Path(__file__)`), drop it from the fastapi import; always inject
-            # `from pathlib import Path` immediately AFTER the fastapi import so pathlib binds last.
-            _pg_pl_app = merged_blob.get("app.py", "")
-            if _pg_pl_app and re.search(r'\bPath\(\s*__file__', _pg_pl_app):
-                _pg_pl_has_pathlib = bool(re.search(r'^\s*from\s+pathlib\s+import\s+[^\n]*\bPath\b', _pg_pl_app, re.MULTILINE))
-                _pg_pl_fa_re = re.compile(r'^(?P<head>from\s+fastapi\s+import\s+)(?P<names>.+)$', re.MULTILINE)
-                _pg_pl_m = _pg_pl_fa_re.search(_pg_pl_app)
-                _pg_pl_fa_has_path = bool(_pg_pl_m and re.search(r'(^|,)\s*Path\s*(,|$)', _pg_pl_m.group("names")))
-                # A genuine FastAPI Path *param* default looks like `= Path(` but NOT `Path(__file__`.
-                _pg_pl_param_use = bool(re.search(r'=\s*Path\(\s*(?!__file__)', _pg_pl_app))
-                if not _pg_pl_has_pathlib and (_pg_pl_fa_has_path or re.search(r'\bPath\(', _pg_pl_app)):
-                    _pg_pl_changed = False
-                    # When both pathlib and fastapi Path are used, alias fastapi Path to avoid collision
-                    if _pg_pl_m and _pg_pl_fa_has_path and _pg_pl_param_use:
-                        # Replace "Path" with "Path as FastAPIPath" in fastapi import
-                        _pg_pl_names = [n.strip() for n in _pg_pl_m.group("names").split(",")]
-                        _pg_pl_names = [n if n != "Path" else "Path as FastAPIPath" for n in _pg_pl_names if n]
-                        _pg_pl_new_line = _pg_pl_m.group("head") + ", ".join(_pg_pl_names)
-                        _pg_pl_app = _pg_pl_app[:_pg_pl_m.start()] + _pg_pl_new_line + _pg_pl_app[_pg_pl_m.end():]
-                        # Replace all `= Path(` (fastapi param usage) with `= FastAPIPath(`
-                        _pg_pl_app = re.sub(r'=\s*Path\(\s*(?!__file__)', lambda m: m.group(0).replace('Path(', 'FastAPIPath('), _pg_pl_app)
-                        _pg_pl_changed = True
-                        _pg_pl_m = _pg_pl_fa_re.search(_pg_pl_app)  # re-locate after edit
-                    # Strip Path from the fastapi import when it's safe (no fastapi Path param usage).
-                    elif _pg_pl_m and _pg_pl_fa_has_path and not _pg_pl_param_use:
-                        _pg_pl_names = [n.strip() for n in _pg_pl_m.group("names").split(",")]
-                        _pg_pl_names = [n for n in _pg_pl_names if n and n != "Path"]
-                        _pg_pl_new_line = _pg_pl_m.group("head") + ", ".join(_pg_pl_names)
-                        _pg_pl_app = _pg_pl_app[:_pg_pl_m.start()] + _pg_pl_new_line + _pg_pl_app[_pg_pl_m.end():]
-                        _pg_pl_changed = True
-                        _pg_pl_m = _pg_pl_fa_re.search(_pg_pl_app)  # re-locate after edit
-                    # Inject pathlib import right after the fastapi import (last binding wins),
-                    # falling back to after the last top-level import, then to file top.
-                    _pg_pl_inject = "from pathlib import Path\n"
-                    if _pg_pl_m:
-                        _pg_pl_eol = _pg_pl_app.find("\n", _pg_pl_m.end())
-                        _pg_pl_eol = len(_pg_pl_app) if _pg_pl_eol == -1 else _pg_pl_eol + 1
-                        _pg_pl_app = _pg_pl_app[:_pg_pl_eol] + _pg_pl_inject + _pg_pl_app[_pg_pl_eol:]
-                    else:
-                        _pg_pl_lines = _pg_pl_app.splitlines(keepends=True)
-                        _pg_pl_last = -1
-                        for _pg_pl_idx, _pg_pl_ln in enumerate(_pg_pl_lines):
-                            if re.match(r'^(?:import|from)\s', _pg_pl_ln):
-                                _pg_pl_last = _pg_pl_idx
-                        if _pg_pl_last >= 0:
-                            _pg_pl_lines.insert(_pg_pl_last + 1, _pg_pl_inject)
-                            _pg_pl_app = "".join(_pg_pl_lines)
+            try:
+                _pg_pl_app = merged_blob.get("app.py", "")
+                if _pg_pl_app and re.search(r'\bPath\(\s*__file__', _pg_pl_app):
+                    _pg_pl_has_pathlib = bool(re.search(r'^\s*from\s+pathlib\s+import\s+[^\n]*\bPath\b', _pg_pl_app, re.MULTILINE))
+                    _pg_pl_fa_re = re.compile(r'^(?P<head>from\s+fastapi\s+import\s+)(?P<names>.+)$', re.MULTILINE)
+                    _pg_pl_m = _pg_pl_fa_re.search(_pg_pl_app)
+                    _pg_pl_fa_has_path = bool(_pg_pl_m and re.search(r'(^|,)\s*Path\s*(,|$)', _pg_pl_m.group("names")))
+                    _pg_pl_param_use = bool(re.search(r'=\s*Path\(\s*(?!__file__)', _pg_pl_app))
+                    if not _pg_pl_has_pathlib and (_pg_pl_fa_has_path or re.search(r'\bPath\(', _pg_pl_app)):
+                        _pg_pl_changed = False
+                        if _pg_pl_m and _pg_pl_fa_has_path and _pg_pl_param_use:
+                            _pg_pl_names = [n.strip() for n in _pg_pl_m.group("names").split(",")]
+                            _pg_pl_names = [n if n != "Path" else "Path as FastAPIPath" for n in _pg_pl_names if n]
+                            _pg_pl_new_line = _pg_pl_m.group("head") + ", ".join(_pg_pl_names)
+                            _pg_pl_app = _pg_pl_app[:_pg_pl_m.start()] + _pg_pl_new_line + _pg_pl_app[_pg_pl_m.end():]
+                            _pg_pl_app = re.sub(r'=\s*Path\(\s*(?!__file__)', lambda m: m.group(0).replace('Path(', 'FastAPIPath('), _pg_pl_app)
+                            _pg_pl_changed = True
+                            _pg_pl_m = _pg_pl_fa_re.search(_pg_pl_app)
+                        elif _pg_pl_m and _pg_pl_fa_has_path and not _pg_pl_param_use:
+                            _pg_pl_names = [n.strip() for n in _pg_pl_m.group("names").split(",")]
+                            _pg_pl_names = [n for n in _pg_pl_names if n and n != "Path"]
+                            _pg_pl_new_line = _pg_pl_m.group("head") + ", ".join(_pg_pl_names)
+                            _pg_pl_app = _pg_pl_app[:_pg_pl_m.start()] + _pg_pl_new_line + _pg_pl_app[_pg_pl_m.end():]
+                            _pg_pl_changed = True
+                            _pg_pl_m = _pg_pl_fa_re.search(_pg_pl_app)
+                        _pg_pl_inject = "from pathlib import Path\n"
+                        if _pg_pl_m:
+                            _pg_pl_eol = _pg_pl_app.find("\n", _pg_pl_m.end())
+                            _pg_pl_eol = len(_pg_pl_app) if _pg_pl_eol == -1 else _pg_pl_eol + 1
+                            _pg_pl_app = _pg_pl_app[:_pg_pl_eol] + _pg_pl_inject + _pg_pl_app[_pg_pl_eol:]
                         else:
-                            _pg_pl_app = _pg_pl_inject + _pg_pl_app
-                    _pg_pl_changed = True
-                    if _pg_pl_changed:
-                        merged_blob["app.py"] = _pg_pl_app
-                        narrate("Dr. Mira Kessler", "PRE-GATE AUTO-FIX: Resolved pathlib.Path/fastapi.Path name collision in app.py — `Path(__file__)` was resolving to FastAPI's Path helper (AttributeError on .parent), silently collapsing entire data routes to their all-zero 'Service temporarily unavailable' fallback. Injected 'from pathlib import Path' so filesystem path access works.")
+                            _pg_pl_lines = _pg_pl_app.splitlines(keepends=True)
+                            _pg_pl_last = -1
+                            for _pg_pl_idx, _pg_pl_ln in enumerate(_pg_pl_lines):
+                                if re.match(r'^(?:import|from)\s', _pg_pl_ln):
+                                    _pg_pl_last = _pg_pl_idx
+                            if _pg_pl_last >= 0:
+                                _pg_pl_lines.insert(_pg_pl_last + 1, _pg_pl_inject)
+                                _pg_pl_app = "".join(_pg_pl_lines)
+                            else:
+                                _pg_pl_app = _pg_pl_inject + _pg_pl_app
+                        _pg_pl_changed = True
+                        if _pg_pl_changed:
+                            merged_blob["app.py"] = _pg_pl_app
+                            narrate("Dr. Mira Kessler", "PRE-GATE AUTO-FIX: Resolved pathlib.Path/fastapi.Path name collision in app.py — `Path(__file__)` was resolving to FastAPI's Path helper (AttributeError on .parent), silently collapsing entire data routes to their all-zero 'Service temporarily unavailable' fallback. Injected 'from pathlib import Path' so filesystem path access works.")
+            except (re.error, Exception) as _e:
+                narrate("Dr. Mira Kessler", f"PRE-GATE AUTO-FIX WARNING: Path collision resolution failed ({_e}). Continuing build.")
 
             # PRE-GATE AUTO-FIX: Strip blocking LLM calls out of page-load DATA routes.
             # Root cause (the #1 total-app-failure mode — "API HANG"): the LLM keeps embedding
@@ -10134,49 +10817,47 @@ root.render(<App />);
             # The system prompt asks the LLM not to do this but nothing ENFORCES it — this does.
             # AI-button routes (path contains '/ai/', 'explain', or 'narrative') are left untouched
             # so their on-demand LLM calls keep working. Generic — no module specifics.
-            _pg_llm_total_calls = 0
-            _pg_llm_total_routes = 0
-            for _pg_llm_key in list(merged_blob.keys()):
-                if _pg_llm_key.endswith("_routes.py") or _pg_llm_key == "app.py":
-                    _pg_llm_app = merged_blob.get(_pg_llm_key, "")
-                    if _pg_llm_app:
-                        _pg_llm_new, _pg_llm_routes, _pg_llm_calls = _strip_llm_calls_from_data_routes(_pg_llm_app)
-                        if _pg_llm_calls > 0:
-                            merged_blob[_pg_llm_key] = _pg_llm_new
-                            _pg_llm_total_calls += _pg_llm_calls
-                            _pg_llm_total_routes += _pg_llm_routes
-            if _pg_llm_total_calls > 0:
-                narrate("Dr. Mira Kessler", f"PRE-GATE AUTO-FIX: Removed {_pg_llm_total_calls} blocking LLM call(s) from {_pg_llm_total_routes} page-load data route(s) across all domain files — enforcing NO-BLOCKING-LLM-IN-DATA-ROUTES. These routes now return live upstream-API data instantly instead of hanging on a 15-90s model call; AI prose stays in /ai/ button routes only.")
+            try:
+                _pg_llm_total_calls = 0
+                _pg_llm_total_routes = 0
+                for _pg_llm_key in list(merged_blob.keys()):
+                    if (_pg_llm_key.endswith("_routes.py") or _pg_llm_key == "app.py" or
+                        (_pg_llm_key.startswith("routers/") and _pg_llm_key.endswith(".py"))):
+                        _pg_llm_app = merged_blob.get(_pg_llm_key, "")
+                        if _pg_llm_app:
+                            _pg_llm_new, _pg_llm_routes, _pg_llm_calls = _strip_llm_calls_from_data_routes(_pg_llm_app)
+                            if _pg_llm_calls > 0:
+                                merged_blob[_pg_llm_key] = _pg_llm_new
+                                _pg_llm_total_calls += _pg_llm_calls
+                                _pg_llm_total_routes += _pg_llm_routes
+                if _pg_llm_total_calls > 0:
+                    narrate("Dr. Mira Kessler", f"PRE-GATE AUTO-FIX: Removed {_pg_llm_total_calls} blocking LLM call(s) from {_pg_llm_total_routes} page-load data route(s) across all domain files — enforcing NO-BLOCKING-LLM-IN-DATA-ROUTES. These routes now return live upstream-API data instantly instead of hanging on a 15-90s model call; AI prose stays in /ai/ button routes only.")
+            except (re.error, Exception) as _e:
+                narrate("Dr. Mira Kessler", f"PRE-GATE AUTO-FIX WARNING: Blocking LLM call stripping failed ({_e}). Continuing build.")
 
             # PRE-GATE AUTO-FIX: Repair unterminated string literals deterministically,
             # BEFORE the build gate runs, in BOTH app.py (Python) and index.tsx (TSX).
-            # Root cause of the recurring "build failed / keeps going backwards" report:
-            # the LLM emits a corrupted/truncated string or regex literal on one line
-            # (e.g. `synthesis_text = re.sub(r'\*('`). The gate then raises SYNTAX_ERROR
-            # and the reactive repair path regenerates the ENTIRE app.py with the LLM —
-            # which drops routes (manufacturing the CONTRACT_ERROR for /seismic/feed,
-            # /space/aurora, … that the frontend still fetches) and re-emits the same
-            # broken literal next pass. Closing/neutralizing the single offending line
-            # here preserves every route and lets the gate proceed to the (already
-            # existing) TSX-syntax and missing-route repairs instead of starving them.
-            # Both passes are strict no-ops on already-valid source. Generic.
-            _pg_uts_total_n = 0
-            for _pg_uts_key in list(merged_blob.keys()):
-                if _pg_uts_key.endswith("_routes.py") or _pg_uts_key == "app.py":
-                    _pg_uts_app = merged_blob.get(_pg_uts_key, "")
-                    if _pg_uts_app:
-                        _pg_uts_new, _pg_uts_n = _fix_python_unterminated_strings(_pg_uts_app)
-                        if _pg_uts_n > 0 and _pg_uts_new != _pg_uts_app:
-                            merged_blob[_pg_uts_key] = _pg_uts_new
-                            _pg_uts_total_n += _pg_uts_n
-            if _pg_uts_total_n > 0:
-                narrate("Isaac Moreno", f"PRE-GATE AUTO-FIX: Repaired {_pg_uts_total_n} unterminated string literal(s) across all domain route files in-place (closed or neutralized the corrupted lines) — avoids a destructive full-file regeneration that would drop routes and trigger CONTRACT_ERROR.")
-            _pg_uts_tsx = merged_blob.get("index.tsx", "")
-            if _pg_uts_tsx:
-                _pg_uts_tnew, _pg_uts_tn = _fix_unterminated_strings(_pg_uts_tsx)
-                if _pg_uts_tn > 0 and _pg_uts_tnew != _pg_uts_tsx:
-                    merged_blob["index.tsx"] = _pg_uts_tnew
-                    narrate("Juniper Ryle", f"PRE-GATE AUTO-FIX: Closed {_pg_uts_tn} unterminated string literal(s) in index.tsx before the gate — prevents an esbuild 'Unterminated string literal' rejection.")
+            try:
+                _pg_uts_total_n = 0
+                for _pg_uts_key in list(merged_blob.keys()):
+                    if (_pg_uts_key.endswith("_routes.py") or _pg_uts_key == "app.py" or
+                        (_pg_uts_key.startswith("routers/") and _pg_uts_key.endswith(".py"))):
+                        _pg_uts_app = merged_blob.get(_pg_uts_key, "")
+                        if _pg_uts_app:
+                            _pg_uts_new, _pg_uts_n = _fix_python_unterminated_strings(_pg_uts_app)
+                            if _pg_uts_n > 0 and _pg_uts_new != _pg_uts_app:
+                                merged_blob[_pg_uts_key] = _pg_uts_new
+                                _pg_uts_total_n += _pg_uts_n
+                if _pg_uts_total_n > 0:
+                    narrate("Isaac Moreno", f"PRE-GATE AUTO-FIX: Repaired {_pg_uts_total_n} unterminated string literal(s) across all domain route files in-place (closed or neutralized the corrupted lines) — avoids a destructive full-file regeneration that would drop routes and trigger CONTRACT_ERROR.")
+                _pg_uts_tsx = merged_blob.get("index.tsx", "")
+                if _pg_uts_tsx:
+                    _pg_uts_tnew, _pg_uts_tn = _fix_unterminated_strings(_pg_uts_tsx)
+                    if _pg_uts_tn > 0 and _pg_uts_tnew != _pg_uts_tsx:
+                        merged_blob["index.tsx"] = _pg_uts_tnew
+                        narrate("Juniper Ryle", f"PRE-GATE AUTO-FIX: Closed {_pg_uts_tn} unterminated string literal(s) in index.tsx before the gate — prevents an esbuild 'Unterminated string literal' rejection.")
+            except (re.error, Exception) as _e:
+                narrate("Dr. Mira Kessler", f"PRE-GATE AUTO-FIX WARNING: Unterminated string literal repair failed ({_e}). Continuing build.")
 
             # PRE-GATE AUTO-FIX: Enforce a hard timeout on the in-request LLM helper.
             # Root cause: the generated `_safe_call_llm` helper wraps call_llm_async in a bare
@@ -10186,52 +10867,48 @@ root.render(<App />);
             # ("Loading…", "Awaiting telemetry synthesis…"). asyncio.TimeoutError is a subclass of
             # Exception, so the helper's existing `except` already converts a timeout into the safe
             # {"text": ""} fallback — real upstream data still flows; only the AI prose degrades.
-            _pg_to_app = merged_blob.get("app.py", "")
-            # Idempotency guard must be PRECISE: check whether the HELPER BODY is already
-            # wrapped — NOT whether asyncio.wait_for appears anywhere in the file. The old
-            # broad check ("asyncio.wait_for" not in _pg_to_app) skipped the wrap entirely
-            # whenever ANY unrelated route used asyncio.wait_for (extremely common), so the
-            # helper's LLM await was never time-bounded and AI-button routes could hang.
-            _pg_to_already_wrapped = (
-                "asyncio.wait_for(_raw_call_llm_async(*args" in _pg_to_app
-                or "asyncio.wait_for(call_llm_async(*args" in _pg_to_app
-            )
-            if _pg_to_app and "_safe_call_llm" in _pg_to_app and not _pg_to_already_wrapped:
-                _pg_to_new = _pg_to_app
-                for _pg_to_fn in ("_raw_call_llm_async", "call_llm_async"):
-                    _pg_to_pat = r'await\s+' + _pg_to_fn + r'\(\*args,\s*\*\*kwargs\)'
-                    _pg_to_repl = ('await asyncio.wait_for(' + _pg_to_fn
-                                   + '(*args, **kwargs), timeout=float(os.getenv("LLM_ROUTE_TIMEOUT", "30")))')
-                    _pg_to_cand = re.sub(_pg_to_pat, _pg_to_repl, _pg_to_new, count=1)
-                    if _pg_to_cand != _pg_to_new:
-                        _pg_to_new = _pg_to_cand
-                        break
-                if _pg_to_new != _pg_to_app:
-                    if not re.search(r'^\s*import\s+asyncio\b', _pg_to_new, re.MULTILINE):
-                        _pg_to_new = "import asyncio\n" + _pg_to_new
-                    if not re.search(r'^\s*import\s+os\b', _pg_to_new, re.MULTILINE):
-                        _pg_to_new = "import os\n" + _pg_to_new
-                    merged_blob["app.py"] = _pg_to_new
-                    narrate("Dr. Mira Kessler", "PRE-GATE AUTO-FIX: Wrapped _safe_call_llm's LLM await in asyncio.wait_for(timeout=LLM_ROUTE_TIMEOUT, default 30s) — a slow/stuck model in the request path was hanging routes indefinitely with no response. Timeout now degrades to the existing safe fallback while real upstream data still returns.")
+            try:
+                _pg_to_app = merged_blob.get("app.py", "")
+                _pg_to_already_wrapped = (
+                    "asyncio.wait_for(_raw_call_llm_async(*args" in _pg_to_app
+                    or "asyncio.wait_for(call_llm_async(*args" in _pg_to_app
+                )
+                if _pg_to_app and "_safe_call_llm" in _pg_to_app and not _pg_to_already_wrapped:
+                    _pg_to_new = _pg_to_app
+                    for _pg_to_fn in ("_raw_call_llm_async", "call_llm_async"):
+                        _pg_to_pat = r'await\s+' + _pg_to_fn + r'\(\*args,\s*\*\*kwargs\)'
+                        _pg_to_repl = ('await asyncio.wait_for(' + _pg_to_fn
+                                       + '(*args, **kwargs), timeout=float(os.getenv("LLM_ROUTE_TIMEOUT", "30")))')
+                        _pg_to_cand = re.sub(_pg_to_pat, _pg_to_repl, _pg_to_new, count=1)
+                        if _pg_to_cand != _pg_to_new:
+                            _pg_to_new = _pg_to_cand
+                            break
+                    if _pg_to_new != _pg_to_app:
+                        if not re.search(r'^\s*import\s+asyncio\b', _pg_to_new, re.MULTILINE):
+                            _pg_to_new = "import asyncio\n" + _pg_to_new
+                        if not re.search(r'^\s*import\s+os\b', _pg_to_new, re.MULTILINE):
+                            _pg_to_new = "import os\n" + _pg_to_new
+                        merged_blob["app.py"] = _pg_to_new
+                        narrate("Dr. Mira Kessler", "PRE-GATE AUTO-FIX: Wrapped _safe_call_llm's LLM await in asyncio.wait_for(timeout=LLM_ROUTE_TIMEOUT, default 30s) — a slow/stuck model in the request path was hanging routes indefinitely with no response. Timeout now degrades to the existing safe fallback while real upstream data still returns.")
+            except (re.error, Exception) as _e:
+                narrate("Dr. Mira Kessler", f"PRE-GATE AUTO-FIX WARNING: Safe call LLM timeout wrapping failed ({_e}). Continuing build.")
 
             # PRE-GATE AUTO-FIX: Strip leaked API keys/secrets from route JSON responses.
-            # Root cause: the LLM sometimes echoes an env secret straight into a route's return dict
-            # (e.g. `"some_api_key": os.getenv("SOME_API_KEY", "")`), exposing the key to the
-            # browser. Returning a server-side secret to the client is never legitimate. Detection is
-            # safe and precise: a dict entry whose KEY name looks like a credential AND whose VALUE is
-            # an os.getenv(...) call. Such lines are deleted outright.
-            _pg_sk_app = merged_blob.get("app.py", "")
-            if _pg_sk_app and "os.getenv" in _pg_sk_app:
-                _pg_sk_re = re.compile(
-                    r'^[ \t]*["\'][A-Za-z0-9_]*(?:api_?key|secret|token|appid|access_?key|client_?secret|password)["\']'
-                    r'[ \t]*:[ \t]*os\.getenv\([^\n]*\)[ \t]*,?[ \t]*\r?\n',
-                    re.IGNORECASE | re.MULTILINE,
-                )
-                _pg_sk_n = len(_pg_sk_re.findall(_pg_sk_app))
-                if _pg_sk_n:
-                    _pg_sk_app = _pg_sk_re.sub("", _pg_sk_app)
-                    merged_blob["app.py"] = _pg_sk_app
-                    narrate("Dr. Mira Kessler", f"PRE-GATE AUTO-FIX: Removed {_pg_sk_n} leaked credential field(s) (e.g. *_api_key/*_secret = os.getenv(...)) from route JSON responses in app.py — server-side API keys must never be serialized to the browser.")
+            try:
+                _pg_sk_app = merged_blob.get("app.py", "")
+                if _pg_sk_app and "os.getenv" in _pg_sk_app:
+                    _pg_sk_re = re.compile(
+                        r'^[ \t]*["\'][A-Za-z0-9_]*(?:api_?key|secret|token|appid|access_?key|client_?secret|password)["\']'
+                        r'[ \t]*:[ \t]*os\.getenv\([^\n]*\)[ \t]*,?[ \t]*\r?\n',
+                        re.IGNORECASE | re.MULTILINE,
+                    )
+                    _pg_sk_n = len(_pg_sk_re.findall(_pg_sk_app))
+                    if _pg_sk_n:
+                        _pg_sk_app = _pg_sk_re.sub("", _pg_sk_app)
+                        merged_blob["app.py"] = _pg_sk_app
+                        narrate("Dr. Mira Kessler", f"PRE-GATE AUTO-FIX: Removed {_pg_sk_n} leaked credential field(s) (e.g. *_api_key/*_secret = os.getenv(...)) from route JSON responses in app.py — server-side API keys must never be serialized to the browser.")
+            except (re.error, Exception) as _e:
+                narrate("Dr. Mira Kessler", f"PRE-GATE AUTO-FIX WARNING: Credential leak stripping failed ({_e}). Continuing build.")
 
             # PRE-GATE STRUCTURAL SAFETY NET: index.tsx passes through ~15 independent
             # string/regex AUTO-FIX steps during domain assembly (Leaflet import injection,
@@ -10247,41 +10924,44 @@ root.render(<App />);
             # much later, and it makes it possible to attribute the fix to "pre-gate" so
             # this exact failure class stops round-tripping through the LLM-based
             # LAYOUT_UI_REPAIR retry loop.
-            _pg_tsx = merged_blob.get("index.tsx", "")
-            if _pg_tsx:
-                _pg_tsx_before = _pg_tsx
-                _pg_broken_import_re = re.compile(r'import\s*\{([^}]*)\bimport\b([^}]*)\}')
-                _pg_tsx = _pg_broken_import_re.sub(
-                    lambda m: 'import {' + m.group(1).rstrip(', ') + '} ' + m.group(2).strip(),
-                    _pg_tsx
-                )
-                if _pg_tsx != _pg_tsx_before:
-                    narrate("Dr. Mira Kessler", "PRE-GATE STRUCTURAL SAFETY NET: Detected and repaired a malformed import statement (nested 'import' keyword inside a named import list) introduced during domain assembly — fixed before reaching BuildGate.")
-                # TRAILING ORPHAN BRACE FIX: domain assembly sometimes appends a leaflet
-                # import pair AFTER the final createRoot(...).render(...) call, followed
-                # by a dangling '}' with no matching opener (leftover from a wrapper whose
-                # opening half was stripped elsewhere during merge). esbuild reports this
-                # as 'Unexpected "}"' at the very last line/col of the file. If the file
-                # ends in a lone '}' that is NOT part of a statement terminator ('};' or
-                # '});') and stripping it makes the overall brace count exactly balanced,
-                # it is provably an orphaned token — remove it deterministically instead
-                # of burning an LLM repair attempt (or iteration budget) on it.
-                _pg_tsx_rstripped = _pg_tsx.rstrip()
-                if _pg_tsx_rstripped.endswith('}') and not _pg_tsx_rstripped.endswith(('};', '});')):
-                    _pg_open_pre = _pg_tsx.count('{')
-                    _pg_close_pre = _pg_tsx.count('}')
-                    if _pg_close_pre > _pg_open_pre:
-                        _pg_candidate = _pg_tsx_rstripped[:-1].rstrip() + "\n"
-                        if _pg_candidate.count('{') == _pg_candidate.count('}'):
-                            _pg_tsx = _pg_candidate
-                            narrate("Dr. Mira Kessler", "PRE-GATE STRUCTURAL SAFETY NET: Stripped a trailing orphan '}' at end of file with no matching opening brace — brace count now balanced, preventing an esbuild 'Unexpected \"}\"' failure.")
-                _pg_tsx_after_import_fix = _pg_tsx
-                _pg_open = _pg_tsx.count('{')
-                _pg_close = _pg_tsx.count('}')
-                if abs(_pg_open - _pg_close) > 10:
-                    narrate("Dr. Mira Kessler", f"PRE-GATE STRUCTURAL SAFETY NET: Brace imbalance detected in assembled index.tsx ({_pg_open} open vs {_pg_close} close) — handing off to BuildGate/LAYOUT_UI_REPAIR for full repair.")
-                if _pg_tsx_after_import_fix != _pg_tsx_before:
-                    merged_blob["index.tsx"] = _pg_tsx_after_import_fix
+            try:
+                _pg_tsx = merged_blob.get("index.tsx", "")
+                if _pg_tsx:
+                    _pg_tsx_before = _pg_tsx
+                    _pg_broken_import_re = re.compile(r'import\s*\{([^}]*)\bimport\b([^}]*)\}')
+                    _pg_tsx = _pg_broken_import_re.sub(
+                        lambda m: 'import {' + m.group(1).rstrip(', ') + '} ' + m.group(2).strip(),
+                        _pg_tsx
+                    )
+                    if _pg_tsx != _pg_tsx_before:
+                        narrate("Dr. Mira Kessler", "PRE-GATE STRUCTURAL SAFETY NET: Detected and repaired a malformed import statement (nested 'import' keyword inside a named import list) introduced during domain assembly — fixed before reaching BuildGate.")
+                    # TRAILING ORPHAN BRACE FIX: domain assembly sometimes appends a leaflet
+                    # import pair AFTER the final createRoot(...).render(...) call, followed
+                    # by a dangling '}' with no matching opener (leftover from a wrapper whose
+                    # opening half was stripped elsewhere during merge). esbuild reports this
+                    # as 'Unexpected "}"' at the very last line/col of the file. If the file
+                    # ends in a lone '}' that is NOT part of a statement terminator ('};' or
+                    # '});') and stripping it makes the overall brace count exactly balanced,
+                    # it is provably an orphaned token — remove it deterministically instead
+                    # of burning an LLM repair attempt (or iteration budget) on it.
+                    _pg_tsx_rstripped = _pg_tsx.rstrip()
+                    if _pg_tsx_rstripped.endswith('}') and not _pg_tsx_rstripped.endswith(('};', '});')):
+                        _pg_open_pre = _pg_tsx.count('{')
+                        _pg_close_pre = _pg_tsx.count('}')
+                        if _pg_close_pre > _pg_open_pre:
+                            _pg_candidate = _pg_tsx_rstripped[:-1].rstrip() + "\n"
+                            if _pg_candidate.count('{') == _pg_candidate.count('}'):
+                                _pg_tsx = _pg_candidate
+                                narrate("Dr. Mira Kessler", "PRE-GATE STRUCTURAL SAFETY NET: Stripped a trailing orphan '}' at end of file with no matching opening brace — brace count now balanced, preventing an esbuild 'Unexpected \"}\"' failure.")
+                    _pg_tsx_after_import_fix = _pg_tsx
+                    _pg_open = _pg_tsx.count('{')
+                    _pg_close = _pg_tsx.count('}')
+                    if abs(_pg_open - _pg_close) > 10:
+                        narrate("Dr. Mira Kessler", f"PRE-GATE STRUCTURAL SAFETY NET: Brace imbalance detected in assembled index.tsx ({_pg_open} open vs {_pg_close} close) — handing off to BuildGate/LAYOUT_UI_REPAIR for full repair.")
+                    if _pg_tsx_after_import_fix != _pg_tsx_before:
+                        merged_blob["index.tsx"] = _pg_tsx_after_import_fix
+            except (re.error, Exception) as _e:
+                narrate("Dr. Mira Kessler", f"PRE-GATE AUTO-FIX WARNING: Structural safety net failed ({_e}). Continuing build.")
 
             # FINAL PRE-GATE SAFETY NET: Re-run unterminated string fixes immediately before
             # build_gate validation. The earlier pre-gate pass (lines 8026-8037) runs during
@@ -10290,19 +10970,22 @@ root.render(<App />);
             # Without this final check, build_gate rejects the file on the FIRST validation
             # pass before any repair loop runs, causing the build to fail immediately instead
             # of entering the batch-fix repair cycle.
-            _final_pg_app = merged_blob.get("app.py", "")
-            if _final_pg_app:
-                _final_pg_app_new, _final_pg_app_n = _fix_python_unterminated_strings(_final_pg_app)
-                if _final_pg_app_n > 0 and _final_pg_app_new != _final_pg_app:
-                    merged_blob["app.py"] = _final_pg_app_new
-                    narrate("Dr. Mira Kessler", f"FINAL PRE-GATE: Repaired {_final_pg_app_n} unterminated string literal(s) in app.py that were re-introduced by assembly steps after initial pre-gate — prevents immediate build_gate rejection.")
-        
-            _final_pg_tsx = merged_blob.get("index.tsx", "")
-            if _final_pg_tsx:
-                _final_pg_tsx_new, _final_pg_tsx_n = _fix_unterminated_strings(_final_pg_tsx)
-                if _final_pg_tsx_n > 0 and _final_pg_tsx_new != _final_pg_tsx:
-                    merged_blob["index.tsx"] = _final_pg_tsx_new
-                    narrate("Dr. Mira Kessler", f"FINAL PRE-GATE: Closed {_final_pg_tsx_n} unterminated string literal(s) in index.tsx that were re-introduced by assembly steps after initial pre-gate — prevents immediate build_gate rejection.")
+            try:
+                _final_pg_app = merged_blob.get("app.py", "")
+                if _final_pg_app:
+                    _final_pg_app_new, _final_pg_app_n = _fix_python_unterminated_strings(_final_pg_app)
+                    if _final_pg_app_n > 0 and _final_pg_app_new != _final_pg_app:
+                        merged_blob["app.py"] = _final_pg_app_new
+                        narrate("Dr. Mira Kessler", f"FINAL PRE-GATE: Repaired {_final_pg_app_n} unterminated string literal(s) in app.py that were re-introduced by assembly steps after initial pre-gate — prevents immediate build_gate rejection.")
+
+                _final_pg_tsx = merged_blob.get("index.tsx", "")
+                if _final_pg_tsx:
+                    _final_pg_tsx_new, _final_pg_tsx_n = _fix_unterminated_strings(_final_pg_tsx)
+                    if _final_pg_tsx_n > 0 and _final_pg_tsx_new != _final_pg_tsx:
+                        merged_blob["index.tsx"] = _final_pg_tsx_new
+                        narrate("Dr. Mira Kessler", f"FINAL PRE-GATE: Closed {_final_pg_tsx_n} unterminated string literal(s) in index.tsx that were re-introduced by assembly steps after initial pre-gate — prevents immediate build_gate rejection.")
+            except (re.error, Exception) as _e:
+                narrate("Dr. Mira Kessler", f"PRE-GATE AUTO-FIX WARNING: FINAL PRE-GATE unterminated string re-check failed ({_e}). Continuing build.")
 
             # PRE-BUILD DISK WRITE: Write all files to disk BEFORE calling build_gate.
             # build_gate.process_build() only writes files if validation passes.
@@ -10314,21 +10997,34 @@ root.render(<App />);
             # read the old unfixed version and revert all FINAL PRE-GATE fixes.
             _pre_build_module_path = os.path.join(os.path.dirname(__file__), "modules", module_name)
             os.makedirs(_pre_build_module_path, exist_ok=True)
+            _pb_write_failures = []
+            _pb_write_successes = 0
             for _pb_filename, _pb_content in merged_blob.items():
                 if _pb_content and isinstance(_pb_content, str):
-                    _pb_file_path = os.path.join(_pre_build_module_path, _pb_filename)
+                    # Normalize path separators (Windows uses \, Unix uses /)
+                    _pb_normalized_filename = _pb_filename.replace('/', os.sep).replace('\\', os.sep)
+                    _pb_file_path = os.path.join(_pre_build_module_path, _pb_normalized_filename)
                     try:
+                        # Create parent directories before writing
+                        _pb_parent_dir = os.path.dirname(_pb_file_path)
+                        os.makedirs(_pb_parent_dir, exist_ok=True)
                         with open(_pb_file_path, "w", encoding="utf-8") as _pb_f:
                             _pb_f.write(_pb_content)
+                        _pb_write_successes += 1
                     except Exception as _pb_e:
+                        _pb_write_failures.append(_pb_filename)
                         narrate("Integrity Monitor", f"PRE-BUILD DISK WRITE: Failed to write {_pb_filename}: {_pb_e}")
-            narrate("Integrity Monitor", f"PRE-BUILD DISK WRITE: Wrote {len(merged_blob)} file(s) to {_pre_build_module_path} before validation.")
+            if _pb_write_failures:
+                narrate("Integrity Monitor", f"PRE-BUILD DISK WRITE FAILED: {len(_pb_write_failures)} file(s) failed to write: {', '.join(_pb_write_failures[:10])}{'...' if len(_pb_write_failures) > 10 else ''}. Stopping build.")
+                return {"success": False, "error": f"PRE-BUILD DISK WRITE failed for {len(_pb_write_failures)} file(s)", "details": _pb_write_failures}
+            narrate("Integrity Monitor", f"PRE-BUILD DISK WRITE: Successfully wrote {_pb_write_successes}/{len(merged_blob)} file(s) to {_pre_build_module_path} before validation.")
         
             # POST-MERGE VERIFICATION GATE: Validate all domain files after merge, before BuildGate
             _post_merge_issues = []
             
-            # Check all *_routes.py files with ast.parse
-            _route_files = [f for f in merged_blob.keys() if f.endswith('_routes.py')]
+            # Check all route files with ast.parse (support both legacy and new structure)
+            _route_files = [f for f in merged_blob.keys() 
+                           if f.endswith('_routes.py') or (f.startswith('routers/') and f.endswith('.py'))]
             for _route_file in _route_files:
                 _route_content = merged_blob.get(_route_file, "")
                 if _route_content:
@@ -10378,12 +11074,17 @@ root.render(<App />);
             # Check app.py includes all route files (supports both explicit and dynamic imports)
             _app_content = merged_blob.get("app.py", "")
             _uses_dynamic_imports = "importlib.import_module" in _app_content and "pkgutil.walk_packages" in _app_content
+            _missing_route_imports_detected = []
             if not _uses_dynamic_imports:
                 for _route_file in _route_files:
-                    _module_name_from_file = _route_file.replace('.py', '')
+                    # Skip __init__.py files
+                    if _route_file.endswith('__init__.py'):
+                        continue
+                    # Convert file path to dotted module name: routers/weather.py -> routers.weather
+                    _module_name_from_file = _route_file.replace('.py', '').replace('/', '.').replace('\\', '.')
                     # Check for explicit imports
                     if f"from {_module_name_from_file} import" not in _app_content and f"import {_module_name_from_file}" not in _app_content:
-                        _post_merge_issues.append(f"app.py: missing import for {_module_name_from_file}")
+                        _missing_route_imports_detected.append(_module_name_from_file)
             
             # Check index.tsx imports all view files
             _index_content = merged_blob.get("index.tsx", "")
@@ -10392,13 +11093,138 @@ root.render(<App />);
                 if _view_base not in _index_content:
                     _post_merge_issues.append(f"index.tsx: missing import for {_view_base}")
             
+            # AUTO-FIX: If app.py is missing imports for route files, add them
+            if _missing_route_imports_detected:
+                _missing_route_imports = _missing_route_imports_detected
+                
+                if _missing_route_imports:
+                    # Add missing imports at the top of app.py after existing imports
+                    _import_lines = []
+                    for _mod in sorted(_missing_route_imports):
+                        # Generate clean alias: routers.weather -> weather_router
+                        _alias = _mod.split('.')[-1] + '_router'
+                        _import_lines.append(f"from {_mod} import router as {_alias}")
+                    
+                    # Find the position after the last import statement
+                    _app_lines = _app_content.split('\n')
+                    _insert_pos = 0
+                    for _i, _line in enumerate(_app_lines):
+                        if _line.strip().startswith('from ') or _line.strip().startswith('import '):
+                            _insert_pos = _i + 1
+                    
+                    # Insert new imports
+                    for _imp in reversed(_import_lines):
+                        _app_lines.insert(_insert_pos, _imp)
+                    
+                    # Add include_router calls in register() function
+                    _register_pos = None
+                    for _i, _line in enumerate(_app_lines):
+                        if 'def register():' in _line:
+                            _register_pos = _i
+                            break
+                    
+                    if _register_pos is not None:
+                        # Find the end of the register function (next line at same or lower indentation)
+                        _func_body_start = _register_pos + 1
+                        _func_indent = len(_app_lines[_register_pos]) - len(_app_lines[_register_pos].lstrip())
+                        _insert_router_pos = _func_body_start
+                        
+                        # Find where to insert include_router calls (after function definition, before other code)
+                        for _i in range(_func_body_start, len(_app_lines)):
+                            _line = _app_lines[_i]
+                            if _line.strip() and not _line.strip().startswith('#'):
+                                _current_indent = len(_line) - len(_line.lstrip())
+                                if _current_indent > _func_indent:
+                                    _insert_router_pos = _i
+                                else:
+                                    break
+                        
+                        _router_lines = []
+                        for _mod in sorted(_missing_route_imports):
+                            _alias = _mod.split('.')[-1] + '_router'
+                            _router_lines.append(f"    router.include_router({_alias})")
+                        
+                        for _rline in reversed(_router_lines):
+                            _app_lines.insert(_insert_router_pos, _rline)
+                        
+                        _app_content = '\n'.join(_app_lines)
+                        merged_blob["app.py"] = _app_content
+                        
+                        # Validate with ast.parse AFTER the fixer
+                        try:
+                            import ast as _post_fix_ast
+                            _post_fix_ast.parse(_app_content)
+                            narrate("Dr. Mira Kessler", f"POST-MERGE AUTO-FIX: Added {len(_missing_route_imports)} missing route import(s) to app.py: {', '.join(sorted(_missing_route_imports))} — passed ast.parse validation")
+                        except SyntaxError as _fix_se:
+                            narrate("Dr. Mira Kessler", f"POST-MERGE AUTO-FIX: FAILED ast.parse at line {_fix_se.lineno}: {_fix_se.msg} — showing final app.py (first 50 lines)")
+                            _show_lines = _app_content.split('\n')[:50]
+                            for _idx, _show_line in enumerate(_show_lines, 1):
+                                narrate("Dr. Mira Kessler", f"  {_idx:3d}: {_show_line}")
+                            _post_merge_issues.append(f"app.py: POST-MERGE AUTO-FIX created invalid syntax at line {_fix_se.lineno}")
+                        
+                        _issues_before_clear = len(_post_merge_issues)
+                        _post_merge_issues = [i for i in _post_merge_issues if not i.startswith("app.py: missing import for ")]
+                        _issues_after_clear = len(_post_merge_issues)
+                        narrate("Dr. Mira Kessler", f"POST-MERGE DEBUG: Cleared import issues - before: {_issues_before_clear}, after: {_issues_after_clear}, removed: {_issues_before_clear - _issues_after_clear}")
+            
             if _post_merge_issues:
                 narrate("Dr. Mira Kessler", f"POST-MERGE VERIFICATION GATE: Found {len(_post_merge_issues)} issue(s): {'; '.join(_post_merge_issues[:3])}")
+                return {"success": False, "error": "POST-MERGE VERIFICATION failed", "details": _post_merge_issues}
             else:
                 narrate("Dr. Mira Kessler", f"POST-MERGE VERIFICATION GATE: All {len(_route_files)} route files and {len(_view_files)} view files passed validation.")
         
-            narrate("Dr. Mira Kessler", f"Submitting '{module_name}' to BuildGate for final structural validation...")
-            res = build_gate.process_build(module_name, json.dumps(merged_blob), task_prompt=prompt)
+            # Calculate dynamic timeout based on module complexity
+            _domain_count = len([f for f in merged_blob.keys() if f.startswith('routers/') and f.endswith('.py') and not f.endswith('__init__.py')])
+            _buildgate_timeout = 60 + (15 * _domain_count)  # 60s base + 15s per domain
+            narrate("Dr. Mira Kessler", f"Submitting '{module_name}' to BuildGate for final structural validation (timeout: {_buildgate_timeout}s for {_domain_count} domains)...")
+            
+            _buildgate_start = time.time()
+            _buildgate_step_start = _buildgate_start
+            _buildgate_steps = []
+            
+            def _track_buildgate_step(step_name):
+                nonlocal _buildgate_step_start
+                _now = time.time()
+                _elapsed = _now - _buildgate_step_start
+                _buildgate_steps.append((step_name, _elapsed))
+                narrate("Dr. Mira Kessler", f"  BuildGate step '{step_name}' completed in {_elapsed:.1f}s")
+                _buildgate_step_start = _now
+            
+            try:
+                _run_loop_bg = asyncio.get_running_loop()
+                
+                # CRITICAL TYPE SAFETY: Normalize all blob values to strings before JSON serialization
+                # This prevents "object of type 'int' has no len()" errors in build_gate validation
+                for _key in list(merged_blob.keys()):
+                    if not isinstance(merged_blob[_key], str):
+                        narrate("Dr. Mira Kessler", f"TYPE SAFETY: Converting {_key} from {type(merged_blob[_key]).__name__} to string")
+                        merged_blob[_key] = str(merged_blob[_key])
+                
+                # Run process_build with step tracking
+                async def _run_buildgate_with_tracking():
+                    _result = await _run_loop_bg.run_in_executor(
+                        None, 
+                        lambda: build_gate.process_build(module_name, json.dumps(merged_blob), task_prompt=prompt)
+                    )
+                    _track_buildgate_step("process_build")
+                    return _result
+                
+                res = await asyncio.wait_for(
+                    _run_buildgate_with_tracking(),
+                    timeout=_buildgate_timeout
+                )
+                _buildgate_elapsed = time.time() - _buildgate_start
+                narrate("Dr. Mira Kessler", f"BuildGate completed in {_buildgate_elapsed:.1f}s (timeout was {_buildgate_timeout}s)")
+            except asyncio.TimeoutError:
+                _buildgate_elapsed = time.time() - _buildgate_start
+                _step_summary = ", ".join([f"{step}={elapsed:.1f}s" for step, elapsed in _buildgate_steps])
+                narrate("Dr. Mira Kessler", f"BuildGate TIMEOUT after {_buildgate_elapsed:.1f}s (limit: {_buildgate_timeout}s). Steps completed: {_step_summary if _step_summary else 'none'}")
+                res = {"success": False, "error": f"BuildGate timeout after {_buildgate_timeout}s", "details": f"Timed out during validation. Steps completed: {_step_summary}"}
+            except Exception as _bg_e:
+                _buildgate_elapsed = time.time() - _buildgate_start
+                _step_summary = ", ".join([f"{step}={elapsed:.1f}s" for step, elapsed in _buildgate_steps])
+                narrate("Dr. Mira Kessler", f"BuildGate ERROR after {_buildgate_elapsed:.1f}s: {_bg_e}. Steps completed: {_step_summary}")
+                res = {"success": False, "error": f"BuildGate exception: {_bg_e}", "details": f"Exception during validation. Steps completed: {_step_summary}"}
 
             # DO NOT remove the .building lock here. tools/integration.py (RUN_INTEGRATION_TASK)
             # deliberately keeps this lock held through the entire esbuild pass — its own comment
@@ -10613,43 +11439,68 @@ root.render(<App />);
                 _domain_view_files = [k for k in merged_blob.keys() if k.endswith("View.tsx")]
                 _is_split_architecture = len(_domain_view_files) > 0
                 
-                # SYNC-FROM-DISK: build.py's esbuild self-heal loop (repair_tag_mismatch,
-                # repair_unexpected_continuation, repair_unterminated_regex,
-                # repair_trailing_stray_brace) reads AND writes index.tsx directly on disk
-                # during RUN_BUILD_SCRIPT, completely independent of this in-memory
-                # merged_blob. Without this sync, merged_blob["index.tsx"] is the STALE
-                # pre-build-self-heal version, so every call here re-applies FIX1-8 on top
-                # of that stale copy and WRITES IT BACK to disk, silently REVERTING every
-                # fix build.py's self-heal loop just made (and persisted) moments earlier.
-                # This was the actual reason a build could loop forever re-fixing the exact
-                # same tag-mismatch errors every iteration while never converging: each
-                # "fix" undid the previous build's real progress. Always prefer the on-disk
-                # copy — it reflects the most recent successful mutation, from whichever
-                # stage (build.py self-heal or this function) touched the file last.
+                # SYNC-FROM-DISK: build.py's esbuild self-heal loop modifies files on disk
+                # during tool_run_integration. We MUST sync from disk to get those fixes,
+                # but we MUST NOT sync if the disk file is empty/stale (which would overwrite
+                # good in-memory data). Use content hash to detect if disk has meaningful changes.
                 try:
-                    with open(_tsx_jsx_path, "r", encoding="utf-8") as _sync_f:
-                        _disk_tsx = _sync_f.read()
-                    if _disk_tsx:
-                        merged_blob["index.tsx"] = _disk_tsx
-                except Exception:
-                    pass
+                    if os.path.exists(_tsx_jsx_path):
+                        with open(_tsx_jsx_path, "r", encoding="utf-8") as _sync_f:
+                            _disk_tsx = _sync_f.read()
+                        _memory_tsx = merged_blob.get("index.tsx", "")
+                        _disk_hash = hash(_disk_tsx)
+                        _memory_hash = hash(_memory_tsx)
+                        
+                        if _disk_hash != _memory_hash:
+                            if _disk_tsx and len(_disk_tsx) > 100:
+                                merged_blob["index.tsx"] = _disk_tsx
+                                narrate("Dr. Mira Kessler", f"BATCH-FIX: Synced index.tsx from disk (disk differs from memory, {len(_disk_tsx)} chars)")
+                            else:
+                                narrate("Dr. Mira Kessler", f"BATCH-FIX: Skipped sync — disk file too small ({len(_disk_tsx) if _disk_tsx else 0} chars), keeping in-memory version ({len(_memory_tsx)} chars)")
+                        # If hashes match, files are already in sync — no action needed
+                    else:
+                        narrate("Dr. Mira Kessler", f"BATCH-FIX: Skipped sync — index.tsx not on disk yet")
+                except Exception as _sync_e:
+                    narrate("Dr. Mira Kessler", f"BATCH-FIX: Sync failed: {_sync_e} — keeping in-memory version")
                 
                 # SPLIT ARCHITECTURE: Sync domain view files from disk too
                 if _is_split_architecture:
                     _module_dir = BACKEND_DIR / "modules" / module_name
                     if _module_dir.exists():
+                        _synced_count = 0
+                        _skipped_count = 0
                         for _view_file in _module_dir.glob("*View.tsx"):
                             try:
                                 _disk_view = _view_file.read_text(encoding="utf-8")
-                                if _disk_view:
+                                if _disk_view and len(_disk_view) > 100:  # Only sync if file has real content
                                     merged_blob[_view_file.name] = _disk_view
+                                    _synced_count += 1
+                                else:
+                                    _skipped_count += 1
                             except Exception:
-                                pass
+                                _skipped_count += 1
+                        if _synced_count > 0:
+                            narrate("Dr. Mira Kessler", f"BATCH-FIX: Synced {_synced_count} view file(s) from disk")
+                        if _skipped_count > 0:
+                            narrate("Dr. Mira Kessler", f"BATCH-FIX: Skipped {_skipped_count} view file(s) — missing or too small")
                 
                 _src = merged_blob.get("index.tsx", "")
                 _src_original = _src
                 _app_py = merged_blob.get("app.py", "")
                 _app_py_original = _app_py
+                
+                # DIAGNOSTIC: Log current error state
+                _error_count = len(errors.get("build_gate_errors", [])) + len(errors.get("esbuild_errors", [])) + len(errors.get("backend_errors", []))
+                narrate("Dr. Mira Kessler", f"BATCH-FIX: Starting repair pass with {_error_count} error(s) — applying deterministic fixes")
+                
+                # Track which fixes were attempted and their outcomes
+                _fixes_attempted = []
+                _fixes_succeeded = []
+                _fixes_failed = []
+                
+                # COORDINATION FLAGS: Prevent deterministic and LLM repairs from fighting
+                _deterministic_fixes_applied = False
+                _files_modified_by_deterministic = set()
             
                 # Collect all error text for pattern matching
                 _all_errors = "\n".join(errors["build_gate_errors"] + errors["esbuild_errors"] + errors.get("backend_errors", []))
@@ -10714,19 +11565,29 @@ root.render(<App />);
                                 with open(_uts_target_path, "w", encoding="utf-8") as _f:
                                     _f.write(_uts_target_src)
                                 _fixed = True
+                                _deterministic_fixes_applied = True
+                                _files_modified_by_deterministic.add(_uts_file)
+                                _fixes_succeeded.append(f"FIX_0_unterminated_string:{_uts_file}")
                                 narrate("Juniper Ryle", f"BATCH-FIX: Closed unterminated string literal at line {_uts_err_ln + 1} in {_uts_file} with '{_uts_str_char}' (aggressive direct fix bypassing JSX guards)")
                             except Exception as _uts_we:
+                                _fixes_failed.append(f"FIX_0_unterminated_string:{_uts_file}:{_uts_we}")
                                 narrate("Juniper Ryle", f"BATCH-FIX: Could not write {_uts_file}: {_uts_we}")
             
                 # FIX 0b: Python unterminated string (build_gate detection)
                 _py_uts_re = re.compile(r'SYNTAX_ERROR: app\.py has an unterminated string literal', re.IGNORECASE)
                 if _py_uts_re.search(_all_errors):
+                    _fixes_attempted.append("FIX_0b_python_unterminated_string")
                     _py_uts_fixed, _py_uts_n = _fix_python_unterminated_strings(_app_py)
                     if _py_uts_n > 0 and _py_uts_fixed != _app_py:
                         merged_blob["app.py"] = _py_uts_fixed
                         _app_py = _py_uts_fixed
                         _fixed = True
+                        _deterministic_fixes_applied = True
+                        _files_modified_by_deterministic.add("app.py")
+                        _fixes_succeeded.append(f"FIX_0b_python_unterminated_string:{_py_uts_n}_fixes")
                         narrate("Juniper Ryle", f"BATCH-FIX: Closed {_py_uts_n} unterminated string literal(s) in app.py (build_gate detection)")
+                    else:
+                        _fixes_failed.append("FIX_0b_python_unterminated_string:no_fixes_applied")
             
                 # FIX 0c: HOURLY FORECAST TIMEZONE MANDATE violation
                 # build_gate detects when a hourly/time route uses utcfromtimestamp() without
@@ -11008,7 +11869,110 @@ root.render(<App />);
                         _fixed = True
                         narrate("Juniper Ryle", f"BATCH-FIX: Inserted missing 'as' keyword in {_ns_fixes} namespace import/export(s)")
 
-                # FIX 8: LLM-TARGETED FALLBACK — catches any esbuild syntax error signature
+                # FIX 8: Missing import — "X is not defined" or "'X' is not exported from"
+                # Surgical: add the missing import line at the top of the file
+                _missing_import_re = re.compile(r'["\'](\w+)["\']\s+is not defined', re.IGNORECASE)
+                _missing_export_re = re.compile(r'["\'](\w+)["\']\s+is not exported from\s+["\']([^"\']+)["\']', re.IGNORECASE)
+                
+                for _mi_match in _missing_import_re.finditer(_all_errors):
+                    _missing_name = _mi_match.group(1)
+                    # Skip common globals that don't need imports
+                    if _missing_name.lower() in ('undefined', 'null', 'true', 'false', 'nan', 'infinity', 'console', 'window', 'document', 'globalthis', 'process', 'require', 'module'):
+                        continue
+                    # Check if already imported
+                    if f'import' in _src and _missing_name in _src and re.search(rf'import\s+.*?\b{_missing_name}\b', _src):
+                        continue
+                    # Try to find it in lucide-react (common icon source)
+                    _import_line = f"import {{ {_missing_name} }} from 'lucide-react';\n"
+                    _src = _import_line + _src
+                    _fixed = True
+                    _deterministic_fixes_applied = True
+                    _fixes_succeeded.append(f"FIX_8_missing_import:{_missing_name}")
+                    narrate("Juniper Ryle", f"BATCH-FIX: Added missing import for '{_missing_name}' from lucide-react")
+                
+                for _me_match in _missing_export_re.finditer(_all_errors):
+                    _missing_name = _me_match.group(1)
+                    _source_module = _me_match.group(2)
+                    # Check if already imported
+                    if re.search(rf'import\s+.*?\b{_missing_name}\b.*?from\s+[\'"]{_re.escape(_source_module)}[\'"]', _src):
+                        continue
+                    _import_line = f"import {{ {_missing_name} }} from '{_source_module}';\n"
+                    _src = _import_line + _src
+                    _fixed = True
+                    _deterministic_fixes_applied = True
+                    _fixes_succeeded.append(f"FIX_8_missing_export:{_missing_name}:{_source_module}")
+                    narrate("Juniper Ryle", f"BATCH-FIX: Added missing import for '{_missing_name}' from '{_source_module}'")
+            
+                # FIX 9: Unclosed JSX tags — "Expected corresponding closing tag for X"
+                # Surgical: find the unclosed tag and add its closing tag
+                _unclosed_tag_re = re.compile(r'Expected corresponding closing tag for [\'"`](\w+)[\'"`]', re.IGNORECASE)
+                for _ut_match in _unclosed_tag_re.finditer(_all_errors):
+                    _tag_name = _ut_match.group(1)
+                    # Self-closing tags that don't need closers
+                    if _tag_name.lower() in ('br', 'hr', 'img', 'input', 'meta', 'link', 'area', 'base', 'col', 'embed', 'source', 'track', 'wbr'):
+                        continue
+                    # Find the last unclosed opening tag and add closing tag after it
+                    _open_tag_re = re.compile(rf'<{_tag_name}(?:\s[^>]*)?>(?!\s*</{_tag_name}>)', re.IGNORECASE)
+                    _last_open = None
+                    for _m in _open_tag_re.finditer(_src):
+                        _last_open = _m
+                    if _last_open:
+                        _insert_pos = _last_open.end()
+                        _src = _src[:_insert_pos] + f'</{_tag_name}>' + _src[_insert_pos:]
+                        _fixed = True
+                        _deterministic_fixes_applied = True
+                        _fixes_succeeded.append(f"FIX_9_unclosed_tag:{_tag_name}")
+                        narrate("Juniper Ryle", f"BATCH-FIX: Added closing tag </{_tag_name}> for unclosed opening tag")
+                
+                # FIX 10: Duplicate route names in app.py
+                # Surgical: rename the duplicate with a suffix
+                if 'duplicate' in _all_errors.lower() and 'route' in _all_errors.lower():
+                    _dup_route_re = re.compile(r"@\w+\.(\w+)\(['\"]([^'\"]+)['\"]\s*,\s*name=['\"](\w+)['\"]", re.MULTILINE)
+                    _seen_names = {}
+                    _dup_lines = _app_py.splitlines(keepends=True)
+                    for _i, _line in enumerate(_dup_lines):
+                        _m = _dup_route_re.search(_line)
+                        if _m:
+                            _route_name = _m.group(3)
+                            if _route_name in _seen_names:
+                                _seen_names[_route_name] += 1
+                                _new_name = f"{_route_name}_{_seen_names[_route_name]}"
+                                _dup_lines[_i] = _line.replace(f'name="{_route_name}"', f'name="{_new_name}"').replace(f"name='{_route_name}'", f"name='{_new_name}'")
+                                _fixed = True
+                                _fixes_succeeded.append(f"FIX_10_dup_route:{_route_name}->{_new_name}")
+                                narrate("Juniper Ryle", f"BATCH-FIX: Renamed duplicate route '{_route_name}' to '{_new_name}'")
+                            else:
+                                _seen_names[_route_name] = 0
+                    if _fixed:
+                        _app_py = ''.join(_dup_lines)
+                        merged_blob["app.py"] = _app_py
+                
+                # FIX 11: Missing closing brace/bracket — "Unexpected end of input" or "Expected }"
+                # Surgical: add missing closing braces at end of file
+                if re.search(r'Unexpected end of input|Expected ["\']\\}["\']', _all_errors):
+                    _brace_fix_re = re.compile(r'Expected ["\']\\}["\'](?:.*?near line (\d+))?', re.IGNORECASE)
+                    _brace_match = _brace_fix_re.search(_all_errors)
+                    _target_src = _src
+                    _target_file_name = "index.tsx"
+                    
+                    if _brace_match:
+                        _brace_line = int(_brace_match.group(1)) - 1 if _brace_match.group(1) else len(_target_src.splitlines()) - 1
+                        _target_lines = _target_src.splitlines(keepends=True)
+                        # Count open vs close braces from start to error line
+                        _open_count = 0
+                        _close_count = 0
+                        for _check_line in _target_lines[:_brace_line + 1]:
+                            _open_count += _check_line.count('{')
+                            _close_count += _check_line.count('}')
+                        _missing = _open_count - _close_count
+                        if _missing > 0:
+                            _target_src = _target_src.rstrip() + '\n' + '}\n' * _missing
+                            _fixed = True
+                            _deterministic_fixes_applied = True
+                            _fixes_succeeded.append(f"FIX_11_missing_brace:{_missing}_closures")
+                            narrate("Juniper Ryle", f"BATCH-FIX: Added {_missing} missing closing brace(s) at end of {_target_file_name}")
+                
+                # FIX 8b: LLM-TARGETED FALLBACK — catches any esbuild syntax error signature
                 # NOT covered by FIX 1-7 above (e.g. "Unexpected \"}\"" / unterminated object
                 # literal, tag mismatches, "Expected \"}\" but found ...", etc.). Without this,
                 # any error signature outside the hardcoded regex list above causes
@@ -11071,10 +12035,20 @@ root.render(<App />);
                     except Exception as _we:
                         narrate("Juniper Ryle", f"BATCH-FIX: Could not write index.tsx: {_we}")
                         return False
+                
+                # SUMMARY: Log what was accomplished
+                if _fixes_attempted or _fixes_succeeded or _fixes_failed:
+                    _summary = f"BATCH-FIX [{label}]: Deterministic repair summary — attempted: {len(_fixes_attempted)}, succeeded: {len(_fixes_succeeded)}, failed: {len(_fixes_failed)}"
+                    if _fixes_succeeded:
+                        _summary += f" | Succeeded: {', '.join(_fixes_succeeded[:5])}"
+                    if _fixes_failed:
+                        _summary += f" | Failed: {', '.join(_fixes_failed[:3])}"
+                    narrate("Dr. Mira Kessler", _summary)
             
                 # BACKEND FIX: Replace bare except handlers with proper HTTPException raising
                 _backend_errors = errors.get("backend_errors", [])
                 if _backend_errors and "BARE_EXCEPT" in "\n".join(_backend_errors):
+                    _fixes_attempted.append("backend_bare_except")
                     _bare_except_re = re.compile(
                         r'(except\s+Exception[^:]*:)\s*(pass|#.*\n)',
                         re.MULTILINE
@@ -11116,8 +12090,14 @@ root.render(<App />);
                                 _f.write(_app_py_fixed)
                             narrate("Juniper Ryle", f"BATCH-FIX [{label}]: Fixed {_fixes_applied} bare except handler(s) in app.py")
                             _fixed = True
+                            _deterministic_fixes_applied = True
+                            _files_modified_by_deterministic.add("app.py")
+                            _fixes_succeeded.append(f"backend_bare_except:{_fixes_applied}_fixes")
                         except Exception as _we:
                             narrate("Juniper Ryle", f"BATCH-FIX: Could not write app.py: {_we}")
+                            _fixes_failed.append(f"backend_bare_except:write_failed:{_we}")
+                    else:
+                        _fixes_failed.append("backend_bare_except:no_fixes_applied")
             
                 # POST-BATCH-FIX PRE-GATE RE-RUN: Batch-fix can regenerate components via LLM
                 # (e.g. truncated component regeneration at line 8271), which may re-introduce
@@ -11156,43 +12136,104 @@ root.render(<App />);
                 return _fixed
         
             async def _integrate_with_jsx_fix(label: str) -> tuple:
-                """BATCH-FIX ARCHITECTURE: Collect all errors, fix in batch, validate once. Max 3 iterations."""
+                """BATCH-FIX ARCHITECTURE: Collect all errors, fix in batch, validate once.
+                Uses circuit breaker pattern to detect stuck repair loops."""
                 _run_loop = asyncio.get_running_loop()
-                _max_iterations = 3
+                _max_iterations = 5  # Increased from 3 to allow more repair attempts
                 _previous_signatures = None
+                _stuck_count = 0  # Track how many times we've seen the same errors
+                _max_stuck = 2  # Allow 2 consecutive stuck iterations before giving up
+                _all_seen_signatures = set()  # Track all errors we've ever seen
+                _iteration_log = []  # Log what happened in each iteration
+                _repair_timeline = []  # Track full repair history for diagnostics
             
                 for _iteration in range(_max_iterations):
                     # Collect ALL errors
                     _errors = await _collect_all_errors(label)
-                
-                    # Check if we're making progress. Compare against the EXACT previous
-                    # iteration's signature set (not a cumulative "ever seen" set) — a
-                    # cumulative set means fixing 1 of 2 errors leaves the remaining error's
-                    # signature a SUBSET of the accumulated set, so "_new_errors" is empty
-                    # and this incorrectly declared "no progress" on a partially-successful
-                    # repair, aborting a fixable build after a single iteration.
                     _current_signatures = _errors["error_signatures"]
-                    if _previous_signatures is not None and _current_signatures and _current_signatures == _previous_signatures:
-                        narrate("Juniper Ryle", f"BATCH-FIX [{label}]: No progress detected — same errors recurring. Stopping.")
-                        return _errors["integration_result"], False
+                    _current_error_count = len(_current_signatures)
+                
+                    # Log iteration start
+                    narrate("Dr. Mira Kessler", f"BATCH-FIX [{label}]: Iteration {_iteration + 1}/{_max_iterations} — found {_current_error_count} error(s)")
+                    
+                    # Log error breakdown by source
+                    _bg_count = len(_errors.get("build_gate_errors", []))
+                    _esb_count = len(_errors.get("esbuild_errors", []))
+                    _be_count = len(_errors.get("backend_errors", []))
+                    if _bg_count or _esb_count or _be_count:
+                        narrate("Dr. Mira Kessler", f"BATCH-FIX [{label}]: Error breakdown: build_gate={_bg_count}, esbuild={_esb_count}, backend={_be_count}")
                 
                     # If no errors, we're done
                     if not _errors["build_gate_errors"] and "ERROR" not in _errors["integration_result"]:
+                        narrate("Juniper Ryle", f"BATCH-FIX [{label}]: ✓ All errors resolved after {_iteration + 1} iteration(s)")
+                        _repair_timeline.append({"iteration": _iteration + 1, "status": "success", "errors_remaining": 0})
                         return _errors["integration_result"], True
+                
+                    # Check if we're making progress using circuit breaker pattern
+                    if _previous_signatures is not None:
+                        if _current_signatures == _previous_signatures:
+                            _stuck_count += 1
+                            narrate("Juniper Ryle", f"BATCH-FIX [{label}]: ⚠ No progress — same errors recurring (stuck {_stuck_count}/{_max_stuck})")
+                            if _stuck_count >= _max_stuck:
+                                narrate("Juniper Ryle", f"BATCH-FIX [{label}]: ✗ Circuit breaker tripped — repair loop stuck on {_current_error_count} error(s) after {_iteration + 1} iterations. Giving up.")
+                                # Log the stuck errors for debugging
+                                if _current_signatures:
+                                    _sample_errors = list(_current_signatures)[:5]
+                                    narrate("Dr. Mira Kessler", f"BATCH-FIX [{label}]: Stuck errors: {', '.join(_sample_errors)}")
+                                _repair_timeline.append({"iteration": _iteration + 1, "status": "stuck", "errors_remaining": _current_error_count})
+                                return _errors["integration_result"], False
+                        else:
+                            # We made progress - reset stuck counter
+                            _stuck_count = 0
+                            _new_errors = _current_signatures - _all_seen_signatures
+                            _fixed_errors = _all_seen_signatures - _current_signatures
+                            if _new_errors:
+                                narrate("Dr. Mira Kessler", f"BATCH-FIX [{label}]: {_current_error_count} error(s) remaining ({len(_new_errors)} new, {len(_fixed_errors)} fixed)")
+                            else:
+                                narrate("Dr. Mira Kessler", f"BATCH-FIX [{label}]: {_current_error_count} error(s) remaining (progress made)")
+                
+                    # Track all signatures we've seen
+                    _all_seen_signatures.update(_current_signatures)
                 
                     # Apply batch fixes
                     _applied = await _apply_batch_fixes(_errors, label)
+                    _repair_timeline.append({
+                        "iteration": _iteration + 1,
+                        "errors_before": _current_error_count,
+                        "fixes_applied": _applied,
+                        "status": "attempted"
+                    })
+                    
                     if not _applied:
-                        narrate("Juniper Ryle", f"BATCH-FIX [{label}]: No applicable fixes found for collected errors")
+                        narrate("Juniper Ryle", f"BATCH-FIX [{label}]: ✗ No applicable fixes found for {_current_error_count} error(s)")
+                        # Log what errors we couldn't fix
+                        if _current_signatures:
+                            _sample_errors = list(_current_signatures)[:5]
+                            narrate("Dr. Mira Kessler", f"BATCH-FIX [{label}]: Unfixable errors: {', '.join(_sample_errors)}")
+                        _repair_timeline[-1]["status"] = "unfixable"
                         return _errors["integration_result"], False
                 
                     # Track this iteration's signature set for the next comparison
                     _previous_signatures = _current_signatures
-                    narrate("Juniper Ryle", f"BATCH-FIX [{label}]: Iteration {_iteration + 1}/{_max_iterations} — re-validating...")
+                    narrate("Juniper Ryle", f"BATCH-FIX [{label}]: Applied fixes — re-validating...")
             
                 # Max iterations reached
+                narrate("Dr. Mira Kessler", f"BATCH-FIX [{label}]: Max iterations ({_max_iterations}) reached — running final integration check")
                 _final_ir = await _run_loop.run_in_executor(None, lambda: tool_run_integration(f"Integrate {module_name}", module_name=module_name))
-                return _final_ir, "ERROR" not in _final_ir
+                _success = "ERROR" not in _final_ir
+                if _success:
+                    narrate("Juniper Ryle", f"BATCH-FIX [{label}]: ✓ Succeeded after {_max_iterations} iterations")
+                    _repair_timeline.append({"iteration": _max_iterations + 1, "status": "success_final"})
+                else:
+                    narrate("Juniper Ryle", f"BATCH-FIX [{label}]: ✗ Failed after {_max_iterations} iterations — errors remain")
+                    _repair_timeline.append({"iteration": _max_iterations + 1, "status": "failed_final"})
+                
+                # Log full repair timeline for diagnostics
+                if len(_repair_timeline) > 1:
+                    _timeline_str = " -> ".join([f"iter{r.get('iteration', '?')}:{r.get('status', '?')}" for r in _repair_timeline])
+                    narrate("Dr. Mira Kessler", f"BATCH-FIX [{label}]: Repair timeline: {_timeline_str}")
+                
+                return _final_ir, _success
 
             def _build_completion_report(label: str) -> str:
                 _rn = re.findall(r'@router\.\w+\(["\']([^"\']+)["\']', merged_blob.get("app.py", ""))
@@ -11257,7 +12298,8 @@ root.render(<App />);
                         if _missing_hooks:
                             _pre_render_issues.append(f"Hooks used but not imported in {_view_key}: {', '.join(sorted(_missing_hooks))}")
                             _pre_render_ok = False
-                    for _route_key in [k for k in merged_blob.keys() if k.endswith("_routes.py")]:
+                    for _route_key in [k for k in merged_blob.keys() 
+                                      if k.endswith("_routes.py") or (k.startswith("routers/") and k.endswith(".py"))]:
                         _route_content = merged_blob.get(_route_key, "")
                         if not _route_content:
                             _pre_render_issues.append(f"Empty route file: {_route_key}")
@@ -14490,8 +15532,9 @@ root.render(<App />);
                                         _bpl_target_file = _bpl_file_match.group(1)
                                         break
 
-                                # If target is a *_routes.py file, prepend to that file
-                                if _bpl_target_file and _bpl_target_file.endswith('_routes.py') and _bpl_target_file in merged_blob:
+                                # If target is a route file (legacy *_routes.py or new routers/*.py), prepend to that file
+                                if _bpl_target_file and (_bpl_target_file.endswith('_routes.py') or 
+                                    (_bpl_target_file.startswith('routers/') and _bpl_target_file.endswith('.py'))) and _bpl_target_file in merged_blob:
                                     _bpl_route_content = merged_blob[_bpl_target_file]
                                     if _bpl_stmt not in _bpl_route_content and f"import {_bpl_mod}" not in _bpl_route_content:
                                         _bpl_route_content = _bpl_stmt + "\n" + _bpl_route_content

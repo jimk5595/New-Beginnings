@@ -3,6 +3,7 @@ import json
 import asyncio
 import logging
 import time
+import traceback
 from typing import Dict, Any, List
 
 from schemas.task_classifier import task_classifier
@@ -90,6 +91,14 @@ class UnifiedOrchestrator:
         # 1. INTENT CLASSIFICATION
         category = await self.classifier.classify(original_text)
         narrate("Eliza", f"Classified task as: '{category}'")
+
+        # CHAT MODEL OVERRIDE: Always use qwen4-max for chat interactions
+        # Design discussions, questions, and conversations need the smartest model
+        # The "Qwen is not a chat model" constraint only applies to generated module routes
+        if category in ("conversational", "analysis", "planning"):
+            # Force smart model for all chat interactions
+            import os
+            os.environ['FORCE_CHAT_MODEL'] = 'qwen4-max'
 
         # ... (rest of the logic remains same, but using 'text' for LLM calls)
 
@@ -491,8 +500,19 @@ class UnifiedOrchestrator:
         regardless of which path a task takes.
         Returns (build_not_ok, build_actually_failed, build_has_warning).
         """
+        # CRITICAL FIX: Check for dict with success=False BEFORE converting to string
+        # The build pipeline returns {"success": False, "error": "...", "module": "..."}
+        # When converted to string, it becomes "{'success': False, ...}" which doesn't
+        # contain "BUILD FAILED" in the first 120 chars, causing false "✅ completed" reports
         if isinstance(completion_text, dict):
-            completion_text = completion_text.get("text", str(completion_text))
+            if completion_text.get("success") is False:
+                # Extract error message and convert to string format that will be detected
+                error_msg = completion_text.get("error", "Unknown build error")
+                module_name = completion_text.get("module", "unknown")
+                completion_text = f"BUILD FAILED: {error_msg} (module: {module_name})"
+            else:
+                completion_text = completion_text.get("text", str(completion_text))
+        
         stripped = completion_text.strip() if isinstance(completion_text, str) else ""
         # Every llm_router.py failure/warning exit returns the marker at position 0
         # today, but relying on strict startswith() means a single future call site
@@ -562,9 +582,11 @@ class UnifiedOrchestrator:
                 # Unhandled exception during a technical task (timeout, crash, etc.)
                 # previously propagated straight out of handle_task with no status
                 # reporting and no lock cleanup. Classify it as a failure explicitly.
-                logger.error(f"Technical task failed for {assigned_to}: {e}")
+                _full_tb = traceback.format_exc()
+                logger.error(f"Technical task failed for {assigned_to}: {e}\nFull traceback:\n{_full_tb}")
                 self._cleanup_stale_build_lock(text)
                 narrate("Integrity Monitor", f"CRITICAL: Technical task for {assigned_to} failed: {e}")
+                narrate("Integrity Monitor", f"FULL TRACEBACK:\n{_full_tb}")
                 return {
                     "response": {"text": f"BUILD FAILED: Unhandled error — {e}", "thought_signature": None},
                     "category": category,

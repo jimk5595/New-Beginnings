@@ -263,6 +263,12 @@ class BuildGate:
         """
         errors = []
 
+        # CRITICAL TYPE SAFETY: Convert all blob values to strings before any validation
+        # Non-string values (int, float, etc.) cause len() crashes throughout this function
+        for filename in list(blob.keys()):
+            if not isinstance(blob[filename], str):
+                blob[filename] = str(blob[filename])
+
         # 1. Check for missing core files
         # NOTE: previously this returned immediately on any MISSING_FILE, which hid
         # every other error (syntax errors in app.py, contract violations, etc.)
@@ -2017,6 +2023,13 @@ class BuildGate:
         except Exception as e:
             return {"success": False, "error": "Invalid JSON blob", "details": str(e)}
 
+        # CRITICAL FIX: Convert all blob values to strings BEFORE any validation
+        # Non-string values (int, etc.) cause len() crashes in validate_blob()
+        for filename in list(blob.keys()):
+            if not isinstance(blob[filename], str):
+                narrate("Dr. Mira Kessler", f"  -> TYPE FIX: {filename} has non-string content (type: {type(blob[filename]).__name__}), converting to string")
+                blob[filename] = str(blob[filename])
+
         narrate("Dr. Mira Kessler", f"Validating structural integrity of '{module_name}'...")
         is_valid, errors = self.validate_blob(module_name, blob, task_prompt=task_prompt)
         if not is_valid:
@@ -2033,6 +2046,9 @@ class BuildGate:
         for filename, content in blob.items():
             file_path = module_path / filename
             file_path.parent.mkdir(parents=True, exist_ok=True)
+            if not isinstance(content, str):
+                narrate("Integrity Monitor", f"  -> WARNING: {filename} has non-string content (type: {type(content).__name__}), converting to string")
+                content = str(content)
             narrate("Integrity Monitor", f"  -> Writing {filename} ({len(content)} chars)...")
             with open(file_path, "w", encoding="utf-8") as f:
                 f.write(content)

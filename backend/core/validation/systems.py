@@ -5,6 +5,58 @@ import importlib.util
 from pathlib import Path
 from typing import List, Dict, Any
 
+class MandateComplianceChecker:
+    """Check for violations of system mandates (ARRAY NULL SAFETY, HOVER STABILITY, etc.)"""
+    def validate(self, module_path: Path) -> Dict[str, Any]:
+        violations = []
+        
+        # Check all .tsx files
+        tsx_files = list(module_path.glob("*.tsx"))
+        
+        for tsx_file in tsx_files:
+            try:
+                content = tsx_file.read_text(encoding="utf-8")
+                
+                # ARRAY NULL SAFETY MANDATE: Check for unsafe array method calls
+                # Pattern: object.property.method( without optional chaining
+                unsafe_patterns = [
+                    r'\w+\.\w+\.(map|filter|reduce|forEach|some|every|find|findIndex)\(',
+                ]
+                for pattern in unsafe_patterns:
+                    matches = re.finditer(pattern, content)
+                    for match in matches:
+                        # Check if it has optional chaining
+                        start = max(0, match.start() - 2)
+                        if content[start:match.start()] != '?.':
+                            violations.append(f"ARRAY NULL SAFETY MANDATE violated in {tsx_file.name} at position {match.start()}")
+                            break
+                
+                # PATTERN STUDIO NODE HOVER STABILITY MANDATE
+                if 'hover:scale-' in content or 'transition-transform' in content:
+                    if 'scale-' in content:
+                        violations.append(f"PATTERN STUDIO NODE HOVER STABILITY MANDATE violated in {tsx_file.name}")
+                
+                # FORECAST DESCRIPTION TRUNCATION MANDATE
+                if 'truncate' in content or 'text-ellipsis' in content:
+                    if 'description' in content.lower() or 'forecast' in content.lower():
+                        violations.append(f"FORECAST DESCRIPTION TRUNCATION MANDATE violated in {tsx_file.name}")
+                
+                # OCEAN SST TILE VISIBILITY MANDATE
+                if re.search(r'onClick=\{\(\)\s*=>\s*\{\s*\}\}', content):
+                    violations.append(f"OCEAN SST TILE VISIBILITY MANDATE violated in {tsx_file.name}")
+                
+                # LUCIDE-REACT NATIVE CONSTRUCTOR SHADOW MANDATE
+                if '<Navigation' in content and 'Navigation as NavigationIcon' not in content:
+                    violations.append(f"LUCIDE-REACT NATIVE CONSTRUCTOR SHADOW MANDATE violated in {tsx_file.name}")
+                    
+            except Exception as e:
+                pass
+        
+        if violations:
+            return {"status": "failed", "error": "; ".join(violations[:5])}
+        
+        return {"status": "passed"}
+
 class RuntimeSimulator:
     """Simulates user flows, API calls, and backend responses."""
     def validate(self, module_path: Path) -> Dict[str, Any]:
@@ -291,11 +343,12 @@ class ValidationEngine:
         self.data_flow = DataFlowIntegrityChecker()
         self.dependency = CrossModuleDependencyChecker()
         self.key_leakage = APIKeyLeakageChecker()
+        self.mandate_compliance = MandateComplianceChecker()
         self.classifier = FailureClassificationEngine()
         self.router = DebugRoutingEngine()
         self.gate = ActivationSafetyGate()
 
-    def run_full_suite(self, module_id: str) -> Dict[str, Any]:
+    def run_full_suite(self, module_id: str, skip_render: bool = False) -> Dict[str, Any]:
         try:
             from core.config import Config
             _root = Config().PROJECT_ROOT
@@ -316,20 +369,26 @@ class ValidationEngine:
         results["json_schema"] = res
         if res["status"] == "failed": failures.append(res)
 
-        # 3. Runtime Simulation
-        res = self.simulator.validate(module_path)
-        results["runtime_simulation"] = res
-        if res["status"] == "failed": failures.append(res)
+        # 3. Runtime Simulation (skip if skip_render=True during startup)
+        if not skip_render:
+            res = self.simulator.validate(module_path)
+            results["runtime_simulation"] = res
+            if res["status"] == "failed": failures.append(res)
+        else:
+            results["runtime_simulation"] = {"status": "skipped", "reason": "skip_render=True"}
 
         # 4. Endpoint Discovery
         res = self.discoverer.validate(module_path)
         results["endpoint_discovery"] = res
         endpoints = res.get("endpoints", [])
 
-        # 5. Endpoint Testing
-        res = self.tester.validate(module_path, endpoints)
-        results["endpoint_testing"] = res
-        if res["status"] == "failed": failures.append(res)
+        # 5. Endpoint Testing (skip if skip_render=True during startup)
+        if not skip_render:
+            res = self.tester.validate(module_path, endpoints)
+            results["endpoint_testing"] = res
+            if res["status"] == "failed": failures.append(res)
+        else:
+            results["endpoint_testing"] = {"status": "skipped", "reason": "skip_render=True"}
 
         # 6. UI-Backend Wiring
         res = self.wiring.validate(module_path, endpoints)

@@ -188,11 +188,20 @@ async def lifespan(app: FastAPI):
     # Start continuous runtime monitoring (Alex's role)
     await repair_orchestrator.start_continuous_monitoring()
     
-    # Discovery and registration already run at module level (bottom of file)
-    # The repair sequence will check if anything is broken
-    await repair_orchestrator.run_startup_repair_sequence()
-    
     load_modules_from_registry()
+    
+    # Defer startup repair sequence until AFTER server is ready to accept connections
+    # This runs in a background task so it doesn't block the server startup
+    async def deferred_startup_repair():
+        # Wait a moment for server to be fully ready
+        await asyncio.sleep(2)
+        try:
+            await repair_orchestrator.run_startup_repair_sequence()
+        except Exception as e:
+            logger.error(f"Startup repair sequence failed: {e}")
+    
+    asyncio.create_task(deferred_startup_repair())
+    
     yield
     await repair_orchestrator.stop_monitoring()
 
@@ -215,6 +224,89 @@ async def get_chat():
     if not os.path.exists(path):
         path = os.path.join(backend_dir, "frontend", "chat.html")
     return FileResponse(path, headers={"Cache-Control": "no-store, no-cache, must-revalidate"})
+
+
+@app.post("/api/build/replay-cache")
+async def replay_build_cache(module_name: str, pipeline_hash: str = None):
+    """
+    Replay a module build from saved cache WITHOUT any LLM calls.
+    Useful for testing pipeline fixes (items 1-4) without regenerating.
+    
+    Args:
+        module_name: Name of the module to replay
+        pipeline_hash: Optional pipeline hash to validate cache compatibility
+    
+    Returns:
+        Build result with success/failure status
+    """
+    import json
+    from pathlib import Path
+    
+    cache_path = Path(backend_dir) / "modules" / module_name / ".build_cache.json"
+    
+    if not cache_path.exists():
+        return {
+            "success": False,
+            "error": f"No build cache found for module '{module_name}' at {cache_path}"
+        }
+    
+    try:
+        with open(cache_path, "r", encoding="utf-8") as f:
+            cache_data = json.load(f)
+        
+        cached_files = cache_data.get("files", {})
+        cached_hash = cache_data.get("pipeline_hash", "")
+        
+        # Validate pipeline hash if provided
+        if pipeline_hash and cached_hash != pipeline_hash:
+            return {
+                "success": False,
+                "error": f"Pipeline hash mismatch: cache has {cached_hash[:8]}..., requested {pipeline_hash[:8]}...",
+                "cached_hash": cached_hash,
+                "requested_hash": pipeline_hash
+            }
+        
+        if not cached_files:
+            return {
+                "success": False,
+                "error": "Cache is empty"
+            }
+        
+        narrate("System", f"REPLAY: Loading {len(cached_files)} files from cache for module '{module_name}' (pipeline_hash={cached_hash[:8]}...) — NO LLM calls")
+        
+        # Import build_gate and process the cached blob
+        from schemas.build_gate import build_gate
+        
+        # Convert cache to the format expected by process_build
+        blob_json = json.dumps(cached_files)
+        
+        # Process through BuildGate (validation + write to disk)
+        result = build_gate.process_build(module_name, blob_json, task_prompt=None)
+        
+        if result.get("success"):
+            narrate("System", f"REPLAY SUCCESS: Module '{module_name}' written to disk from cache")
+            return {
+                "success": True,
+                "message": f"Replayed {len(cached_files)} files from cache",
+                "module_path": result.get("module_path"),
+                "pipeline_hash": cached_hash,
+                "files_replayed": list(cached_files.keys())
+            }
+        else:
+            narrate("System", f"REPLAY FAILED: {result.get('error', 'Unknown error')}")
+            return {
+                "success": False,
+                "error": result.get("error"),
+                "details": result.get("details"),
+                "pipeline_hash": cached_hash
+            }
+    
+    except Exception as e:
+        narrate("System", f"REPLAY ERROR: {e}")
+        return {
+            "success": False,
+            "error": f"Replay failed: {str(e)}"
+        }
 
 
 @app.get("/", response_class=HTMLResponse)

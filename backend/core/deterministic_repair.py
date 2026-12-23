@@ -36,6 +36,10 @@ class DeterministicRepairEngine:
             self._handle_missing_cors,
             self._handle_api_timeout,
             self._handle_missing_optional_chaining,
+            self._handle_array_null_safety_mandate,
+            self._handle_hover_stability_mandate,
+            self._handle_forecast_truncation_mandate,
+            self._handle_empty_onclick_mandate,
         ]
         
         for handler in handlers:
@@ -456,27 +460,163 @@ app.add_middleware(
         """
         if 'Cannot read propert' not in error:
             return False, content, ""
-        
+
         if not file_path.endswith(('.tsx', '.jsx', '.ts', '.js')):
             return False, content, ""
-        
+
         # Extract the property name from error
         prop_match = re.search(r"Cannot read propert(?:y|ies)\s+['\"](\w+)['\"]\s+of", error)
         if not prop_match:
             return False, content, ""
-        
+
         prop_name = prop_match.group(1)
-        
+
         # Find unsafe property accesses and add optional chaining
         # Match patterns like data.propName or response.data.propName
         pattern = rf'(?<!\?\.)(\w+)\.{prop_name}'
-        
+
         if not re.search(pattern, content):
             return False, content, ""
-        
+
         new_content = re.sub(pattern, r'\1?.\2', content)
-        
+
         if new_content != content:
             return True, new_content, f"Added optional chaining for .{prop_name} property access"
-        
+
+        return False, content, ""
+
+    def _handle_array_null_safety_mandate(self, file_path: str, error: str, content: str) -> Tuple[bool, str, str]:
+        """
+        Fix ARRAY NULL SAFETY MANDATE violations.
+        Add optional chaining to array method calls on object properties.
+        Example: hazards.volcanoes.filter -> hazards.volcanoes?.filter
+        """
+        if 'ARRAY NULL SAFETY MANDATE' not in error:
+            return False, content, ""
+
+        if not file_path.endswith(('.tsx', '.ts', '.jsx', '.js')):
+            return False, content, ""
+
+        # Find array methods called on object properties without optional chaining
+        # Pattern: object.property.method( where method is map/filter/reduce/forEach/etc
+        unsafe_pattern = r'(\w+)\.(\w+)\.(map|filter|reduce|forEach|some|every|find|findIndex)\('
+        matches = list(re.finditer(unsafe_pattern, content))
+
+        if not matches:
+            return False, content, ""
+
+        # Replace from end to start to preserve positions
+        new_content = content
+        for match in reversed(matches):
+            # Check if already has optional chaining
+            start = match.start()
+            if start > 0 and content[start-2:start] == '?.':
+                continue
+
+            # Add optional chaining before the method call
+            obj = match.group(1)
+            prop = match.group(2)
+            method = match.group(3)
+            replacement = f'{obj}.{prop}?.{method}('
+            new_content = new_content[:match.start()] + replacement + new_content[match.end():]
+
+        if new_content != content:
+            return True, new_content, "Added optional chaining to array method calls (ARRAY NULL SAFETY MANDATE)"
+
+        return False, content, ""
+
+    def _handle_hover_stability_mandate(self, file_path: str, error: str, content: str) -> Tuple[bool, str, str]:
+        """
+        Fix PATTERN STUDIO NODE HOVER STABILITY MANDATE violations.
+        Remove hover:scale-* and transition-transform scale-* classes that cause jitter.
+        """
+        if 'PATTERN STUDIO NODE HOVER STABILITY MANDATE' not in error:
+            return False, content, ""
+
+        if not file_path.endswith(('.tsx', '.ts', '.jsx', '.js')):
+            return False, content, ""
+
+        new_content = content
+
+        # Remove hover:scale-* classes
+        new_content = re.sub(r'\bhover:scale-[0-9.]+', '', new_content)
+
+        # Remove transition-transform when combined with scale
+        new_content = re.sub(r'\btransition-transform\s+(?=[^"]*scale-)', '', new_content)
+
+        # Clean up extra spaces
+        new_content = re.sub(r'\s+', ' ', new_content)
+        new_content = re.sub(r'className=" ', 'className="', new_content)
+        new_content = re.sub(r' "', '"', new_content)
+
+        if new_content != content:
+            return True, new_content, "Removed hover:scale classes (PATTERN STUDIO NODE HOVER STABILITY MANDATE)"
+
+        return False, content, ""
+
+    def _handle_forecast_truncation_mandate(self, file_path: str, error: str, content: str) -> Tuple[bool, str, str]:
+        """
+        Fix FORECAST DESCRIPTION TRUNCATION MANDATE violations.
+        Remove truncate, overflow-hidden, text-ellipsis from description text elements.
+        Add whitespace-normal and text-sm for proper wrapping.
+        """
+        if 'FORECAST DESCRIPTION TRUNCATION MANDATE' not in error:
+            return False, content, ""
+
+        if not file_path.endswith(('.tsx', '.ts', '.jsx', '.js')):
+            return False, content, ""
+
+        new_content = content
+
+        # Find elements with description text (look for forecast/day related elements)
+        # Remove truncate, overflow-hidden, text-ellipsis from these elements
+        lines = new_content.split('\n')
+        for i, line in enumerate(lines):
+            # Look for description text in forecast/day context
+            if any(keyword in line.lower() for keyword in ['description', 'forecast', 'day', 'weather']):
+                # Remove truncation classes
+                line = re.sub(r'\btruncate\b', 'whitespace-normal text-sm', line)
+                line = re.sub(r'\boverflow-hidden\b', '', line)
+                line = re.sub(r'\btext-ellipsis\b', '', line)
+                lines[i] = line
+
+        new_content = '\n'.join(lines)
+
+        # Clean up extra spaces
+        new_content = re.sub(r'\s+', ' ', new_content)
+
+        if new_content != content:
+            return True, new_content, "Removed truncation from description text (FORECAST DESCRIPTION TRUNCATION MANDATE)"
+
+        return False, content, ""
+
+    def _handle_empty_onclick_mandate(self, file_path: str, error: str, content: str) -> Tuple[bool, str, str]:
+        """
+        Fix OCEAN SST TILE VISIBILITY MANDATE violations.
+        Replace empty onClick handlers with functional ones that update state.
+        """
+        if 'OCEAN SST TILE VISIBILITY MANDATE' not in error:
+            return False, content, ""
+
+        if not file_path.endswith(('.tsx', '.ts', '.jsx', '.js')):
+            return False, content, ""
+
+        new_content = content
+
+        # Find empty onClick handlers: onClick={() => {}} or onClick={() => { /* ... */ }}
+        empty_onclick_pattern = r'onClick=\{\(\)\s*=>\s*\{\s*(?:\/\*[^*]*\*\/)?\s*\}\}'
+
+        # Look for SST-related buttons/toggles nearby
+        if 'sst' in content.lower() or 'ocean' in content.lower():
+            # Replace empty onClick with a state toggle
+            # This is a generic fix - assumes there's a relevant state to toggle
+            new_content = re.sub(
+                empty_onclick_pattern,
+                'onClick={() => setSstVisible(!sstVisible)}',
+                new_content
+            )
+
+        if new_content != content:
+            return True, new_content, "Replaced empty onClick with functional handler (OCEAN SST TILE VISIBILITY MANDATE)"
+
         return False, content, ""
