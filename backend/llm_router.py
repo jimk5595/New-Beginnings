@@ -2604,6 +2604,17 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
         narrate("Naomi Kade", f"Lead Specialist: Initializing SEQUENTIAL high-fidelity build for '{module_name}'...")
         narrate("Marcus Hale", "Lead Engineer: Forming Specialist Team: Isaac (Backend), Elliot (Logic), Juniper (UI), Naomi (Tools)")
 
+        # Track build elapsed time for heartbeat logging
+        _build_start_time = time.time()
+        _last_heartbeat = _build_start_time
+
+        def _log_build_heartbeat(message):
+            """Log elapsed build time with message"""
+            global _last_heartbeat
+            elapsed = time.time() - _build_start_time
+            narrate("Build Monitor", f"[{elapsed:.1f}s elapsed] {message}")
+            _last_heartbeat = time.time()
+
         merged_blob = {}
         plan_text = ""
         plan_full = ""
@@ -5156,6 +5167,32 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                         narrate("Dr. Mira Kessler", f"LLM REPAIR ERROR: {e} (elapsed: {_elapsed:.1f}s)")
                         return comp_text, "llm_error", False
 
+                # Helper function for LLM calls with heartbeat logging
+                async def _call_llm_with_heartbeat(persona, call_id, *args, **kwargs):
+                    """Wrap LLM calls with periodic heartbeat logging to detect hangs"""
+                    _heartbeat_task = None
+                    _llm_task = asyncio.create_task(call_llm_async(*args, **kwargs))
+                    
+                    async def _heartbeat_loop():
+                        _elapsed = 0
+                        while not _llm_task.done():
+                            await asyncio.sleep(15)
+                            _elapsed += 15
+                            if not _llm_task.done():
+                                narrate(persona, f"{call_id}: Still generating... ({_elapsed}s elapsed)")
+                    
+                    _heartbeat_task = asyncio.create_task(_heartbeat_loop())
+                    try:
+                        _result = await _llm_task
+                        return _result
+                    finally:
+                        if _heartbeat_task and not _heartbeat_task.done():
+                            _heartbeat_task.cancel()
+                            try:
+                                await _heartbeat_task
+                            except asyncio.CancelledError:
+                                pass
+                
                 # FIX 7: Extract global context sections (NAVIGATION, DESIGN STANDARDS, etc.)
                 # These should be passed to ALL domains rather than assigned to a single domain
                 _global_context = _extract_global_context_sections(prompt)
@@ -5593,7 +5630,9 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                     
                         try:
                             _sub_res = await asyncio.wait_for(
-                                call_llm_async(
+                                _call_llm_with_heartbeat(
+                                    "Isaac Moreno",
+                                    f"DOMAIN [{v_idx+1}/{len(extracted_views)}] SUB-SECTION [{_sec_idx+1}/{len(_subsections)}]",
                                     BUILD_MODEL, _sub_prompt,
                                     system_instruction=marcus_system_instruction,
                                     max_tokens=131072, persona_name="Isaac Moreno",
@@ -5649,7 +5688,9 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                                     
                                         try:
                                             _retry_res = await asyncio.wait_for(
-                                                call_llm_async(
+                                                _call_llm_with_heartbeat(
+                                                    "Isaac Moreno",
+                                                    f"DOMAIN [{v_idx+1}/{len(extracted_views)}] SUB-SECTION [{_sec_idx+1}/{len(_subsections)}] RETRY",
                                                     BUILD_MODEL, _retry_prompt,
                                                     system_instruction=marcus_system_instruction,
                                                     max_tokens=131072, persona_name="Isaac Moreno",
@@ -6442,28 +6483,39 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                     return (v_idx, view_name, comp_name, c_text)
 
                 # ── SEQUENTIAL DOMAIN ASSEMBLY: Routes (per-domain with validation gates) ──
+                _log_build_heartbeat(f"Starting domain assembly for {len(extracted_views)} domain(s)")
                 narrate("Marcus Hale", f"DOMAIN ASSEMBLY PHASE A+B: Generating and validating routes for {len(extracted_views)} domain(s) sequentially...")
                 _domain_build_failed = False
                 _route_results = []
                 _failed_domain_names = []  # Track domains soft-failed below, surfaced in final build report
+                _domain_start_time = time.time()
             
                 for v_idx, vn, cn, exc, ostr, dts in _domain_data:
                     if _BUILD_STOPPED:
                         narrate("Marcus Hale", f"BUILD STOPPED — halting domain assembly before '{vn}'")
                         break
+                    
+                    _domain_elapsed = time.time() - _domain_start_time
+                    _log_build_heartbeat(f"Starting domain [{v_idx+1}/{len(extracted_views)}] '{vn}' (previous domains took {_domain_elapsed:.1f}s)")
                     if _domain_build_failed:
                         narrate("Marcus Hale", f"DOMAIN [{v_idx+1}/{len(extracted_views)}]: Skipping '{vn}' — previous domain failed hard gate")
                         _route_results.append((v_idx, vn, ""))
                         continue
                 
                     # STAGE 1: Generate routes for this domain
+                    _stage1_start = time.time()
                     try:
+                        _log_build_heartbeat(f"DOMAIN [{v_idx+1}/{len(extracted_views)}] '{vn}': Starting route generation...")
                         _gen_result = await _gen_domain_routes_async(v_idx, vn, cn, exc, ostr, dts)
                         r_v_idx, r_view_name, r_text, r_is_stub = _gen_result
+                        _stage1_elapsed = time.time() - _stage1_start
+                        _log_build_heartbeat(f"DOMAIN [{v_idx+1}/{len(extracted_views)}] '{vn}': Route generation completed in {_stage1_elapsed:.1f}s")
                         if _BUILD_STOPPED:
                             narrate("Marcus Hale", f"BUILD STOPPED — aborting after route generation for '{vn}'")
                             break
                     except Exception as e:
+                        _stage1_elapsed = time.time() - _stage1_start
+                        _log_build_heartbeat(f"DOMAIN [{v_idx+1}/{len(extracted_views)}] '{vn}': Route generation FAILED after {_stage1_elapsed:.1f}s")
                         narrate("Isaac Moreno", f"DOMAIN [{v_idx+1}/{len(extracted_views)}]: '{vn}' route generation FAILED: {e}")
                         r_text = ""
                         r_v_idx, r_view_name = v_idx, vn
