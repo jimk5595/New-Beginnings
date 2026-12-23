@@ -11352,32 +11352,37 @@ root.render(<App />);
         
             # Calculate dynamic timeout based on module complexity
             _domain_count = len([f for f in merged_blob.keys() if f.startswith('routers/') and f.endswith('.py') and not f.endswith('__init__.py')])
-            _buildgate_timeout = 60 + (15 * _domain_count)  # 60s base + 15s per domain
-            narrate("Dr. Mira Kessler", f"Submitting '{module_name}' to BuildGate for final structural validation (timeout: {_buildgate_timeout}s for {_domain_count} domains)...")
+            _total_chars = sum(len(v) for v in merged_blob.values() if isinstance(v, str))
+            _buildgate_timeout = 300 + (60 * _domain_count) + (_total_chars // 10000)  # 5min base + 1min per domain + 1s per 10K chars
+            narrate("Dr. Mira Kessler", f"Submitting '{module_name}' to BuildGate for final structural validation (timeout: {_buildgate_timeout}s for {_domain_count} domains, {_total_chars} total chars)...")
             
             _buildgate_start = time.time()
             _buildgate_step_start = _buildgate_start
             _buildgate_steps = []
+            _buildgate_current_step = "initializing"
             
             def _track_buildgate_step(step_name):
-                nonlocal _buildgate_step_start
+                nonlocal _buildgate_step_start, _buildgate_current_step
                 _now = time.time()
                 _elapsed = _now - _buildgate_step_start
                 _buildgate_steps.append((step_name, _elapsed))
                 narrate("Dr. Mira Kessler", f"  BuildGate step '{step_name}' completed in {_elapsed:.1f}s")
                 _buildgate_step_start = _now
+                _buildgate_current_step = step_name
             
             try:
                 _run_loop_bg = asyncio.get_running_loop()
                 
                 # CRITICAL TYPE SAFETY: Normalize all blob values to strings before JSON serialization
                 # This prevents "object of type 'int' has no len()" errors in build_gate validation
+                _buildgate_current_step = "normalizing_blob_types"
                 for _key in list(merged_blob.keys()):
                     if not isinstance(merged_blob[_key], str):
                         narrate("Dr. Mira Kessler", f"TYPE SAFETY: Converting {_key} from {type(merged_blob[_key]).__name__} to string")
                         merged_blob[_key] = str(merged_blob[_key])
                 
                 # Run process_build with step tracking
+                _buildgate_current_step = "process_build"
                 async def _run_buildgate_with_tracking():
                     _result = await _run_loop_bg.run_in_executor(
                         None, 
@@ -11395,13 +11400,14 @@ root.render(<App />);
             except asyncio.TimeoutError:
                 _buildgate_elapsed = time.time() - _buildgate_start
                 _step_summary = ", ".join([f"{step}={elapsed:.1f}s" for step, elapsed in _buildgate_steps])
-                narrate("Dr. Mira Kessler", f"BuildGate TIMEOUT after {_buildgate_elapsed:.1f}s (limit: {_buildgate_timeout}s). Steps completed: {_step_summary if _step_summary else 'none'}")
-                res = {"success": False, "error": f"BuildGate timeout after {_buildgate_timeout}s", "details": f"Timed out during validation. Steps completed: {_step_summary}"}
+                _in_progress_info = f" (stuck on: {_buildgate_current_step})" if _buildgate_current_step != "process_build" else ""
+                narrate("Dr. Mira Kessler", f"BuildGate TIMEOUT after {_buildgate_elapsed:.1f}s (limit: {_buildgate_timeout}s). Steps completed: {_step_summary if _step_summary else 'none'}{_in_progress_info}")
+                res = {"success": False, "error": f"BuildGate timeout after {_buildgate_timeout}s", "details": f"Timed out during validation. Steps completed: {_step_summary}. In-progress: {_buildgate_current_step}"}
             except Exception as _bg_e:
                 _buildgate_elapsed = time.time() - _buildgate_start
                 _step_summary = ", ".join([f"{step}={elapsed:.1f}s" for step, elapsed in _buildgate_steps])
-                narrate("Dr. Mira Kessler", f"BuildGate ERROR after {_buildgate_elapsed:.1f}s: {_bg_e}. Steps completed: {_step_summary}")
-                res = {"success": False, "error": f"BuildGate exception: {_bg_e}", "details": f"Exception during validation. Steps completed: {_step_summary}"}
+                narrate("Dr. Mira Kessler", f"BuildGate ERROR after {_buildgate_elapsed:.1f}s: {_bg_e}. Steps completed: {_step_summary}. In-progress: {_buildgate_current_step}")
+                res = {"success": False, "error": f"BuildGate exception: {_bg_e}", "details": f"Exception during validation. Steps completed: {_step_summary}. In-progress: {_buildgate_current_step}"}
 
             # DO NOT remove the .building lock here. tools/integration.py (RUN_INTEGRATION_TASK)
             # deliberately keeps this lock held through the entire esbuild pass — its own comment
