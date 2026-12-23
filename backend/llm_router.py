@@ -128,6 +128,26 @@ def _pregate_safe_execute(step_name: str, fix_func, persona: str = "Dr. Mira Kes
     Returns (success: bool, error_msg: str | None).
     """
     import traceback
+    import inspect
+    
+    # Self-validation: Check if fix_func is callable and has correct signature
+    if not callable(fix_func):
+        error_msg = f"fix_func is not callable in {step_name}: {type(fix_func)}"
+        narrate(persona, f"PRE-GATE VALIDATION FAILED: {error_msg}. Skipping this fix.")
+        return False, error_msg
+    
+    # Check function signature (should accept no required arguments)
+    try:
+        sig = inspect.signature(fix_func)
+        required_params = [p for p in sig.parameters.values() if p.default == inspect.Parameter.empty and p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)]
+        if required_params:
+            error_msg = f"fix_func has required parameters in {step_name}: {[p.name for p in required_params]}"
+            narrate(persona, f"PRE-GATE VALIDATION FAILED: {error_msg}. Skipping this fix.")
+            return False, error_msg
+    except Exception as e:
+        error_msg = f"Failed to inspect fix_func in {step_name}: {e}"
+        narrate(persona, f"PRE-GATE VALIDATION WARNING: {error_msg}. Attempting execution anyway.")
+    
     start_time = time.time()
     try:
         result = fix_func()
@@ -139,6 +159,13 @@ def _pregate_safe_execute(step_name: str, fix_func, persona: str = "Dr. Mira Kes
         elapsed = time.time() - start_time
         error_msg = f"Regex error in {step_name}: {e}"
         narrate(persona, f"PRE-GATE AUTO-FIX WARNING: {error_msg}. Continuing build. (elapsed: {elapsed:.2f}s)")
+        return False, error_msg
+    except TypeError as e:
+        # Catch type errors like len() on int
+        elapsed = time.time() - start_time
+        error_msg = f"Type error in {step_name}: {type(e).__name__}: {e}"
+        tb_summary = traceback.format_exc().split('\n')[-3:-1]
+        narrate(persona, f"PRE-GATE AUTO-FIX WARNING: {error_msg}. Traceback: {' | '.join(tb_summary)}. Continuing build. (elapsed: {elapsed:.2f}s)")
         return False, error_msg
     except Exception as e:
         elapsed = time.time() - start_time
@@ -183,6 +210,76 @@ def _preflight_regex_validation():
             narrate("Dr. Mira Kessler", f"PREFLIGHT CHECK FAILED: {step_name} has invalid regex: {error}. Pattern: {pattern!r:.100}")
     
     return invalid_patterns
+
+
+def _pipeline_health_check(merged_blob: dict) -> dict:
+    """
+    Comprehensive pipeline health check before PRE-GATE validation.
+    Detects common issues that cause crashes:
+    - Type mismatches (int vs str in blob values)
+    - Missing required files
+    - Invalid data structures
+    - Empty or corrupted content
+    
+    Returns dict with:
+    - healthy: bool (overall status)
+    - issues: list of (severity, description) tuples
+    - warnings: list of non-critical issues
+    """
+    issues = []
+    warnings = []
+    
+    # Check 1: All blob values must be strings
+    for key, value in merged_blob.items():
+        if not isinstance(value, str):
+            issues.append(("CRITICAL", f"merged_blob['{key}'] is {type(value).__name__}, expected str. This will cause len() crashes."))
+    
+    # Check 2: Required files must exist and be non-empty
+    required_files = ["app.py", "index.tsx"]
+    for req_file in required_files:
+        if req_file not in merged_blob:
+            issues.append(("CRITICAL", f"Required file '{req_file}' missing from merged_blob"))
+        elif not merged_blob[req_file]:
+            warnings.append(f"Required file '{req_file}' is empty")
+        elif len(merged_blob[req_file]) < 100:
+            warnings.append(f"Required file '{req_file}' is suspiciously small ({len(merged_blob[req_file])} chars)")
+    
+    # Check 3: Python files must be parseable
+    if "app.py" in merged_blob and merged_blob["app.py"]:
+        try:
+            import ast
+            ast.parse(merged_blob["app.py"])
+        except SyntaxError as e:
+            issues.append(("CRITICAL", f"app.py has syntax error: {e}"))
+        except Exception as e:
+            warnings.append(f"app.py validation failed: {e}")
+    
+    # Check 4: Check for common crash patterns in blob content
+    for key, content in merged_blob.items():
+        if not isinstance(content, str):
+            continue
+        
+        # Check for len() on variables that might be integers
+        if "len(_pg_" in content and "_count" in content:
+            warnings.append(f"{key}: Contains len() on _pg_*_count variable - verify it's a list, not int")
+        
+        # Check for variable-width lookbehind patterns
+        if re.search(r'\(\?<[!=][^)]*[+*]', content):
+            warnings.append(f"{key}: Contains potential variable-width lookbehind pattern")
+    
+    # Check 5: Validate merged_blob structure
+    if not isinstance(merged_blob, dict):
+        issues.append(("CRITICAL", f"merged_blob is {type(merged_blob).__name__}, expected dict"))
+    
+    healthy = len([i for i in issues if i[0] == "CRITICAL"]) == 0
+    
+    return {
+        "healthy": healthy,
+        "issues": issues,
+        "warnings": warnings,
+        "total_files": len(merged_blob),
+        "total_chars": sum(len(v) if isinstance(v, str) else 0 for v in merged_blob.values())
+    }
 
 
 def _get_lesson_injection(module_name: str = None, limit: int = 10) -> str:
@@ -10136,6 +10233,26 @@ root.render(<App />);
                     }
 
             # STAGE 3: VALIDATION
+            # PIPELINE HEALTH CHECK: Validate merged_blob before running PRE-GATE fixes
+            narrate("Dr. Mira Kessler", "PIPELINE HEALTH CHECK: Validating merged_blob structure and content...")
+            _health_result = _pipeline_health_check(merged_blob)
+            
+            if not _health_result["healthy"]:
+                narrate("Dr. Mira Kessler", f"PIPELINE HEALTH CHECK FAILED: {_health_result['total_files']} files, {_health_result['total_chars']} chars")
+                for severity, issue in _health_result["issues"]:
+                    narrate("Dr. Mira Kessler", f"  {severity}: {issue}")
+                # Attempt to fix critical issues
+                for key, value in list(merged_blob.items()):
+                    if not isinstance(value, str):
+                        narrate("Dr. Mira Kessler", f"PIPELINE HEALTH CHECK: Converting {key} from {type(value).__name__} to str")
+                        merged_blob[key] = str(value)
+            else:
+                narrate("Dr. Mira Kessler", f"PIPELINE HEALTH CHECK PASSED: {_health_result['total_files']} files, {_health_result['total_chars']} chars")
+            
+            # Log warnings
+            for warning in _health_result["warnings"]:
+                narrate("Dr. Mira Kessler", f"PIPELINE HEALTH WARNING: {warning}")
+            
             # PRE-GATE AUTO-FIX: Strip bare `# Placeholder` comment lines from app.py.
             # LLMs occasionally emit `# Placeholder` on sections they intend to implement
             # but leave empty — triggering a SKELETON build-gate failure on an otherwise
