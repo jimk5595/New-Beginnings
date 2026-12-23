@@ -5189,8 +5189,8 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                         if _heartbeat_task and not _heartbeat_task.done():
                             _heartbeat_task.cancel()
                             try:
-                                await _heartbeat_task
-                            except asyncio.CancelledError:
+                                await asyncio.wait_for(_heartbeat_task, timeout=2.0)
+                            except (asyncio.CancelledError, asyncio.TimeoutError):
                                 pass
                 
                 # FIX 7: Extract global context sections (NAVIGATION, DESIGN STANDARDS, etc.)
