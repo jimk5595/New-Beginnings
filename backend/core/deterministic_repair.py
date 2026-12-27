@@ -4,6 +4,7 @@ No band-aids, no LLM guessing - just direct code generation based on error analy
 """
 
 import re
+import ast
 from pathlib import Path
 from typing import Dict, Any, Tuple
 
@@ -27,7 +28,14 @@ class DeterministicRepairEngine:
             self._handle_missing_import,
             self._handle_data_shape_mismatch,
             self._handle_syntax_error,
+            self._handle_indentation_error,
             self._handle_lucide_import,
+            self._handle_navigation_constructor_shadow,
+            self._handle_firms_url_mandate,
+            self._handle_geocoding_mandate,
+            self._handle_skyview_url_encoding_mandate,
+            self._handle_sunspot_mandate,
+            self._handle_kp_forecast_mandate,
             self._handle_rules_compliance,
             self._handle_data_error,
             self._handle_leaflet_import,
@@ -44,8 +52,16 @@ class DeterministicRepairEngine:
         
         for handler in handlers:
             try:
+                pre_repair = file_content
                 success, new_content, desc = handler(file_path, error_text, file_content)
                 if success:
+                    # Validate Python files after repair
+                    if file_path.endswith('.py') and new_content != pre_repair:
+                        try:
+                            ast.parse(new_content)
+                        except SyntaxError as e:
+                            # Repair caused syntax error, skip this handler
+                            continue
                     return success, new_content, desc
             except Exception:
                 continue
@@ -56,7 +72,7 @@ class DeterministicRepairEngine:
     PYTHON_MODULES = {'httpx', 'asyncio', 'json', 'os', 'sys', 're', 'pathlib'}
     
     IMPORT_MAP = {
-        'L': "import L from 'leaflet';",
+        'L': "import * as L from 'leaflet';",
         'httpx': "import httpx",
         'asyncio': "import asyncio",
         'json': "import json",
@@ -140,6 +156,74 @@ class DeterministicRepairEngine:
             return True, new_content, f"Added optional chaining for {missing_prop}"
         
         return False, content, ""
+    
+    def _handle_indentation_error(self, file_path: str, error: str, content: str) -> Tuple[bool, str, str]:
+        """
+        Fix indentation errors in Python files.
+        Example: "expected an indented block after 'except' statement on line 586"
+        """
+        if 'expected an indented block' not in error and 'unexpected indent' not in error:
+            return False, content, ""
+        
+        if not file_path.endswith('.py'):
+            return False, content, ""
+        
+        # Extract line number from error
+        line_match = re.search(r'line (\d+)', error, re.IGNORECASE)
+        if not line_match:
+            return False, content, ""
+        
+        error_line_num = int(line_match.group(1))
+        lines = content.split('\n')
+        
+        if error_line_num < 1 or error_line_num > len(lines):
+            return False, content, ""
+        
+        # Get the problematic line and previous line
+        error_line = lines[error_line_num - 1]
+        prev_line = lines[error_line_num - 2] if error_line_num > 1 else ""
+        
+        # Calculate correct indentation
+        prev_indent = len(prev_line) - len(prev_line.lstrip())
+        
+        # If previous line ends with ':', indent one more level
+        if prev_line.rstrip().endswith(':'):
+            correct_indent = prev_indent + 4
+        else:
+            correct_indent = prev_indent
+        
+        # Fix the indentation
+        fixed_line = ' ' * correct_indent + error_line.lstrip()
+        lines[error_line_num - 1] = fixed_line
+        
+        new_content = '\n'.join(lines)
+        
+        # Verify the fix works
+        try:
+            ast.parse(new_content)
+            return True, new_content, f"Fixed indentation at line {error_line_num}"
+        except SyntaxError:
+            # If single line fix doesn't work, try fixing multiple lines
+            # Look for a pattern of misaligned lines
+            for i in range(max(0, error_line_num - 3), min(len(lines), error_line_num + 3)):
+                if i == error_line_num - 1:
+                    continue
+                line = lines[i]
+                if line.strip() and not line.startswith('#'):
+                    # Try to align this line with surrounding context
+                    if i > 0:
+                        context_indent = len(lines[i-1]) - len(lines[i-1].lstrip())
+                        if lines[i-1].rstrip().endswith(':'):
+                            context_indent += 4
+                        fixed_line = ' ' * context_indent + line.lstrip()
+                        lines[i] = fixed_line
+            
+            new_content = '\n'.join(lines)
+            try:
+                ast.parse(new_content)
+                return True, new_content, f"Fixed indentation around line {error_line_num}"
+            except SyntaxError:
+                return False, content, ""
     
     def _handle_syntax_error(self, file_path: str, error: str, content: str) -> Tuple[bool, str, str]:
         """
@@ -544,8 +628,7 @@ app.add_middleware(
         # Remove transition-transform when combined with scale
         new_content = re.sub(r'\btransition-transform\s+(?=[^"]*scale-)', '', new_content)
 
-        # Clean up extra spaces
-        new_content = re.sub(r'\s+', ' ', new_content)
+        new_content = re.sub(r'(className="[^"]*)  +', lambda m: m.group(1).replace('  ', ' '), new_content)
         new_content = re.sub(r'className=" ', 'className="', new_content)
         new_content = re.sub(r' "', '"', new_content)
 
@@ -582,9 +665,6 @@ app.add_middleware(
 
         new_content = '\n'.join(lines)
 
-        # Clean up extra spaces
-        new_content = re.sub(r'\s+', ' ', new_content)
-
         if new_content != content:
             return True, new_content, "Removed truncation from description text (FORECAST DESCRIPTION TRUNCATION MANDATE)"
 
@@ -592,31 +672,219 @@ app.add_middleware(
 
     def _handle_empty_onclick_mandate(self, file_path: str, error: str, content: str) -> Tuple[bool, str, str]:
         """
-        Fix OCEAN SST TILE VISIBILITY MANDATE violations.
-        Replace empty onClick handlers with functional ones that update state.
+        Disabled: blind state injection creates new errors.
+        Falls through to LLM repair which can analyze the component properly.
         """
-        if 'OCEAN SST TILE VISIBILITY MANDATE' not in error:
+        return False, content, ""
+
+    def _handle_navigation_constructor_shadow(self, file_path: str, error: str, content: str) -> Tuple[bool, str, str]:
+        """
+        Fix LUCIDE-REACT NATIVE CONSTRUCTOR SHADOW MANDATE violations.
+        When <Navigation /> is used as JSX but Navigation is the native JS constructor.
+        Fix: alias the import to NavigationIcon.
+        """
+        if 'LUCIDE-REACT NATIVE CONSTRUCTOR SHADOW MANDATE' not in error and 'Constructor Navigation requires' not in error:
             return False, content, ""
 
         if not file_path.endswith(('.tsx', '.ts', '.jsx', '.js')):
             return False, content, ""
 
+        if '<Navigation' not in content and '<Navigation/>' not in content:
+            return False, content, ""
+
+        new_content = content
+        if re.search(r'import\s*\{[^}]*\bNavigation\b[^}]*\}\s*from\s*[\'"]lucide-react[\'"]', new_content):
+            new_content = re.sub(
+                r'\bNavigation\b',
+                'Navigation as NavigationIcon',
+                new_content,
+                count=1
+            )
+            new_content = new_content.replace('<Navigation', '<NavigationIcon')
+            new_content = new_content.replace('</Navigation>', '</NavigationIcon>')
+
+        if new_content != content:
+            return True, new_content, "Fixed Navigation constructor shadow: aliased to NavigationIcon"
+
+        return False, content, ""
+
+    def _handle_firms_url_mandate(self, file_path: str, error: str, content: str) -> Tuple[bool, str, str]:
+        """
+        Fix FIRMS URL MANDATE violations.
+        NASA FIRMS API must use 'world' country code for global data, not country-specific codes.
+        """
+        if 'FIRMS URL MANDATE' not in error:
+            return False, content, ""
+
+        if not file_path.endswith('.py'):
+            return False, content, ""
+
+        if 'firms.modaps.eosdis.nasa.gov' not in content:
+            return False, content, ""
+
+        new_content = re.sub(
+            r'(firms\.modaps\.eosdis\.nasa\.gov/api/country/csv/[^/]+/[^/]+/)(?!world/)(\w+)(/\d+)',
+            r'\1world\3',
+            content
+        )
+
+        if new_content != content:
+            return True, new_content, "Fixed FIRMS URL: replaced country code with 'world' for global data"
+
+        return False, content, ""
+
+    def _handle_geocoding_mandate(self, file_path: str, error: str, content: str) -> Tuple[bool, str, str]:
+        """
+        Fix AI LAB SUBTITLE GEOCODING MANDATE violations.
+        Display city_name instead of raw coordinates.
+        """
+        if 'AI LAB SUBTITLE GEOCODING MANDATE' not in error:
+            return False, content, ""
+
+        if not file_path.endswith(('.tsx', '.ts')):
+            return False, content, ""
+
+        if not re.search(r'lat.*lon|longitude|latitude|\d+\.\d+.*\d+\.\d+', content):
+            return False, content, ""
+
+        new_content = content
+        coord_patterns = [
+            r'\{[^}]*lat[^}]*,\s*[^}]*lon[^}]*\}',
+            r'`[^`]*\$\{[^}]*lat[^}]*\}[^`]*\$\{[^}]*lon[^}]*\}[^`]*`',
+            r'Region:\s*\d+\.\d+.*\d+\.\d+',
+        ]
+
+        for pattern in coord_patterns:
+            if re.search(pattern, new_content, re.IGNORECASE):
+                new_content = re.sub(pattern, "{cityName || 'your region'}", new_content)
+
+        if 'cityName' not in new_content:
+            state_match = re.search(r'(const|let|var)\s+\[(\w+).*set\w+\]\s*=\s*useState', new_content)
+            if state_match:
+                insert_pos = state_match.end()
+                new_content = new_content[:insert_pos] + "\n  const cityName = weatherData?.city_name || 'your region';" + new_content[insert_pos:]
+
+        if new_content != content:
+            return True, new_content, "Fixed geocoding mandate: replaced raw coordinates with cityName"
+
+        return False, content, ""
+
+    def _handle_skyview_url_encoding_mandate(self, file_path: str, error: str, content: str) -> Tuple[bool, str, str]:
+        """
+        Fix SKYVIEW URL ENCODING MANDATE violations.
+        URL-encode survey parameter and verify content-type before base64 encoding.
+        """
+        if 'SKYVIEW URL ENCODING MANDATE' not in error:
+            return False, content, ""
+
+        if not file_path.endswith('.py'):
+            return False, content, ""
+
+        if 'skyview' not in content.lower():
+            return False, content, ""
+
         new_content = content
 
-        # Find empty onClick handlers: onClick={() => {}} or onClick={() => { /* ... */ }}
-        empty_onclick_pattern = r'onClick=\{\(\)\s*=>\s*\{\s*(?:\/\*[^*]*\*\/)?\s*\}\}'
+        if 'urllib.parse' not in new_content and 'quote' not in new_content:
+            import_match = re.search(r'^import\s+\w+', new_content, re.MULTILINE)
+            if import_match:
+                insert_pos = import_match.start()
+                new_content = new_content[:insert_pos] + 'import urllib.parse\n' + new_content[insert_pos:]
 
-        # Look for SST-related buttons/toggles nearby
-        if 'sst' in content.lower() or 'ocean' in content.lower():
-            # Replace empty onClick with a state toggle
-            # This is a generic fix - assumes there's a relevant state to toggle
+        if 'urllib.parse.quote' not in new_content:
             new_content = re.sub(
-                empty_onclick_pattern,
-                'onClick={() => setSstVisible(!sstVisible)}',
+                r'(\?Survey=)(\w+)',
+                r'\1{urllib.parse.quote(str(\2), safe="")}',
                 new_content
             )
 
+        if "content-type" not in new_content.lower() and "image/" not in new_content:
+            return_match = re.search(r'return\s*\{[\'"]image_url[\'"]:\s*[^}]+\}', new_content)
+            if return_match:
+                check_code = '''
+        if not resp.headers.get('content-type', '').startswith('image/'):
+            return {'image_url': ''}
+        '''
+                insert_pos = return_match.start()
+                new_content = new_content[:insert_pos] + check_code + new_content[insert_pos:]
+
         if new_content != content:
-            return True, new_content, "Replaced empty onClick with functional handler (OCEAN SST TILE VISIBILITY MANDATE)"
+            return True, new_content, "Fixed SKYVIEW URL encoding: added urllib.parse.quote and content-type check"
+
+        return False, content, ""
+
+    def _handle_sunspot_mandate(self, file_path: str, error: str, content: str) -> Tuple[bool, str, str]:
+        """
+        Fix SPACE WEATHER SUNSPOT MANDATE violations.
+        Add sunspot number fetch from NOAA SWPC.
+        """
+        if 'SPACE WEATHER SUNSPOT MANDATE' not in error:
+            return False, content, ""
+
+        if not file_path.endswith('.py'):
+            return False, content, ""
+
+        if 'sunspot' in content.lower():
+            return False, content, ""
+
+        sunspot_code = '''
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        try:
+            resp = await client.get('https://services.swpc.noaa.gov/json/sunspot_number_daily.json')
+            sunspot_data = resp.json()
+            if sunspot_data:
+                sunspot_number = sunspot_data[-1].get('ssn', 0)
+        except Exception:
+            sunspot_number = 0
+'''
+
+        route_match = re.search(r'@router\.(get|post)\s*\([^)]*space[^)]*\)', content, re.IGNORECASE)
+        if route_match:
+            insert_pos = route_match.end()
+            func_match = re.search(r'async\s+def\s+\w+\s*\([^)]*\)\s*:', content[insert_pos:])
+            if func_match:
+                insert_pos += func_match.end()
+                new_content = content[:insert_pos] + '\n' + sunspot_code + content[insert_pos:]
+                if 'sunspot_number' in new_content:
+                    return True, new_content, "Added sunspot number fetch from NOAA SWPC"
+
+        return False, content, ""
+
+    def _handle_kp_forecast_mandate(self, file_path: str, error: str, content: str) -> Tuple[bool, str, str]:
+        """
+        Fix SPACE WEATHER KP FORECAST MANDATE violations.
+        Add Kp forecast fetch from NOAA SWPC.
+        """
+        if 'SPACE WEATHER KP FORECAST MANDATE' not in error:
+            return False, content, ""
+
+        if not file_path.endswith('.py'):
+            return False, content, ""
+
+        if 'kp_forecast' in content.lower():
+            return False, content, ""
+
+        kp_code = '''
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        try:
+            resp = await client.get('https://services.swpc.noaa.gov/products/noaa-geomagnetic-forecast.json')
+            kp_data = resp.json()
+            kp_forecast = []
+            for row in kp_data:
+                if isinstance(row, list) and len(row) >= 2:
+                    kp_forecast.append({'time': row[0], 'kp': float(row[1])})
+        except Exception:
+            kp_forecast = []
+'''
+
+        route_match = re.search(r'@router\.(get|post)\s*\([^)]*space[^)]*\)', content, re.IGNORECASE)
+        if route_match:
+            insert_pos = route_match.end()
+            func_match = re.search(r'async\s+def\s+\w+\s*\([^)]*\)\s*:', content[insert_pos:])
+            if func_match:
+                insert_pos += func_match.end()
+                new_content = content[:insert_pos] + '\n' + kp_code + content[insert_pos:]
+                if 'kp_forecast' in new_content:
+                    return True, new_content, "Added Kp forecast fetch from NOAA SWPC"
 
         return False, content, ""

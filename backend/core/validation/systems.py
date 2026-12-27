@@ -9,52 +9,58 @@ class MandateComplianceChecker:
     """Check for violations of system mandates (ARRAY NULL SAFETY, HOVER STABILITY, etc.)"""
     def validate(self, module_path: Path) -> Dict[str, Any]:
         violations = []
-        
+
         # Check all .tsx files
         tsx_files = list(module_path.glob("*.tsx"))
-        
+
         for tsx_file in tsx_files:
             try:
                 content = tsx_file.read_text(encoding="utf-8")
-                
+
                 # ARRAY NULL SAFETY MANDATE: Check for unsafe array method calls
                 # Pattern: object.property.method( without optional chaining
+                # Check the character immediately before the .method( call
                 unsafe_patterns = [
                     r'\w+\.\w+\.(map|filter|reduce|forEach|some|every|find|findIndex)\(',
                 ]
                 for pattern in unsafe_patterns:
                     matches = re.finditer(pattern, content)
                     for match in matches:
-                        # Check if it has optional chaining
-                        start = max(0, match.start() - 2)
-                        if content[start:match.start()] != '?.':
-                            violations.append(f"ARRAY NULL SAFETY MANDATE violated in {tsx_file.name} at position {match.start()}")
-                            break
-                
+                        matched_text = match.group(0)
+                        last_dot_in_match = matched_text.rfind('.')
+                        abs_dot_pos = match.start() + last_dot_in_match
+                        if abs_dot_pos >= 2:
+                            before_dot = content[abs_dot_pos - 2:abs_dot_pos]
+                            if before_dot != '?.':
+                                violations.append(f"ARRAY NULL SAFETY MANDATE violated in {tsx_file.name} at line {content[:match.start()].count(chr(10))+1}")
+                                break
+
                 # PATTERN STUDIO NODE HOVER STABILITY MANDATE
-                if 'hover:scale-' in content or 'transition-transform' in content:
-                    if 'scale-' in content:
-                        violations.append(f"PATTERN STUDIO NODE HOVER STABILITY MANDATE violated in {tsx_file.name}")
-                
+                # Only check if file contains PatternStudio or Node components
+                if 'PatternStudio' in content or 'PatternNode' in content:
+                    if 'hover:scale-' in content or 'transition-transform' in content:
+                        if 'scale-' in content:
+                            violations.append(f"PATTERN STUDIO NODE HOVER STABILITY MANDATE violated in {tsx_file.name}")
+
                 # FORECAST DESCRIPTION TRUNCATION MANDATE
-                if 'truncate' in content or 'text-ellipsis' in content:
-                    if 'description' in content.lower() or 'forecast' in content.lower():
-                        violations.append(f"FORECAST DESCRIPTION TRUNCATION MANDATE violated in {tsx_file.name}")
-                
+                # Only flag if it's actually truncating forecast/description data
+                if re.search(r'(forecast|description).*?(truncate|text-ellipsis)', content, re.IGNORECASE):
+                    violations.append(f"FORECAST DESCRIPTION TRUNCATION MANDATE violated in {tsx_file.name}")
+
                 # OCEAN SST TILE VISIBILITY MANDATE
                 if re.search(r'onClick=\{\(\)\s*=>\s*\{\s*\}\}', content):
                     violations.append(f"OCEAN SST TILE VISIBILITY MANDATE violated in {tsx_file.name}")
-                
+
                 # LUCIDE-REACT NATIVE CONSTRUCTOR SHADOW MANDATE
                 if '<Navigation' in content and 'Navigation as NavigationIcon' not in content:
                     violations.append(f"LUCIDE-REACT NATIVE CONSTRUCTOR SHADOW MANDATE violated in {tsx_file.name}")
-                    
+
             except Exception as e:
                 pass
-        
+
         if violations:
             return {"status": "failed", "error": "; ".join(violations[:5])}
-        
+
         return {"status": "passed"}
 
 class RuntimeSimulator:
@@ -85,15 +91,25 @@ class RuntimeSimulator:
 class EndpointDiscoverer:
     """Discover and list all endpoints exposed/used by each module."""
     def validate(self, module_path: Path) -> Dict[str, Any]:
-        app_file = module_path / "app.py"
         endpoints = []
+
+        # Check app.py
+        app_file = module_path / "app.py"
         if app_file.exists():
             with open(app_file, "r") as f:
                 content = f.read()
-                # Simple regex for FastAPI decorators
                 matches = re.findall(r'@router\.(get|post|put|delete)\("([^"]+)"', content)
-                endpoints = [f"{m[0].upper()} {m[1]}" for m in matches]
-        
+                endpoints.extend([f"{m[0].upper()} {m[1]}" for m in matches])
+
+        # Check routers/ directory if it exists (modern architecture)
+        routers_dir = module_path / "routers"
+        if routers_dir.exists() and routers_dir.is_dir():
+            for router_file in routers_dir.glob("*.py"):
+                with open(router_file, "r") as f:
+                    content = f.read()
+                    matches = re.findall(r'@router\.(get|post|put|delete)\("([^"]+)"', content)
+                    endpoints.extend([f"{m[0].upper()} {m[1]}" for m in matches])
+
         return {"status": "passed", "endpoints": endpoints}
 
 class EndpointTester:
@@ -415,20 +431,25 @@ class ValidationEngine:
         results["api_key_leakage"] = res
         if res["status"] == "failed": failures.append(res)
 
-        # 11. Classification (if failures)
+        # 11. Mandate Compliance
+        res = self.mandate_compliance.validate(module_path)
+        results["mandate_compliance"] = res
+        if res["status"] == "failed": failures.append(res)
+
+        # 12. Classification (if failures)
         classified = self.classifier.classify(failures)
         results["failure_classification"] = classified
 
-        # 12. Routing
+        # 13. Routing
         routing = self.router.route(classified)
         results["debug_routing"] = routing
 
-        # 13. Safety Gate
+        # 14. Safety Gate
         overall_status = "passed" if not failures else "failed"
         results["overall_status"] = overall_status
         results["activation_authorized"] = self.gate.check(results)
-        results["total_checks"] = 10
-        results["passed_checks"] = 10 - len(failures)
+        results["total_checks"] = 11
+        results["passed_checks"] = 11 - len(failures)
         results["failed_checks"] = len(failures)
 
         return results

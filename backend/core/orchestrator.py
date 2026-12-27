@@ -1,5 +1,6 @@
 import os
 import json
+import re
 import asyncio
 import logging
 import time
@@ -117,6 +118,39 @@ class UnifiedOrchestrator:
                 for tid in list(self._background_tasks.keys()): await self.stop_task(tid)
                 for did in list(self._daemons.keys()): await self.stop_daemon(did)
                 return {"response": "Standing down. All processes halted.", "status": "STOPPED"}
+            
+            # READ-ONLY DIAGNOSTIC INTENT: If the user explicitly says "do not edit",
+            # "diagnose", "report back", "self diagnose", "find bugs", etc.,
+            # route to diagnostic analysis handler (read-only, no modifications).
+            _diagnostic_markers = (
+                r"\bdo\s+not\s+(?:edit|change|modify|touch|alter|fix|rewrite)\b",
+                r"\bdon'?t\s+(?:edit|change|modify|touch|alter|fix|rewrite)\b",
+                r"\b(?:just|please|only)\s+(?:analyze|diagnose|report\s+back|review|inspect|self[- ]diagnose)\b",
+                r"\b(?:self[- ]diagnose|diagnose\s+(?:the\s+)?(?:system|code|files?))\b",
+                r"\b(?:find|report|list|show|identify)\s+(?:the\s+)?bugs?\b",
+                r"\b(?:what(?:'s|\s+is)\s+broken|what\s+are\s+the\s+bugs?)\b",
+                r"\b(?:file\s+and\s+line|line\s+number|where\s+is\s+the\s+bug)\b",
+                r"\b(?:pipeline\s+only|no\s+(?:module|file)\s+edits|read[- ]only)\b",
+            )
+            _is_diagnostic = any(re.search(p, original_text, re.IGNORECASE) for p in _diagnostic_markers)
+            if _is_diagnostic:
+                narrate("Eliza", "Diagnostic intent detected — routing to read-only analysis handler.")
+                return await self._run_diagnostic_analysis(original_text, attachments)
+            
+            # SURGICAL REPAIR INTENT: If user says "fix this bug", "surgical fix", 
+            # "fix line X in file Y", route to surgical repair handler (precision fix).
+            _surgical_patterns = (
+                r"\b(?:surgical|precise|targeted)\s+(?:fix|repair)\b",
+                r"\bfix\s+(?:this\s+)?bug\b",
+                r"\bfix\s+(?:this\s+)?error\b",
+                r"\bfix\s+(?:the\s+)?(?:line|lines)\s+\d+\s+(?:in|of)\b",
+                r"\bfile\s+['\"]?[\w\\/.]+['\"]?\s+(?:line|at)\s+\d+\b",
+                r"\bline\s+\d+\s+(?:of|in)\s+[\w\\/.]+\b",
+            )
+            _is_surgical = any(re.search(p, original_text, re.IGNORECASE) for p in _surgical_patterns)
+            if _is_surgical:
+                narrate("Eliza", "Surgical repair intent detected — routing to precision fix handler.")
+                return await self._handle_surgical_repair(original_text, attachments)
             
             # FEEDBACK PARSING: Extract actionable feedback and execute repairs
             from core.feedback_parser import feedback_parser
@@ -832,6 +866,118 @@ class UnifiedOrchestrator:
             label = "Daemon" if info.get("status") == "RUNNING_DAEMON" else "Build"
             lines.append(f"• [{label}] {info.get('assigned_to', 'Unknown')} — {info.get('category', '?')} (id: {tid[:8]})")
         return "Currently running:\n" + "\n".join(lines)
+
+    async def _handle_surgical_repair(self, task: str, attachments: List[str] = None) -> Dict[str, Any]:
+        """
+        Handles surgical repair requests — precise fixes to specific bugs with file/line context.
+        Routes to Marcus Hale with surgical repair protocol.
+        """
+        import re
+        
+        # Extract file and line information from the task
+        file_pattern = r'(?:file|in)\s+[\'"]?([\w\\/.]+\.py|[\w\\/.]+\.tsx|[\w\\/.]+\.ts|[\w\\/.]+\.js)[\'"]?'
+        line_pattern = r'line\s+(\d+)'
+        
+        files_found = re.findall(file_pattern, task, re.IGNORECASE)
+        lines_found = re.findall(line_pattern, task, re.IGNORECASE)
+        
+        # Build surgical repair prompt
+        repair_prompt = "SURGICAL REPAIR REQUEST — PRECISION FIX REQUIRED:\n\n"
+        repair_prompt += f"USER TASK: {task}\n\n"
+        
+        if files_found:
+            repair_prompt += f"TARGET FILES: {', '.join(set(files_found))}\n"
+        if lines_found:
+            repair_prompt += f"TARGET LINES: {', '.join(set(lines_found))}\n"
+        
+        repair_prompt += (
+            "\nSURGICAL REPAIR PROTOCOL — MANDATORY STEPS:\n"
+            "1. Use FS_READ_FILE to read the EXACT files mentioned (or search for them if paths are relative)\n"
+            "2. Identify the BUG at the specified lines (or search for the error pattern)\n"
+            "3. Use FS_WRITE_FILE to write ONLY the targeted fix — preserve all other code byte-for-byte\n"
+            "4. If the fix is in a module's index.tsx or styles.css: call RUN_BUILD_SCRIPT(module_name=<module>)\n"
+            "5. If the fix is in backend core (llm_router.py, orchestrator.py, etc.): NO rebuild needed\n"
+            "\nPRECISION RULES:\n"
+            "- DO NOT rewrite entire files — copy existing content and change ONLY the bug\n"
+            "- DO NOT add new features or refactor surrounding code\n"
+            "- DO NOT modify .env, module.json, or dependencies unless the bug specifically requires it\n"
+            "- If multiple files need fixing, fix them one at a time with surgical precision\n"
+            "\nREPORT BACK:\n"
+            "After the fix, provide:\n"
+            "- File(s) modified with exact line numbers\n"
+            "- What was broken and how you fixed it\n"
+            "- Whether a rebuild was needed\n"
+        )
+        
+        # Route to Marcus Hale (Build Specialist) with surgical repair category
+        orch_data = self._get_orchestration_data(repair_prompt, "patch")
+        persona = orch_data["persona_details"]
+        assigned_to = orch_data["assigned_to"]
+        
+        sys_instr = self._build_system_instruction(persona, "patch", is_technical=True)
+        
+        narrate("Eliza", f"Routing surgical repair to {assigned_to} with precision fix protocol")
+        
+        return await self._execute_task_direct(
+            repair_prompt, sys_instr, "patch", assigned_to, orch_data, 
+            is_technical=True, attachments=attachments, session_id="surgical_repair"
+        )
+
+    async def _run_diagnostic_analysis(self, task: str, attachments: List[str] = None) -> Dict[str, Any]:
+        """
+        Runs diagnostic analysis — identifies bugs with file/line numbers and reports back.
+        Read-only analysis, no modifications.
+        """
+        analysis_prompt = (
+            f"DIAGNOSTIC ANALYSIS REQUEST — READ-ONLY REPORT:\n\n"
+            f"USER TASK: {task}\n\n"
+            "ANALYSIS PROTOCOL — MANDATORY OUTPUT FORMAT:\n"
+            "You are performing a READ-ONLY diagnostic analysis. DO NOT modify any files.\n\n"
+            "1. SCAN THE SYSTEM:\n"
+            "   - Use FS_LIST_DIR to explore backend/, modules/, and relevant directories\n"
+            "   - Use FS_READ_FILE to read files that may contain bugs\n"
+            "   - Look for: syntax errors, logic bugs, missing imports, broken references, type mismatches\n\n"
+            "2. IDENTIFY BUGS WITH PRECISION:\n"
+            "   For each bug found, report:\n"
+            "   - **File**: Full path (e.g., backend/llm_router.py)\n"
+            "   - **Line**: Exact line number\n"
+            "   - **Bug Type**: Syntax error, logic error, missing import, broken reference, etc.\n"
+            "   - **Description**: What's broken and why\n"
+            "   - **Severity**: Critical / High / Medium / Low\n"
+            "   - **Suggested Fix**: How to fix it (but DO NOT apply the fix)\n\n"
+            "3. OUTPUT FORMAT:\n"
+            "   ```\n"
+            "   BUG REPORT:\n"
+            "   ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+            "   Bug #1:\n"
+            "   File: backend/llm_router.py:18506\n"
+            "   Type: UnboundLocalError\n"
+            "   Description: Variable 'shutil' referenced before assignment...\n"
+            "   Severity: Critical\n"
+            "   Suggested Fix: Remove local 'import shutil' at line 2651...\n"
+            "   ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+            "   Bug #2:\n"
+            "   ...\n"
+            "   ```\n\n"
+            "4. SCOPE:\n"
+            "   - If the user mentions a specific module, focus on that module\n"
+            "   - If the user says 'system' or 'all', scan backend core files\n"
+            "   - Prioritize Critical and High severity bugs\n"
+            "   - If no bugs found, report: 'No bugs detected in the specified scope.'\n"
+        )
+        
+        orch_data = self._get_orchestration_data(analysis_prompt, "system")
+        persona = orch_data["persona_details"]
+        assigned_to = orch_data["assigned_to"]
+        
+        sys_instr = self._build_system_instruction(persona, "system", is_technical=True)
+        
+        narrate("Eliza", f"Running diagnostic analysis via {assigned_to} (read-only)")
+        
+        return await self._execute_task_direct(
+            analysis_prompt, sys_instr, "system", assigned_to, orch_data,
+            is_technical=True, attachments=attachments, session_id="diagnostic_analysis"
+        )
 
     def _get_orchestration_data(self, task: str, category: str) -> Dict[str, Any]:
         """Maps a category to persona details and instructions (Logic from TaskOrchestrator)."""

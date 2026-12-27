@@ -6,6 +6,7 @@ import json
 import re
 import argparse
 from pathlib import Path
+from typing import Tuple, List, Optional, Dict
 
 # Configuration
 BACKEND_DIR = Path(__file__).parent
@@ -13,6 +14,190 @@ MODULES_DIR = BACKEND_DIR / "modules"
 FRONTEND_DIR = BACKEND_DIR / "frontend"
 BUILD_DIR = BACKEND_DIR / "static" / "built"  # single live build directory
 MANIFEST_PATH = BACKEND_DIR / "system_manifest.json"
+DETERMINISTIC_REPAIRS_PATH = BACKEND_DIR / "resources" / "deterministic_repairs.json"
+
+
+def validate_tsx_syntax(module_path: Path) -> List[str]:
+    """
+    Validate TypeScript/TSX syntax before esbuild runs.
+    Returns a list of error messages if issues are found, empty list if valid.
+    """
+    errors = []
+    
+    # Find all TSX files in the module
+    tsx_files = list(module_path.glob("*.tsx")) + list(module_path.glob("**/*.tsx"))
+    tsx_files = [f for f in tsx_files if f.is_file()]
+    
+    for tsx_file in tsx_files:
+        try:
+            content = tsx_file.read_text(encoding='utf-8')
+            rel_path = tsx_file.relative_to(module_path)
+            
+            # Check 1: Markdown code fences (should have been stripped by repairs)
+            if '```' in content:
+                errors.append(f"{rel_path} - Contains markdown code fences (should be stripped)")
+            
+            # Check 2: Malformed fetch calls - look for "method: 'POST'" without fetch() context
+            # Track brace depth to know if we're inside an object literal
+            lines = content.split('\n')
+            brace_depth = 0
+            paren_depth = 0
+            in_object_literal = False
+            object_literal_start = -1
+            
+            for i, line in enumerate(lines, 1):
+                # Count braces and parens to track context
+                for char in line:
+                    if char == '{':
+                        brace_depth += 1
+                    elif char == '}':
+                        brace_depth -= 1
+                    elif char == '(':
+                        paren_depth += 1
+                    elif char == ')':
+                        paren_depth -= 1
+                
+                stripped = line.strip()
+                
+                # Detect "method: 'POST'" - this should only appear inside a fetch() call
+                if re.match(r"^method:\s*['\"]POST['\"]", stripped):
+                    # Check if we're inside a function call by looking back for fetch(
+                    found_fetch = False
+                    lookback = min(10, i - 1)
+                    for j in range(i - lookback - 1, i - 1):
+                        if j >= 0 and 'fetch(' in lines[j]:
+                            found_fetch = True
+                            break
+                    if not found_fetch:
+                        errors.append(f"{rel_path}:{i} - 'method: POST' appears without a fetch() call")
+                
+                # Detect object properties that should be inside L.circleMarker() or L.marker()
+                # Only flag if we're at a low brace depth (not inside an object literal)
+                if re.match(r"^(radius|fillColor|fillOpacity):\s*", stripped):
+                    # If we're not inside a function call (paren_depth == 0) and not inside an object literal
+                    # that was started by a function call, this is likely an error
+                    if paren_depth == 0 and brace_depth <= 2:
+                        # Look back to see if there's a function call that should have started this
+                        found_call = False
+                        lookback = min(5, i - 1)
+                        for j in range(i - lookback - 1, i - 1):
+                            if j >= 0:
+                                prev_line = lines[j]
+                                if re.search(r'(L\.circleMarker|L\.marker|circleMarker|marker)\s*\(', prev_line):
+                                    found_call = True
+                                    break
+                                # If we see a line ending with ', {' or '], {', we're in an object literal
+                                if re.search(r'[,}\]]\s*\{\s*$', prev_line):
+                                    found_call = True
+                                    break
+                        if not found_call:
+                            prop_name = stripped.split(':')[0]
+                            errors.append(f"{rel_path}:{i} - Object property '{prop_name}' appears without a function call context")
+            
+        except Exception as e:
+            errors.append(f"{tsx_file.name} - Could not validate: {e}")
+    
+    return errors
+
+
+def apply_deterministic_repairs(module_path: Path) -> None:
+    """
+    Apply deterministic repairs from resources/deterministic_repairs.json before validation.
+    This fixes known issues that the repair system should catch during build.
+    """
+    if not DETERMINISTIC_REPAIRS_PATH.exists():
+        return
+    
+    try:
+        with open(DETERMINISTIC_REPAIRS_PATH, 'r', encoding='utf-8') as f:
+            repairs_config = json.load(f)
+    except Exception as e:
+        print(f"    WARNING: Could not load deterministic_repairs.json: {e}")
+        return
+    
+    repairs = repairs_config.get('repairs', [])
+    if not repairs:
+        return
+    
+    print(f"    Applying {len(repairs)} deterministic repair(s)...")
+    applied_count = 0
+    
+    for repair in repairs:
+        repair_id = repair.get('id', 'unknown')
+        target_file = repair.get('target_file')
+        pattern = repair.get('pattern')
+        replacement = repair.get('replacement', '')
+        flags_list = repair.get('flags', [])
+        repair_type = repair.get('type', 'regex_sub')
+        
+        if not target_file or not pattern:
+            continue
+        
+        # Build file path(s) - support wildcards for multi-file repairs
+        if target_file == 'app.py':
+            file_paths = [module_path / 'app.py']
+        elif target_file == 'index.tsx':
+            file_paths = [module_path / 'index.tsx']
+        elif '*' in target_file:
+            # Wildcard pattern - find all matching frontend files
+            import fnmatch
+            file_paths = []
+            for ext_dir in [module_path, module_path / 'components']:
+                if ext_dir.exists():
+                    for f in ext_dir.rglob('*'):
+                        if f.is_file() and fnmatch.fnmatch(f.name, target_file):
+                            file_paths.append(f)
+        else:
+            # Check routers directory
+            file_path = module_path / 'routers' / target_file
+            if not file_path.exists():
+                file_path = module_path / target_file
+            file_paths = [file_path] if file_path.exists() else []
+        
+        if not file_paths:
+            continue
+        
+        # Apply repair to each matching file
+        for file_path in file_paths:
+            try:
+                content = file_path.read_text(encoding='utf-8')
+                original_content = content
+                
+                # Build regex flags
+                flags = 0
+                for flag in flags_list:
+                    if flag == 'IGNORECASE':
+                        flags |= re.IGNORECASE
+                    elif flag == 'MULTILINE':
+                        flags |= re.MULTILINE
+                    elif flag == 'DOTALL':
+                        flags |= re.DOTALL
+                
+                # Apply repair
+                if repair_type == 'regex_sub':
+                    content = re.sub(pattern, replacement, content, flags=flags)
+                elif repair_type == 'regex_replace_first':
+                    content = re.sub(pattern, replacement, content, count=1, flags=flags)
+                
+                if content != original_content:
+                    # Safety check: if target is a Python file, validate syntax before writing
+                    if file_path.suffix == '.py':
+                        import ast
+                        try:
+                            ast.parse(content)
+                        except SyntaxError as se:
+                            print(f"      [SKIP] {repair_id} would break Python syntax at line {se.lineno}: {se.msg}")
+                            continue
+                    
+                    file_path.write_text(content, encoding='utf-8')
+                    applied_count += 1
+                    print(f"      [OK] Applied {repair_id} to {file_path.name}")
+            
+            except Exception as e:
+                print(f"      [FAIL] Failed to apply {repair_id} to {file_path.name}: {e}")
+    
+    if applied_count > 0:
+        print(f"    Applied {applied_count} deterministic repair(s) successfully")
 
 
 def _strip_balanced_call(src, call_start):
@@ -454,10 +639,117 @@ def repair_missing_imports(entry_path):
     return False
 
 
+def resolve_all_imports(module_path: Path) -> Tuple[bool, List[str]]:
+    """
+    STEP C: Resolve every relative import to an existing file.
+    Used in pre-flight, feedback, pre-build disk write, and IMPORT NORM.
+    Returns (success: bool, errors: List[str]).
+    If any import cannot be resolved, returns (False, [filename, import_string]).
+    """
+    import re
+    from pathlib import Path
+
+    errors = []
+    module_path = Path(module_path)
+
+    # Patterns for JS/TS imports (relative paths start with . or /)
+    import_patterns = [
+        # import ... from './path' or '../path'
+        r'''import\s+(?:[^'"]*from\s+)?['"](\.[^'"]+)['"]''',
+        # require('./path')
+        r'''require\s*\(\s*['"](\.[^'"]+)['"]\s*\)''',
+        # export ... from './path'
+        r'''export\s+(?:[^'"]*from\s+)?['"](\.[^'"]+)['"]''',
+    ]
+
+    for file_path in module_path.rglob("*"):
+        if not file_path.is_file():
+            continue
+        if file_path.suffix not in (".ts", ".tsx", ".js", ".jsx"):
+            continue
+        if "node_modules" in str(file_path):
+            continue
+
+        try:
+            content = file_path.read_text(encoding="utf-8", errors="replace")
+        except Exception:
+            continue
+
+        for pattern in import_patterns:
+            for match in re.finditer(pattern, content):
+                import_path = match.group(1)
+                # Resolve relative to the file's directory
+                resolved = (file_path.parent / import_path).resolve()
+
+                # Try common extensions
+                candidates = [
+                    resolved,
+                    resolved.with_suffix(".ts"),
+                    resolved.with_suffix(".tsx"),
+                    resolved.with_suffix(".js"),
+                    resolved.with_suffix(".jsx"),
+                    resolved.with_suffix(".d.ts"),
+                    resolved / "index.ts",
+                    resolved / "index.tsx",
+                    resolved / "index.js",
+                    resolved / "index.jsx",
+                ]
+
+                found = any(c.exists() and c.is_file() for c in candidates)
+                if not found:
+                    errors.append(f"{file_path.relative_to(module_path)}: {import_path}")
+
+    return (len(errors) == 0, errors)
+
+
+def get_page_scope(module_name: str) -> Dict[str, List[str]]:
+    """
+    STEP G: Return page-specific file scopes for validation.
+    Rules for a page only run on files belonging to that page.
+    Returns dict mapping page_name -> list of file patterns.
+    """
+    # Normalize module name to lowercase for matching
+    module_lower = module_name.lower()
+
+    # Define page scopes based on module name patterns
+    scopes = {
+        "weather": ["WeatherLayout", "WeatherView", "WeatherPage", "weather"],
+        "ocean": ["OceanLayout", "OceanView", "OceanPage", "ocean", "marine"],
+        "seismic": ["SeismicLayout", "SeismicView", "SeismicPage", "seismic", "volcano"],
+        "skymap": ["SkymapLayout", "SkymapView", "SkymapPage", "skymap", "star", "astronomy"],
+        "space": ["SpaceLayout", "SpaceView", "SpacePage", "space", "spaceweather"],
+        "ailab": ["AilabLayout", "AilabView", "AilabPage", "ailab", "ai"],
+        "hazard": ["HazardLayout", "HazardView", "HazardPage", "hazard"],
+        "global": ["GlobalLayout", "GlobalView", "GlobalPage", "global", "map"],
+    }
+
+    # Determine which pages belong to this module
+    module_pages = {}
+    for page_name, patterns in scopes.items():
+        for pattern in patterns:
+            if pattern.lower() in module_lower:
+                module_pages[page_name] = patterns
+                break
+
+    # If no specific page detected, return empty (validation runs on all files)
+    return module_pages
+
+
+def file_belongs_to_page(filename: str, page_patterns: List[str]) -> bool:
+    """
+    STEP G: Check if a filename belongs to a specific page scope.
+    """
+    filename_lower = filename.lower()
+    for pattern in page_patterns:
+        if pattern.lower() in filename_lower:
+            return True
+    return False
+
+
 def validate_repair_safety(original_src, repaired_src, repair_type="unknown"):
     """Validate that a repair doesn't drop critical content.
     Returns (is_safe: bool, reason: str) - if not safe, repair should be rejected."""
-    
+
     # Check for dropped components (PascalCase JSX tags)
     original_components = set(re.findall(r'<([A-Z][a-zA-Z0-9]*)\b', original_src))
     repaired_components = set(re.findall(r'<([A-Z][a-zA-Z0-9]*)\b', repaired_src))
@@ -491,8 +783,9 @@ def validate_repair_safety(original_src, repaired_src, repair_type="unknown"):
         return False, f"Repair dropped {len(dropped_apis)} API reference(s): {', '.join(list(dropped_apis)[:3])}"
     
     # Check for significant size reduction (repair shouldn't delete large chunks)
-    if len(repaired_src) < len(original_src) * 0.7:
-        return False, f"Repair reduced file size by {100 - int(len(repaired_src)/len(original_src)*100)}% — likely dropped content"
+    # Reject if repair shrinks file by more than 20% (original * 0.8)
+    if len(repaired_src) < len(original_src) * 0.8:
+        return False, f"Repair reduced file size by {100 - int(len(repaired_src)/len(original_src)*100)}% (exceeds 20% threshold) — likely dropped content"
     
     return True, "Repair is safe"
 
@@ -538,11 +831,23 @@ def verify_module_routes(module_path):
         if hasattr(route, "path"):
             routes.append(route.path)
     
-    # Check each *_routes.py file
-    route_files = list(module_path.glob("*_routes.py"))
-    if not route_files:
-        errors.append("No *_routes.py files found")
-        return False, errors
+    # Check for route files - support both architectures:
+    # 1. Legacy: *_routes.py files in module root
+    # 2. Modern: routers/ directory with *.py files
+    routers_dir = module_path / "routers"
+    if routers_dir.exists() and routers_dir.is_dir():
+        # Modern architecture: routers/ directory
+        route_files = list(routers_dir.glob("*.py"))
+        route_files = [f for f in route_files if f.name != "__init__.py"]
+        if not route_files:
+            errors.append("routers/ directory exists but contains no .py files")
+            return False, errors
+    else:
+        # Legacy architecture: *_routes.py in root
+        route_files = list(module_path.glob("*_routes.py"))
+        if not route_files:
+            errors.append("No *_routes.py files found and no routers/ directory")
+            return False, errors
     
     for route_file in route_files:
         # Load the route file
@@ -1132,6 +1437,9 @@ def build_modules(target_module: str = None):
             target_dir.mkdir(parents=True, exist_ok=True)
             module_path = MODULES_DIR / module_folder
 
+            # Apply deterministic repairs before any validation or build steps
+            apply_deterministic_repairs(module_path)
+
             # Copy non-bundle files — exclude .env and source files that don't belong in public static
             _EXCLUDED_SUFFIXES = {".ts", ".tsx", ".py", ".db"}
             _EXCLUDED_NAMES = {".env", ".env.local", ".env.production"}
@@ -1196,6 +1504,23 @@ def build_modules(target_module: str = None):
                 except Exception as _verify_e:
                     print(f"    WARNING: Verification gate skipped for {module_folder}: {_verify_e}")
 
+            # STEP C: IMPORT RESOLUTION (pre-flight)
+            # Resolve every relative import to an existing file before esbuild.
+            # If any import cannot be resolved, fail with the filename and import string.
+            # This same function is used in pre-flight, feedback, pre-build disk write, and IMPORT NORM.
+            _import_ok, _import_errors = resolve_all_imports(module_path)
+            if not _import_ok:
+                print(f"    IMPORT RESOLUTION FAILED for {module_folder}:")
+                for _imp_err in _import_errors[:5]:
+                    print(f"      - {_imp_err}")
+                if len(_import_errors) > 5:
+                    print(f"      ... and {len(_import_errors) - 5} more")
+                print("    Build blocked until all imports are resolved.")
+                failed_modules.append(module_folder)
+                continue
+            else:
+                print(f"    Import resolution passed: all relative imports point to existing files.")
+
             # Bundle entry point
             entry = None
             for candidate in ["index.tsx", "index.ts", "index.js"]:
@@ -1257,6 +1582,18 @@ def build_modules(target_module: str = None):
                             print(_msg)
                     except Exception as _heal_e:
                         print(f"    WARNING: pre-esbuild scrub skipped for {entry.name}: {_heal_e}")
+                
+                # Pre-build validation: catch syntax errors before esbuild
+                validation_errors = validate_tsx_syntax(module_path)
+                if validation_errors:
+                    print(f"    VALIDATION FAILED: {len(validation_errors)} syntax error(s) detected")
+                    for err in validation_errors[:5]:  # Show first 5 errors
+                        print(f"      - {err}")
+                    if len(validation_errors) > 5:
+                        print(f"      ... and {len(validation_errors) - 5} more")
+                    failed_modules.append(module_folder)
+                    continue
+                
                 out_file = target_dir / "index.js"
                 print(f"    Bundling: {entry.name} -> index.js")
                 esbuild_bin = FRONTEND_DIR / "node_modules" / ".bin" / "esbuild.cmd"
@@ -1358,7 +1695,27 @@ def build_modules(target_module: str = None):
                         failed_modules.append(module_folder)
                         continue
                     else:
-                        print(f"    Bundle written: {out_file}")
+                        # STEP E: Bundle rebuild success gate
+                        # "Bundle rebuild succeeded" prints only if exit code == 0 AND index.js
+                        # exists AND is >10 KB. Otherwise print FAILED plus the first esbuild error.
+                        _bundle_ok = False
+                        _bundle_size = 0
+                        if out_file.exists():
+                            try:
+                                _bundle_size = out_file.stat().st_size
+                                _bundle_ok = _bundle_size > 10240  # >10 KB
+                            except Exception:
+                                pass
+
+                        if not _bundle_ok:
+                            _esb_first_error = (result.stderr or "").split("\n")[0][:200] if result.stderr else "index.js missing or too small"
+                            print(f"    FAILED: Bundle rebuild did not succeed — index.js {'missing' if not out_file.exists() else f'too small ({_bundle_size} bytes)'}. First error: {_esb_first_error}")
+                            failed_modules.append(module_folder)
+                            # Still write the bundle so the page loads (shows error, not blank)
+                            write_build_failure_bundle(out_file, module_folder, _esb_first_error)
+                            continue
+
+                        print(f"    Bundle rebuild succeeded: {out_file} ({_bundle_size} bytes)")
                         # Rewrite script src from index.tsx/index.ts -> index.js in the built HTML.
                         # The source index.html always references the TS source file as the entry
                         # point, but the browser must load the compiled index.js bundle.  Without
