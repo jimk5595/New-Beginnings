@@ -8598,12 +8598,23 @@ root.render(<App />);
                     _pcm_issues.append(f"DENSITY_ERROR: Combined app.py is too short ({_pcm_app_len} chars < 2000 minimum) — likely incomplete domain assembly")
                 
                 # Check 7: DATA_ERROR - Combined app.py must have actual route implementations
-                _pcm_route_count = len(re.findall(r'@router\.(get|post|put|delete|patch)', _pcm_app))
-                _pcm_has_placeholder = bool(re.search(r'#\s*(TODO|FIXME|placeholder|implement)', _pcm_app, re.IGNORECASE))
-                if _pcm_route_count == 0:
-                    _pcm_issues.append("DATA_ERROR: Combined app.py has no route implementations — domain routers were not properly merged")
-                elif _pcm_has_placeholder:
-                    _pcm_issues.append("DATA_ERROR: Combined app.py contains TODO/FIXME placeholders — routes need actual implementation")
+                # For split architecture, check route files instead of app.py
+                _is_split_arch = any(k.endswith('_routes.py') or k.startswith('routers/') for k in merged_blob.keys())
+                if _is_split_arch:
+                    # Check all route files for @router decorators
+                    _pcm_route_count = 0
+                    for _route_file in [k for k in merged_blob.keys() if k.endswith('_routes.py') or k.startswith('routers/')]:
+                        _route_content = merged_blob.get(_route_file, "")
+                        _pcm_route_count += len(re.findall(r'@router\.(get|post|put|delete|patch)', _route_content))
+                    if _pcm_route_count == 0:
+                        _pcm_issues.append("DATA_ERROR: No routes found in domain route files — domain routers were not properly generated")
+                else:
+                    _pcm_route_count = len(re.findall(r'@router\.(get|post|put|delete|patch)', _pcm_app))
+                    _pcm_has_placeholder = bool(re.search(r'#\s*(TODO|FIXME|placeholder|implement)', _pcm_app, re.IGNORECASE))
+                    if _pcm_route_count == 0:
+                        _pcm_issues.append("DATA_ERROR: Combined app.py has no route implementations — domain routers were not properly merged")
+                    elif _pcm_has_placeholder:
+                        _pcm_issues.append("DATA_ERROR: Combined app.py contains TODO/FIXME placeholders — routes need actual implementation")
                 
                 # Check 8: RULES_COMPLIANCE - Combined files must follow code standards
                 if re.search(r'except\s*:\s*pass', _pcm_app):
