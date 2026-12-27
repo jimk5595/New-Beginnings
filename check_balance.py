@@ -1,0 +1,7 @@
+content = open('backend/modules/weather_and_planetary_intelligence/index.tsx', 'r', encoding='utf-8').read()
+open_b = content.count('{')
+close_b = content.count('}')
+open_p = content.count('(')
+close_p = content.count(')')
+print(f'Braces: {open_b} open, {close_b} close (diff: {close_b - open_b})')
+print(f'Parens: {open_p} open, {close_p} close (diff: {close_p - open_p})')
