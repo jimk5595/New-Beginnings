@@ -188,7 +188,7 @@ class IntelligenceLayerValidator:
         return {"status": "passed"}
 
 class ManifestConsistencyChecker:
-    """Ensure each module’s manifest matches the actual implementation."""
+    """Ensure each module's manifest matches the actual implementation."""
     def validate(self, module_path: Path) -> Dict[str, Any]:
         module_json_path = module_path / "module.json"
         if not module_json_path.exists():
@@ -305,40 +305,84 @@ class APIKeyLeakageChecker:
         return {"status": "passed"}
 
 class FailureClassificationEngine:
-    """Classify failures (wiring, schema, runtime, etc.)."""
+    """Classify failures using standardized error codes.
+
+    Standardized taxonomy:
+      SYNTAX_ERROR      — malformed code, parse failures, invalid syntax
+      CONTRACT_ERROR    — missing files, broken manifest contracts, missing fields
+      DATA_ERROR        — schema mismatches, type errors, invalid data shapes
+      WIRING_ERROR      — UI-backend wiring gaps, unwired endpoints
+      DEPENDENCY_ERROR  — illegal imports, missing dependencies
+      SECURITY_ERROR    — API key leakage, credential exposure
+      RUNTIME_ERROR     — execution failures, unclassified runtime issues
+      MANDATE_ERROR     — platform mandate violations
+    """
+    STANDARD_CODES = [
+        "SYNTAX_ERROR",
+        "CONTRACT_ERROR",
+        "DATA_ERROR",
+        "WIRING_ERROR",
+        "DEPENDENCY_ERROR",
+        "SECURITY_ERROR",
+        "RUNTIME_ERROR",
+        "MANDATE_ERROR",
+    ]
+
     def classify(self, failures: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         classified = []
         for f in failures:
             error = f.get("error", "").lower()
-            if "missing" in error or "does not exist" in error:
-                f["category"] = "contract_violation"
+            if "syntax" in error or "parse error" in error or "invalid syntax" in error:
+                f["error_code"] = "SYNTAX_ERROR"
+            elif "security" in error or "api key" in error or "leakage" in error or "credential" in error:
+                f["error_code"] = "SECURITY_ERROR"
+            elif "mandate" in error:
+                f["error_code"] = "MANDATE_ERROR"
             elif "wiring" in error or "not wired" in error:
-                f["category"] = "wiring_failure"
-            elif "json" in error or "schema" in error or "field" in error:
-                f["category"] = "schema_error"
-            elif "import" in error:
-                f["category"] = "dependency_error"
+                f["error_code"] = "WIRING_ERROR"
+            elif "json" in error or "schema" in error or "field" in error or "type" in error:
+                f["error_code"] = "DATA_ERROR"
+            elif "import" in error or "dependency" in error or "cross-module" in error:
+                f["error_code"] = "DEPENDENCY_ERROR"
+            elif "missing" in error or "does not exist" in error or "manifest" in error or "contract" in error:
+                f["error_code"] = "CONTRACT_ERROR"
             else:
-                f["category"] = "runtime_error"
+                f["error_code"] = "RUNTIME_ERROR"
+            # Preserve legacy category field mapped from standardized code
+            f["category"] = f["error_code"].lower()
             classified.append(f)
         return classified
 
 class DebugRoutingEngine:
-    """Route issues to the correct builder."""
+    """Route issues to the correct builder on the current team.
+
+    Current team routing map:
+      isaac_moreno   — backend runtime, wiring, dependency issues
+      juniper_ryle   — frontend/UI wiring and rendering issues
+      marcus_hale    — contracts, schemas, data integrity
+      mira_kessler   — security, mandates, syntax, and unclassified issues
+    """
+    TEAM = ["isaac_moreno", "juniper_ryle", "marcus_hale", "mira_kessler"]
+
     def route(self, classified_failures: List[Dict[str, Any]]) -> Dict[str, List[Dict[str, Any]]]:
-        routes = {"jordan_reyes": [], "ava_morgan": [], "marcus_hale": []}
+        routes = {member: [] for member in self.TEAM}
         for f in classified_failures:
-            category = f.get("category")
-            if category == "wiring_failure" or category == "runtime_error":
-                 # Split between backend and frontend
-                 if "service.ts" in f.get("error", "") or "ui.ts" in f.get("error", ""):
-                     routes["ava_morgan"].append(f)
-                 else:
-                     routes["jordan_reyes"].append(f)
-            elif category == "schema_error" or category == "contract_violation":
+            code = f.get("error_code") or f.get("category", "").upper()
+            error_text = f.get("error", "")
+            if code == "WIRING_ERROR" or code == "RUNTIME_ERROR":
+                # Split between backend and frontend
+                if "service.ts" in error_text or "ui.ts" in error_text or ".tsx" in error_text:
+                    routes["juniper_ryle"].append(f)
+                else:
+                    routes["isaac_moreno"].append(f)
+            elif code == "DEPENDENCY_ERROR":
+                routes["isaac_moreno"].append(f)
+            elif code == "DATA_ERROR" or code == "CONTRACT_ERROR":
                 routes["marcus_hale"].append(f)
+            elif code == "SECURITY_ERROR" or code == "MANDATE_ERROR" or code == "SYNTAX_ERROR":
+                routes["mira_kessler"].append(f)
             else:
-                routes["marcus_hale"].append(f)
+                routes["mira_kessler"].append(f)
         return routes
 
 class ActivationSafetyGate:

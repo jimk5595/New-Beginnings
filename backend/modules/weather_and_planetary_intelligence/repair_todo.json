@@ -1,0 +1,14 @@
+{
+  "module": "weather_and_planetary_intelligence",
+  "updated": 1798339732.3697243,
+  "items": [
+    {
+      "category": "render",
+      "file": "index.tsx",
+      "text": "Page renders but has 1 functional issue(s): BUTTONS: 3 button(s) found but NONE have click handlers. All buttons are non-functional. Likely: onClick props missing or not bound.",
+      "id": 1,
+      "status": "failed",
+      "error": "Blocked: (index.tsx, Page renders but has N functional issue(s): BUTTONS: N button(s) found but NONE have click handlers. All buttons are non-functional. Likely: onClick props missing or not bound.) exceeded 3 repair attempts"
+    }
+  ]
+}

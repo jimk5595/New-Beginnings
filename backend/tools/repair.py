@@ -466,6 +466,29 @@ def RUN_SINGLE_ISSUE_PATCH(module_name: str, rel_path: str, issue_text: str, mod
         "- Do NOT fix, refactor, or touch anything other than the one issue described.\n"
         "- Do NOT wrap in markdown code fences. Do NOT add explanations. Output ONLY ===PATCH=== blocks."
     )
+    # Fix #6: Prompt size reduction — slice large files around error location
+    # instead of sending the entire file content to the LLM. Files under 12000
+    # chars are sent in full; larger files are sliced to ±50 lines around the
+    # error line number extracted from issue_text.
+    _file_content_for_prompt = original
+    _content_label = f"FILE CONTENT ({len(original)} chars)"
+    if len(original) > 12000:
+        _line_match = re.search(r'line\s+(\d+)', issue_text, re.IGNORECASE)
+        if not _line_match:
+            _line_match = re.search(r':(\d+):\d+', issue_text)
+        if _line_match:
+            _error_line = int(_line_match.group(1))
+            _lines = original.splitlines()
+            _start = max(0, _error_line - 50)
+            _end = min(len(_lines), _error_line + 50)
+            _sliced = "\n".join(
+                f"{'>>> ' if i + 1 == _error_line else '    '}{i + 1}: {_lines[i]}"
+                for i in range(_start, _end)
+            )
+            _file_content_for_prompt = _sliced
+            _content_label = f"FILE SLICE (lines {_start+1}-{_end} of {len(_lines)}, error at line {_error_line})"
+            narrate("Alex Rivera", f"PROMPT SLIM: Sliced {rel_path} from {len(original)} to {len(_sliced)} chars (±50 lines around error)")
+
     prompt = (
         f"MODULE: {module_name}\n"
         f"FILE: {rel_path}\n\n"
@@ -474,7 +497,7 @@ def RUN_SINGLE_ISSUE_PATCH(module_name: str, rel_path: str, issue_text: str, mod
     if surgical_context:
         prompt += f"ARCHITECTURE CONTRACT CONTEXT:\n{surgical_context}\n\n"
     prompt += (
-        f"FILE CONTENT ({len(original)} chars):\n{original}"
+        f"{_content_label}:\n{_file_content_for_prompt}"
     )
 
     narrate("Alex Rivera", f"Single-issue patch: {rel_path} — {issue_text[:100]}")
@@ -506,7 +529,7 @@ def RUN_SINGLE_ISSUE_PATCH(module_name: str, rel_path: str, issue_text: str, mod
         if surgical_context:
             retry_prompt += f"ARCHITECTURE CONTRACT CONTEXT:\n{surgical_context}\n\n"
         retry_prompt += (
-            f"FILE CONTENT ({len(original)} chars):\n{original}\n\n"
+            f"{_content_label}:\n{_file_content_for_prompt}\n\n"
             f"CRITICAL: You MUST return a valid ===PATCH=== block with FIND and REPLACE sections. "
             f"Do NOT return empty text or explanations. Output ONLY the patch in the exact format shown."
         )

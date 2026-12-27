@@ -1811,11 +1811,45 @@ Generate the repair plan now:"""
         narrate("Dr. Mira Kessler", f"STEP 5/5 (TEST) — Re-running full diagnostics for '{target}' after repair cycle...")
         run_discovery_and_registration()
         diagnostic_after = await self.run_diagnostic(target)
+
+        # Fix #7: Post-repair regression detection — compare before/after issue sets
+        # to catch fix-one-break-three scenarios where a patch resolves one issue
+        # but introduces new ones that weren't present before the repair cycle.
+        def _extract_issue_signatures(diag):
+            sigs = set()
+            for err in diag.get("build_errors", []):
+                sigs.add(("build", _normalize_error_signature(err)))
+            for err in diag.get("python_errors", []):
+                sigs.add(("python", _normalize_error_signature(err)))
+            for err in diag.get("render_errors", []):
+                sigs.add(("render", _normalize_error_signature(err)))
+            for err in diag.get("functional_failures", []):
+                sigs.add(("functional", _normalize_error_signature(err)))
+            for status, paths in (diag.get("api_errors", {}) or {}).items():
+                for p in (paths or []):
+                    sigs.add(("api", f"{status}:{p}"))
+            return sigs
+
+        before_sigs = _extract_issue_signatures(diagnostic_before)
+        after_sigs = _extract_issue_signatures(diagnostic_after)
+        new_issues = after_sigs - before_sigs
+        resolved_issues = before_sigs - after_sigs
+
+        if new_issues:
+            narrate("Dr. Mira Kessler", f"REGRESSION DETECTED: {len(new_issues)} NEW issue(s) introduced by repair cycle (fix-one-break-three):")
+            for cat, sig in list(new_issues)[:5]:
+                narrate("Dr. Mira Kessler", f"  REGRESSION [{cat}]: {sig[:150]}")
+
         narrate(
             "System",
             f"Repair cycle for '{target}' complete: {fixed_count}/{len(working_set)} issue(s) verified fixed. "
+            f"Resolved: {len(resolved_issues)}, Regressions: {len(new_issues)}. "
             f"BEFORE: {diagnostic_before.get('summary')} | AFTER: {diagnostic_after.get('summary')}",
         )
+        # Return False if regressions were introduced — net negative outcome
+        if new_issues and len(new_issues) >= len(resolved_issues):
+            narrate("System", f"Repair cycle NET NEGATIVE for '{target}': {len(new_issues)} regressions >= {len(resolved_issues)} resolved. Marking as failed.")
+            return False
         return diagnostic_after.get("overall_health") == "HEALTHY"
 
     def _pre_process_structural_fixes(self, content: str, filename: str, error_text: str) -> str:

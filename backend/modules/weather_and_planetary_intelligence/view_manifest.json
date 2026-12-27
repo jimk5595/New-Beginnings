@@ -1,0 +1,50 @@
+[
+  {
+    "id": "weather",
+    "name": "Weather",
+    "component": "WeatherView",
+    "file": "./WeatherView"
+  },
+  {
+    "id": "globalrealtimemap",
+    "name": "GlobalRealTimeMap",
+    "component": "GlobalrealtimemapView",
+    "file": "./GlobalrealtimemapView"
+  },
+  {
+    "id": "oceanicintelligence",
+    "name": "OceanicIntelligence",
+    "component": "OceanicintelligenceView",
+    "file": "./OceanicintelligenceView"
+  },
+  {
+    "id": "seismicvolcanic",
+    "name": "SeismicVolcanic",
+    "component": "SeismicvolcanicView",
+    "file": "./SeismicvolcanicView"
+  },
+  {
+    "id": "spaceweather",
+    "name": "SpaceWeather",
+    "component": "SpaceweatherView",
+    "file": "./SpaceweatherView"
+  },
+  {
+    "id": "planetaryexplorerstarmap",
+    "name": "PlanetaryExplorerStarMap",
+    "component": "PlanetaryexplorerstarmapView",
+    "file": "./PlanetaryexplorerstarmapView"
+  },
+  {
+    "id": "hazardcenter",
+    "name": "HazardCenter",
+    "component": "HazardcenterView",
+    "file": "./HazardcenterView"
+  },
+  {
+    "id": "ailabmodelcomparison",
+    "name": "AILabModelComparison",
+    "component": "AilabmodelcomparisonView",
+    "file": "./AilabmodelcomparisonView"
+  }
+]
