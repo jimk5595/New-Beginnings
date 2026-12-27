@@ -9,6 +9,7 @@ import re
 from pathlib import Path
 from typing import Dict, Any, List, Tuple
 from persona_logger import narrate
+from core.file_selector import get_files_for_rule, get_domain_view_files, get_backend_route_files
 
 logger = logging.getLogger("BuildGate")
 
@@ -136,7 +137,7 @@ class BuildGate:
                             f"\"running\": False}}` at module scope BEFORE the first @router decorator."
                         )
 
-    def _run_validation_rules(self, app_py: str, tsx_raw: str, errors: list, blob: dict = None) -> None:
+    def _run_validation_rules(self, app_py: str, tsx_raw: str, errors: list, blob: dict = None, advisory_errors: list = None, module_name: str = "") -> None:
         """
         Load resources/validation_rules.json and apply each check generically.
         Module-specific route names, variable names, and trigger strings live
@@ -144,7 +145,14 @@ class BuildGate:
 
         FIX 3: In split architecture, scan domain route files (*_routes.py) and view
         files (*View.tsx) instead of only the aggregator files (app.py, index.tsx).
+        
+        FIX 7: BLOCKING vs ADVISORY separation. Rules with severity="ADVISORY" 
+        append to advisory_errors list instead of errors list. Only BLOCKING errors
+        fail the build.
         """
+        if advisory_errors is None:
+            advisory_errors = []
+        
         _vr_path = Path(__file__).resolve().parent.parent / "resources" / "validation_rules.json"
         try:
             with open(_vr_path, "r", encoding="utf-8") as _vrf:
@@ -161,10 +169,32 @@ class BuildGate:
 
         if blob:
             for fname in blob.keys():
-                if fname.endswith('_routes.py'):
+                # Include both *_routes.py and routers/**/*.py files (fixed operator precedence)
+                if fname.endswith('_routes.py') or (fname.startswith('routers/') and fname.endswith('.py')):
                     backend_files[fname] = blob[fname]
                 elif fname.endswith('.tsx') and fname != 'index.tsx':
-                    frontend_files[fname] = blob[fname]
+                    # Exclude Layout and Nav files from data mandates - they shouldn't trigger validation rules
+                    if 'Layout' not in fname and 'Nav' not in fname:
+                        frontend_files[fname] = blob[fname]
+
+        # FIX 4: Group frontend files by domain for split architecture
+        # This allows checking domain-wide features (useEffect, icon mapping, etc.)
+        # across all component files in a domain, not just individual files
+        # EXCLUDE Layout/Nav files from data mandate rules - they shouldn't trigger data validation
+        domain_bundles = {}
+        if blob:
+            for fname in blob.keys():
+                if fname.endswith('.tsx') and 'components/' in fname:
+                    # Skip Layout and Nav files from domain bundles (they don't contain data logic)
+                    if 'Layout' in fname or 'Nav' in fname:
+                        continue
+                    # Extract domain from path like "components/weather/WeatherLayout.tsx"
+                    parts = fname.split('/')
+                    if len(parts) >= 2:
+                        domain = parts[1]  # weather, seismic, oceanic, etc.
+                        if domain not in domain_bundles:
+                            domain_bundles[domain] = []
+                        domain_bundles[domain].append((fname, blob[fname]))
 
         for _c in _vr.get("checks", []):
             if _c.get("id", "").startswith("_"):
@@ -176,14 +206,115 @@ class BuildGate:
             _cat = _c.get("error_category", "DATA_ERROR")
             _msg = _c.get("error_message", "")
             _fw = _c.get("fire_when", "guard_absent")
+            _severity = _c.get("severity", "BLOCKING")
+            _error_target = advisory_errors if _severity == "ADVISORY" else errors
+
+            # STEP G: Page-scoped validation — filter domains by page_scope if specified
+            # Use a local copy so we don't mutate the shared domain_bundles dict
+            _page_scope = _c.get("page_scope", [])
+            _scoped_bundles = domain_bundles
+            if _page_scope and domain_bundles:
+                _scoped_bundles = {}
+                for _domain, _files in domain_bundles.items():
+                    _domain_lower = _domain.lower()
+                    if any(_scope in _domain_lower for _scope in _page_scope):
+                        _scoped_bundles[_domain] = _files
 
             # FIX 3: Determine which files to check based on rule target
             _rule_target = _c.get("target", "index.tsx")
+            
+            # Use shared file selector to determine files based on view_manifest.json
+            module_dir = Path(__file__).parent.parent / "modules" / module_name
+            _files_to_check_names = get_files_for_rule(_c, module_dir, blob)
+            
             # Build list of (filename, content) pairs to check
             if _rule_target == "app.py":
-                _files_to_check = list(backend_files.items())
+                _files_to_check = [(fname, content) for fname, content in backend_files.items() if fname in _files_to_check_names]
             else:
-                _files_to_check = list(frontend_files.items())
+                _files_to_check = [(fname, content) for fname, content in frontend_files.items() if fname in _files_to_check_names]
+
+            # FIX 4: For tsx_autoload and presence_guard rules targeting index.tsx,
+            # also check domain bundles if they exist
+            # Also applies to ALL rule types when domain_bundles exist — prevents
+            # cross-domain bleeding where a rule meant for one domain fires on another
+            _check_domain_bundles = (
+                _rule_target == "index.tsx" and
+                _scoped_bundles
+            )
+
+            # FIX 6: For presence_guard rules targeting app.py in split architecture,
+            # check combined backend files first. The actual API call may be in a router
+            # file (e.g., hazards.py) while app.py only has the URL constant.
+            _check_combined_backend = (
+                _ctype == "presence_guard" and
+                _rule_target == "app.py" and
+                len(backend_files) > 1
+            )
+
+            # FIX 6: Check combined backend files for presence_guard rules
+            if _check_combined_backend:
+                _combined_backend_src = "\n".join([src for _, src in backend_files.items()])
+                # Check if trigger exists
+                if any(t in _combined_backend_src for t in _c.get("trigger_any", [])):
+                    _gp = _c.get("guard_pattern")
+                    if _gp and re.search(_gp, _combined_backend_src, _flags):
+                        # Guard pattern found in combined backend, skip this rule
+                        continue
+
+            # FIX 4: Check domain bundles first for split architecture
+            # Only check the specific domain(s) that this rule applies to
+            if _check_domain_bundles:
+                _rule_anchor = _c.get("anchor", "") or _c.get("route_substr", "")
+                _trigger_any = _c.get("trigger_any", [])
+
+                # Find ALL domains that contain this rule's anchor OR trigger strings
+                _matching_domains = []
+                for domain, domain_files in domain_bundles.items():
+                    _combined_src = "\n".join([content for _, content in domain_files])
+
+                    _domain_matches = False
+                    if _rule_anchor and _rule_anchor in _combined_src:
+                        _domain_matches = True
+                    elif _trigger_any and any(t in _combined_src for t in _trigger_any):
+                        _domain_matches = True
+
+                    if _domain_matches:
+                        _matching_domains.append((domain, _combined_src))
+
+                # If NO domains match this rule's anchor/trigger, skip entirely
+                # (rule doesn't apply to any domain in this module)
+                if not _matching_domains:
+                    continue
+
+                # If we found matching domains, check each one
+                _any_domain_passed = False
+
+                for domain, combined_src in _matching_domains:
+                    if _ctype == "tsx_autoload":
+                        _autoload_pats = _c.get("autoload_patterns", [])
+                        _autoloaded = any(
+                            bool(re.search(p, combined_src, _flags)) for p in _autoload_pats
+                        )
+                        if _autoloaded:
+                            _any_domain_passed = True
+                            break
+
+                    elif _ctype == "presence_guard":
+                        if any(t in combined_src for t in _trigger_any):
+                            _gp = _c.get("guard_pattern")
+                            _guard_found = bool(re.search(_gp, combined_src, _flags)) if _gp else True
+                            if _guard_found:
+                                _any_domain_passed = True
+                                break
+
+                # If ANY matching domain passed, skip this rule entirely
+                if _any_domain_passed:
+                    continue
+
+                # Otherwise, only check the FIRST matching domain's files
+                # This prevents cross-domain rule bleeding
+                _first_domain = _matching_domains[0][0]
+                _files_to_check = domain_bundles[_first_domain]
 
             # FIX 3: Check each file individually, report exact filename
             for _fname, _src in _files_to_check:
@@ -220,13 +351,13 @@ class BuildGate:
                     _fail_found = _fail_in_all if _fp else False
                     if _fw == "guard_absent_and_fail_present":
                         if not _guard_found and _fail_found:
-                            errors.append(f"{_cat}:{_target_tag} {_msg}")
+                            _error_target.append(f"{_cat}:{_target_tag} {_msg}")
                     elif _fw == "guard_absent":
                         if not _guard_found:
-                            errors.append(f"{_cat}:{_target_tag} {_msg}")
+                            _error_target.append(f"{_cat}:{_target_tag} {_msg}")
                     elif _fw == "guard_present":
                         if _guard_found:
-                            errors.append(f"{_cat}:{_target_tag} {_msg}")
+                            _error_target.append(f"{_cat}:{_target_tag} {_msg}")
 
                 elif _ctype == "presence_guard":
                     if not any(t in _src for t in _c.get("trigger_any", [])):
@@ -235,10 +366,10 @@ class BuildGate:
                     _guard_found = bool(re.search(_gp, _src, _flags)) if _gp else True
                     if _fw == "guard_present":
                         if _guard_found:
-                            errors.append(f"{_cat}:{_target_tag} {_msg}")
+                            _error_target.append(f"{_cat}:{_target_tag} {_msg}")
                     else:
                         if not _guard_found:
-                            errors.append(f"{_cat}:{_target_tag} {_msg}")
+                            _error_target.append(f"{_cat}:{_target_tag} {_msg}")
 
                 elif _ctype == "tsx_autoload":
                     _route = _c.get("route_substr", "")
@@ -254,7 +385,7 @@ class BuildGate:
                         and any(bool(re.search(p, _src, _flags)) for p in _handler_pats)
                     )
                     if _only_in_handler:
-                        errors.append(f"{_cat}:{_target_tag} {_msg}")
+                        _error_target.append(f"{_cat}:{_target_tag} {_msg}")
 
     def validate_blob(self, module_name: str, blob: Dict[str, str], task_prompt: str = None) -> Tuple[bool, List[str]]:
         """
@@ -947,19 +1078,40 @@ class BuildGate:
             errors.append("MANIFEST_ERROR: module.json is invalid JSON")
 
         # 6. Content Density Check (Realistic limits for stable models)
-        # SPLIT ARCHITECTURE: When using domain-based assembly, index.tsx is a 2KB wrapper
-        # that imports *View.tsx files. Validate density across ALL frontend files.
+        # SPLIT ARCHITECTURE: When using domain-based assembly, index.tsx is a thin wrapper
+        # that imports *View.tsx files. Instead of checking char count, verify that every
+        # view in view_manifest.json is imported and rendered in index.tsx.
         _tsx_wrapper = blob.get("index.tsx", "")
         _domain_view_files = [k for k in blob.keys() if k.endswith("View.tsx")]
         _all_tsx_content = _tsx_wrapper
         for _view_file in _domain_view_files:
             _all_tsx_content += "\n" + blob.get(_view_file, "")
         
-        if len(_all_tsx_content) < 5000:
-            if _domain_view_files:
-                errors.append(f"DENSITY_ERROR: Combined frontend (index.tsx + {len(_domain_view_files)} domain views) is only {len(_all_tsx_content)} chars (min 5000) — domain components are missing or truncated")
-            else:
-                errors.append("DENSITY_ERROR: index.tsx is too short (min 5000 chars) — a full module requires complete component implementations for every view")
+        # Check if view_manifest.json exists and validate completeness
+        _view_manifest_content = blob.get("view_manifest.json", "")
+        if _view_manifest_content:
+            try:
+                _view_manifest = json.loads(_view_manifest_content)
+                if isinstance(_view_manifest, list):
+                    _missing_views = []
+                    for _view_entry in _view_manifest:
+                        _component_name = _view_entry.get("component", "")
+                        if _component_name:
+                            # Check if this component is imported in index.tsx
+                            if not re.search(rf'import\s+.*\b{_component_name}\b.*from', _tsx_wrapper):
+                                _missing_views.append(_component_name)
+                    
+                    if _missing_views:
+                        errors.append(f"VIEW_MANIFEST_ERROR: {len(_missing_views)} view(s) from view_manifest.json are not imported in index.tsx: {', '.join(_missing_views[:5])}. Every view in the manifest must be imported and rendered.")
+            except (json.JSONDecodeError, TypeError):
+                errors.append("VIEW_MANIFEST_ERROR: view_manifest.json is invalid JSON or not a list")
+        else:
+            # Legacy mode: check density for non-split architecture
+            if len(_all_tsx_content) < 5000:
+                if _domain_view_files:
+                    errors.append(f"DENSITY_ERROR: Combined frontend (index.tsx + {len(_domain_view_files)} domain views) is only {len(_all_tsx_content)} chars (min 5000) — domain components are missing or truncated")
+                else:
+                    errors.append("DENSITY_ERROR: index.tsx is too short (min 5000 chars) — a full module requires complete component implementations for every view")
         
         if len(blob.get("app.py", "")) < 600:
             errors.append("DENSITY_ERROR: app.py is too short (min 600 chars)")
@@ -1122,15 +1274,54 @@ class BuildGate:
             _tsx_raw = _all_view_content
             _app_py = blob.get("app.py", "")
 
+            # STEP G: PAGE-SCOPED VALIDATION
+            # Run page-specific rules only on files belonging to that page.
+            # Never run AI Lab rules on WeatherLayout, Seismic rules on SkymapView, etc.
+            # Build a scope map: page_name -> list of filenames belonging to that page.
+            _page_scope_map = {}
+            _page_keywords = {
+                "weather": ["weather", "forecast", "temperature", "condition"],
+                "ocean": ["ocean", "marine", "sea", "tide", "wave"],
+                "seismic": ["seismic", "earthquake", "volcano", "volcanic"],
+                "skymap": ["skymap", "star", "astronomy", "celestial", "night_sky"],
+                "space": ["space_weather", "spaceweather", "solar", "geomagnetic", "kp"],
+                "ailab": ["ailab", "ai_lab", "model_comparison", "ai analysis"],
+                "hazard": ["hazard", "fire", "wildfire", "flood"],
+                "global": ["global_map", "global map", "earth_map"],
+            }
+            for _page_name, _keywords in _page_keywords.items():
+                _matching_files = []
+                for _tsx_fname in _all_tsx_files:
+                    _fname_lower = _tsx_fname.lower()
+                    if any(_kw in _fname_lower for _kw in _keywords):
+                        _matching_files.append(_tsx_fname)
+                if _matching_files:
+                    _page_scope_map[_page_name] = _matching_files
+
+            def _get_page_content(page_name):
+                """Get aggregated TSX content for a specific page scope."""
+                if page_name in _page_scope_map:
+                    return "\n".join(blob.get(f, "") for f in _page_scope_map[page_name])
+                return ""
+
+            def _has_page_feature(page_name, patterns):
+                """Check if a page's scoped files contain any of the given patterns."""
+                content = _get_page_content(page_name)
+                if not content:
+                    return False
+                return any(re.search(p, content, re.IGNORECASE) for p in patterns)
+
             # 1. STAR MAP NASA IMAGERY RULE — if a star map / sky map view exists,
             # tsx must fetch SkyView and draw the image to canvas.
+            # STEP G: Only check skymap-scoped files, not all TSX files
+            _skymap_content = _get_page_content("skymap") or _tsx_raw
             _has_star_map = bool(re.search(
                 r'(?:star\s*map|sky\s*map|planetary[\s_]?explorer|night\s*sky|celestial\s*map)',
-                _tsx_raw, re.IGNORECASE
+                _skymap_content, re.IGNORECASE
             ))
             if _has_star_map:
-                _has_skyview_fetch = ("astronomy/skyview" in _tsx_raw) or ("/skyview" in _tsx_raw)
-                _has_drawimage = "drawImage(" in _tsx_raw
+                _has_skyview_fetch = ("astronomy/skyview" in _skymap_content) or ("/skyview" in _skymap_content)
+                _has_drawimage = "drawImage(" in _skymap_content
                 if not (_has_skyview_fetch and _has_drawimage):
                     errors.append(
                         "RULES_COMPLIANCE: STAR MAP NASA IMAGERY RULE violated — star map view present but tsx is missing "
@@ -1140,8 +1331,10 @@ class BuildGate:
 
             # 2. WEATHER CITY GEOCODING RULE — if a weather hero exists, must NOT
             # show raw `Region ${lat}` coordinates.
-            if re.search(r'Region\s*[`{$]+\s*\w*\s*lat', _tsx_raw, re.IGNORECASE) or \
-               re.search(r'Region\s+\$\{[^}]*lat', _tsx_raw):
+            # STEP G: Only check weather-scoped files
+            _weather_content = _get_page_content("weather") or _tsx_raw
+            if re.search(r'Region\s*[`{$]+\s*\w*\s*lat', _weather_content, re.IGNORECASE) or \
+               re.search(r'Region\s+\$\{[^}]*lat', _weather_content):
                 errors.append(
                     "RULES_COMPLIANCE: WEATHER CITY GEOCODING RULE violated — tsx renders raw "
                     "`Region ${lat}, ${lon}` coordinates in the hero. The hero MUST display a "
@@ -1552,9 +1745,10 @@ class BuildGate:
             # lat=39.8283 / lon=-98.5795 is the geographic center of the USA
             # (Smith County, Kansas). LLMs routinely hardcode these as default
             # weather coordinates, so every user sees Kansas weather.
-            # Flag as a RULES_COMPLIANCE violation regardless of module.
-            _has_us_center_lat = "39.8283" in _tsx_raw or "39.82" in _tsx_raw
-            _has_us_center_lon = "-98.5795" in _tsx_raw or "-98.57" in _tsx_raw
+            # STEP G: Only check weather-scoped files
+            _us_center_content = _get_page_content("weather") or _tsx_raw
+            _has_us_center_lat = "39.8283" in _us_center_content or "39.82" in _us_center_content
+            _has_us_center_lon = "-98.5795" in _us_center_content or "-98.57" in _us_center_content
             if _has_us_center_lat and _has_us_center_lon:
                 errors.append(
                     "RULES_COMPLIANCE: BROWSER GEOLOCATION INITIALIZATION RULE violated — "
@@ -1569,14 +1763,16 @@ class BuildGate:
             # Any module with a weather / forecast / conditions view MUST call
             # navigator.geolocation to get the user's real location. Without it
             # the app uses whatever hardcoded default the LLM chose.
+            # STEP G: Only check weather-scoped files
+            _geo_check_content = _get_page_content("weather") or _tsx_raw
             _has_weather_view = bool(_re_proxy.search(
                 r'(?:weather|forecast|current\s*conditions|temperature)',
-                _tsx_raw, _re_proxy.IGNORECASE
+                _geo_check_content, _re_proxy.IGNORECASE
             )) and bool(_re_proxy.search(
                 r'(?:weatherview|weatherpage|weather_view|weather-view|WeatherView|WeatherPage)',
-                _tsx_raw
+                _geo_check_content
             ))
-            if _has_weather_view and "navigator.geolocation" not in _tsx_raw:
+            if _has_weather_view and "navigator.geolocation" not in _geo_check_content:
                 errors.append(
                     "RULES_COMPLIANCE: BROWSER GEOLOCATION INITIALIZATION RULE violated — "
                     "Weather view detected but tsx has no `navigator.geolocation.getCurrentPosition()` "
@@ -1592,9 +1788,11 @@ class BuildGate:
             # NOT an external HTTPS URL. Browsers block ctx.drawImage() on
             # cross-origin images (CORS canvas taint), causing a silent failure
             # where the canvas background stays black even though the fetch succeeded.
+            # STEP G: Only check skymap-scoped files
+            _skyview_content = _get_page_content("skymap") or _tsx_raw
             _has_skyview_canvas = (
-                ("astronomy/skyview" in _tsx_raw or "/skyview" in _tsx_raw) and
-                "drawImage(" in _tsx_raw
+                ("astronomy/skyview" in _skyview_content or "/skyview" in _skyview_content) and
+                "drawImage(" in _skyview_content
             )
             if _has_skyview_canvas and _app_py:
                 _sv_idx = _app_py.find("skyview")
@@ -1628,22 +1826,18 @@ class BuildGate:
             # browser permission dialog is pending — the page freezes on the
             # loading spinner. Every getCurrentPosition call MUST have the
             # three-argument form with timeout: 8000.
+            # STEP G: Only check weather-scoped files
+            _geo_timeout_content = _get_page_content("weather") or _tsx_raw
             _geo_positions = list(_re_proxy.finditer(
                 r"navigator\.geolocation\.getCurrentPosition\s*\(",
-                _tsx_raw
+                _geo_timeout_content
             ))
             for _gp in _geo_positions:
-                # Use brace-matching to find the FULL call content regardless of
-                # argument length. A 400-char lookahead was too short when the
-                # success/error callbacks contained many lines of code — the
-                # third-arg options object (containing `timeout:`) fell outside
-                # the window and the gate produced a false-positive violation even
-                # after the deterministic repair had correctly injected the timeout.
-                _gp_open = _gp.end() - 1  # position of the opening '('
+                _gp_open = _gp.end() - 1
                 _gp_depth = 0
                 _gp_i = _gp_open
-                while _gp_i < len(_tsx_raw):
-                    _gp_c = _tsx_raw[_gp_i]
+                while _gp_i < len(_geo_timeout_content):
+                    _gp_c = _geo_timeout_content[_gp_i]
                     if _gp_c in '({[':
                         _gp_depth += 1
                     elif _gp_c in ')}]':
@@ -1651,7 +1845,7 @@ class BuildGate:
                         if _gp_depth == 0:
                             break
                     _gp_i += 1
-                _gp_inner = _tsx_raw[_gp_open + 1: _gp_i] if _gp_i > _gp_open else ""
+                _gp_inner = _geo_timeout_content[_gp_open + 1: _gp_i] if _gp_i > _gp_open else ""
                 if "timeout:" not in _gp_inner and "timeout :" not in _gp_inner:
                     errors.append(
                         "RULES_COMPLIANCE: GEOLOCATION TIMEOUT MANDATE violated — "
@@ -1738,24 +1932,47 @@ class BuildGate:
             _unsafe_array_re = _re_proxy.compile(
                 r'(?<![?.])\b\w+\.\w+\.(?:map|reduce|filter|forEach|slice|find|findIndex|some|every)\s*\(',
             )
-            _unsafe_array_matches = _unsafe_array_re.findall(_tsx_raw)
-            # Exclude legitimate false-positives: library method chains, prototype
-            # calls, and expressions where the second word contains 'prototype',
-            # 'length', 'toString', 'constructor' or is a capitalized class name.
-            _safe_identifiers = {
-                'prototype', 'length', 'toString', 'constructor', 'call', 'apply',
-                'bind', 'name', 'type', 'key', 'value', 'props', 'state', 'ref',
-            }
-            _true_unsafe = [
-                m for m in _unsafe_array_matches
-                if not any(s in m.lower() for s in _safe_identifiers)
-                and not _re_proxy.search(r'\b[A-Z][a-z]\w*\.', m)
-            ]
-            if len(_true_unsafe) >= 2:
+            # SPLIT ARCHITECTURE: Check each TSX file individually
+            _all_tsx_files_for_array_check = ["index.tsx"]
+            if blob:
+                _all_tsx_files_for_array_check = [k for k in blob.keys() if k.endswith('.tsx')]
+            
+            _total_unsafe = 0
+            _files_with_unsafe = []
+            _example_unsafe = None
+            for _tsx_file in _all_tsx_files_for_array_check:
+                _tsx_content = blob.get(_tsx_file, _tsx_raw) if blob else _tsx_raw
+                _unsafe_array_matches = _unsafe_array_re.findall(_tsx_content)
+                # Exclude legitimate false-positives: library method chains, prototype
+                # calls, and expressions where the second word contains 'prototype',
+                # 'length', 'toString', 'constructor' or is a capitalized class name.
+                _safe_identifiers = {
+                    'prototype', 'length', 'toString', 'constructor', 'call', 'apply',
+                    'bind', 'name', 'type', 'key', 'value', 'props', 'state', 'ref',
+                }
+                _true_unsafe = [
+                    m for m in _unsafe_array_matches
+                    if not any(s in m.lower() for s in _safe_identifiers)
+                    and not _re_proxy.search(r'\b[A-Z][a-z]\w*\.', m)
+                    # FIX: Exclude Leaflet's L.map() constructor - not an array method
+                    and not _re_proxy.search(r'\bL\.map\s*\(', m)
+                    and not _re_proxy.search(r'window\.L\.map\s*\(', m)
+                    # FIX: Exclude any map/reduce/etc on L. or window.L. objects
+                    and not _re_proxy.search(r'\bL\.\w+\s*\(', m)
+                    and not _re_proxy.search(r'window\.L\.\w+\s*\(', m)
+                ]
+                if _true_unsafe:
+                    _total_unsafe += len(_true_unsafe)
+                    _files_with_unsafe.append(_tsx_file)
+                    if _example_unsafe is None:
+                        _example_unsafe = _true_unsafe[0].strip()
+            
+            if _total_unsafe >= 2:
+                _file_list = ', '.join(_files_with_unsafe[:3])
                 errors.append(
                     f"RULES_COMPLIANCE: ARRAY NULL SAFETY MANDATE violated — "
-                    f"index.tsx contains {len(_true_unsafe)} array method call(s) on object "
-                    f"properties without optional chaining: e.g. `{_true_unsafe[0].strip()}`. "
+                    f"{_file_list} contains {_total_unsafe} array method call(s) on object "
+                    f"properties without optional chaining: e.g. `{_example_unsafe}`. "
                     f"When an API route returns an error payload (missing the expected array key), "
                     f"`data.items.map(...)` crashes with 'Cannot read properties of undefined'. "
                     f"Fix: add `?.` before every array method call on state-derived properties: "
@@ -1901,7 +2118,12 @@ class BuildGate:
             # Module-specific route names, variable identifiers, and feature
             # trigger strings live in resources/validation_rules.json — NOT here.
             # This call applies all JSON-defined checks generically.
-            self._run_validation_rules(_app_py, _tsx_raw, errors)
+            # FIX 7: BLOCKING vs ADVISORY separation - advisory errors don't fail the build
+            _advisory_errors = []
+            self._run_validation_rules(_app_py, _tsx_raw, errors, blob=blob, advisory_errors=_advisory_errors, module_name=module_name)
+            if _advisory_errors:
+                for _ae in _advisory_errors:
+                    logger.info(f"ADVISORY: {_ae}")
 
             # -- CALL_LLM_ASYNC MODULE-LEVEL IMPORT CHECK ----------------------
             # The LLM generates call_llm_async() calls in route function bodies

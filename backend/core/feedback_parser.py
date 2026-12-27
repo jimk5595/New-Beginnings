@@ -69,7 +69,20 @@ class FeedbackParser:
                 return canonical
         
         cleaned = re.sub(r'[^a-z0-9_]', '_', raw_lower)
-        return cleaned if len(cleaned) > 2 else ""
+        if len(cleaned) <= 2:
+            return ""
+        
+        # Reject fake components that are clearly not real module/file names
+        # (e.g., "system_can", "files_and", "anything_just_report_back")
+        _fake_patterns = (
+            r'^(?:system|files?|anything|everything|nothing|something)_(?:can|will|should|and|or|but|is|has|just|only)',
+            r'_(?:and|or|but|can|will|should|just|only|report|back|please)$',
+            r'^(?:just|only|please|can|will|should|would|could)_',
+        )
+        if any(re.search(p, cleaned) for p in _fake_patterns):
+            return ""
+        
+        return cleaned
     
     def has_actionable_feedback(self, items: List[FeedbackItem]) -> bool:
         """Check if feedback contains actionable items."""

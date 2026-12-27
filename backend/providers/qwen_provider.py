@@ -285,15 +285,27 @@ class QwenProvider(BaseProvider):
                             await stream_resp.aclose()
                     _stream_text = "".join(collected)
                     if _stream_finish_reason == "length":
-                        logger.error(
+                        logger.warning(
                             f"Qwen streamed completion TRUNCATED by finish_reason='length' for model "
                             f"'{chosen_model}' — {len(_stream_text)} chars returned, requested "
-                            f"max_tokens={safe_max_tokens}. REJECTING truncated response."
+                            f"max_tokens={safe_max_tokens}. Attempting retry with doubled max_tokens."
                         )
-                        raise RuntimeError(
-                            f"Response truncated at {len(_stream_text)} chars (finish_reason='length'). "
-                            f"Retry with higher max_tokens or smaller scope."
-                        )
+                        # Retry with higher max_tokens (double it, up to hard limit)
+                        if attempt < max_retries - 1 and safe_max_tokens < _HARD_MAX_TOKENS:
+                            payload['max_tokens'] = min(safe_max_tokens * 2, _HARD_MAX_TOKENS)
+                            logger.info(f"Qwen retrying with max_tokens={payload['max_tokens']}")
+                            wait = backoff * (2 ** attempt)
+                            await asyncio.sleep(wait)
+                            continue
+                        else:
+                            logger.error(
+                                f"Qwen streamed completion TRUNCATED and all retries exhausted. "
+                                f"Final max_tokens={safe_max_tokens}, chars={len(_stream_text)}."
+                            )
+                            raise RuntimeError(
+                                f"Response truncated at {len(_stream_text)} chars (finish_reason='length'). "
+                                f"Retry with higher max_tokens or smaller scope."
+                            )
                     else:
                         logger.info(f"Qwen streamed completion finished with finish_reason='{_stream_finish_reason}' ({len(_stream_text)} chars).")
                     return _stream_text

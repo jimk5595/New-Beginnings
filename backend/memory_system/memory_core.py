@@ -320,6 +320,23 @@ class MemoryEngine:
                 )
             return [dict(row) for row in cursor.fetchall()]
 
+    def clear_repair_attempts(self, module_name: str) -> int:
+        """
+        Clears all repair attempt records for a module. Called when a fresh build starts
+        to reset the 3-strike failure memory, allowing the repair loop to execute instead
+        of being blocked by stale failure records from previous builds.
+        Returns the number of records deleted.
+        """
+        with self.get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "DELETE FROM repair_attempts WHERE module_name = %s",
+                (module_name,)
+            )
+            deleted_count = cursor.rowcount
+            conn.commit()
+            return deleted_count
+
     def get_global_fixed_repairs(self, category: str = None, limit: int = 10) -> list:
         """
         Returns the most recent repair_attempts rows with outcome='fixed', across ALL
@@ -339,6 +356,7 @@ class MemoryEngine:
                 cursor.execute(
                     "SELECT * FROM repair_attempts WHERE outcome = 'fixed' AND category = %s "
                     "AND patch_summary IS NOT NULL AND patch_summary != '' "
+                    "AND module_name NOT LIKE '_abtest_%%' "
                     "ORDER BY timestamp DESC LIMIT %s",
                     (category, limit)
                 )
@@ -346,6 +364,7 @@ class MemoryEngine:
                 cursor.execute(
                     "SELECT * FROM repair_attempts WHERE outcome = 'fixed' "
                     "AND patch_summary IS NOT NULL AND patch_summary != '' "
+                    "AND module_name NOT LIKE '_abtest_%%' "
                     "ORDER BY timestamp DESC LIMIT %s",
                     (limit,)
                 )
@@ -365,7 +384,12 @@ class MemoryEngine:
             
             # Note: Table names cannot be parameterized normally, 
             # but since we validate against 'valid_tables', this is safe.
-            query = f"SELECT * FROM {category} ORDER BY timestamp DESC LIMIT %s"
+            # Only filter _abtest_* from tables that have module_name column
+            tables_with_module_name = ['lessons_learned', 'build_success_stories', 'build_registry', 'repair_attempts']
+            if category in tables_with_module_name:
+                query = f"SELECT * FROM {category} WHERE module_name NOT LIKE '_abtest_%%' ORDER BY timestamp DESC LIMIT %s"
+            else:
+                query = f"SELECT * FROM {category} ORDER BY timestamp DESC LIMIT %s"
             cursor.execute(query, (limit,))
             
             return [dict(row) for row in cursor.fetchall()]

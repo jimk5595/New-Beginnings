@@ -86,6 +86,15 @@ class TaskClassifier:
         # 0. CONVERSATIONAL FAST-PATH — only scan the first 300 chars so long build
         #    prompts with embedded words like "explain" don't get misclassified.
         task_head = task_lower[:300]
+        
+        # Diagnostic/analysis signals take priority over conversational
+        diagnostic_signals = [
+            "what's broken", "what is broken", "find bugs", "report bugs",
+            "diagnose", "what are the bugs", "what bugs", "system bugs",
+        ]
+        if any(s in task_head for s in diagnostic_signals):
+            return "system"
+        
         conversational_signals = [
             # Questions & opinions
             "what do you think", "how does it look", "can you explain", "how to",
@@ -102,7 +111,7 @@ class TaskClassifier:
             "is this okay", "is that okay", "is this good", "is that good",
             "does this look", "does that look", "what about", "should i",
             "should we", "can we", "would it be", "would you recommend",
-            "what's wrong", "what went wrong", "why is it", "why isn't",
+            "what went wrong", "why is it", "why isn't",
             "why doesn't", "why won't", "what happened", "what's the issue",
             "review this", "review that", "evaluate", "assess", "check this",
             "look at this", "look at that", "is there a problem", "any issues",
@@ -153,9 +162,39 @@ class TaskClassifier:
             "find the problem", "report back", "tell me why", "investigate", 
             "dont make changes", "do not make changes", "just report", "can you analyze",
             "report on the system", "system report", "check the status",
-            "analyze why", "report only", "just analyze", "only report"
+            "analyze why", "report only", "just analyze", "only report",
+            "self diagnose", "self-diagnose", "diagnose the system", "find bugs",
+            "what's broken", "what is broken", "report bugs", "list the bugs",
+            "show me the bugs", "find the bugs", "identify the bugs",
+            "file and line", "line number", "where is the bug", "what line",
+            "surgical fix", "fix this bug", "fix this specific", "fix only this",
         ]
-        if any(kw in task_lower for kw in analysis_triggers) and not any(kw in task_lower[:100] for kw in ["build a ", "build the ", "create a ", "create the ", "generate a ", "generate the "]):
+        
+        # Discussion about future modules (not build requests)
+        discussion_signals = [
+            "let's discuss", "discuss a", "talk about a", "think about a",
+            "what if we build", "what if we create", "could we build", "could we create",
+            "should we build", "should we create", "planning to build", "planning to create",
+            "future module", "future feature", "future project",
+            "i want to build", "i want to create", "i'm thinking of building",
+            "how would you build", "how would you create", "how should we build",
+            "design a", "design an", "plan a", "plan an",
+        ]
+        
+        # Check for build intent (explicit action words)
+        build_intent = [
+            "build a ", "build the ", "create a ", "create the ",
+            "generate a ", "generate the ", "implement a ", "implement the ",
+            "develop a ", "develop the ", "make a ", "make the ",
+        ]
+        has_build_intent = any(kw in task_lower[:150] for kw in build_intent)
+        has_discussion_intent = any(kw in task_lower[:150] for kw in discussion_signals)
+        
+        # If discussing future modules without explicit build intent → conversational
+        if has_discussion_intent and not has_build_intent:
+            return "conversational"
+        
+        if any(kw in task_lower for kw in analysis_triggers) and not has_build_intent:
             return "system"
 
         # Explicit build success/failure logs

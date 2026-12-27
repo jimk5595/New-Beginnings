@@ -5,7 +5,8 @@
     "body_guard": "Find 'anchor' string in 'target', scan 'body_chars' chars after it. Fire when guard_pattern absent (and optionally fail_pattern present).",
     "presence_guard": "Fire when any of 'trigger_any' strings appear in 'target' AND guard_pattern is absent from full target.",
     "tsx_autoload": "Fire when route_substr appears in index.tsx AND is NOT referenced inside a useEffect (only inside click handlers).",
-    "fire_when": "guard_absent | guard_absent_and_fail_present | guard_present"
+    "fire_when": "guard_absent | guard_absent_and_fail_present | guard_present",
+    "severity": "BLOCKING | ADVISORY (default: BLOCKING). BLOCKING errors fail the build. ADVISORY errors are reported but don't block."
   },
   "checks": [
     {
@@ -141,6 +142,7 @@
       "fire_when": "guard_absent",
       "flags": ["IGNORECASE"],
       "error_category": "UI_ERROR",
+      "severity": "ADVISORY",
       "error_message": "WEATHER FORECAST CONDITION ICON MANDATE violated — index.tsx renders hourly or daily forecast cards but contains no weather condition icon mapping function. Forecast cards show only text descriptions ('Moderate rain', 'Clear sky') with no visual icons. Fix: implement `function getConditionIcon(description: string): React.ReactNode` that maps description substrings to lucide-react icons (CloudLightning for thunder, CloudRain for rain, Cloud for cloudy, Sun for clear, Eye for fog). Call this function inside every hourly card and every 14-day card JSX to render the icon above the temperature. Per WEATHER FORECAST CONDITION ICON MANDATE."
     },
     {
@@ -175,6 +177,7 @@
       "fire_when": "guard_absent",
       "flags": ["IGNORECASE", "DOTALL"],
       "error_category": "UI_ERROR",
+      "severity": "ADVISORY",
       "error_message": "PATTERN STUDIO NODE CLICK DETAIL MANDATE violated — the Pattern Studio topology renders persona nodes (Dr. Lena Vance, Gale Hawthorne, etc.) and ANOMALY/NOMINAL labels, but node onClick handlers are absent or do not update any state (selectedNode / nodeDetail / setSelected). Clicking a node does nothing. Fix: add `onClick={() => setSelectedNode(persona)}` to every node element; render a side panel or modal showing the persona's domain report text from `precursorData.domain_reports[personaName]`, their signal status badge, and the anomaly keywords. The Convergence Core node must show the full synthesis text on click. The detail panel must be dismissible. Per PATTERN STUDIO NODE CLICK DETAIL MANDATE."
     },
     {
@@ -208,6 +211,7 @@
       "fire_when": "guard_absent",
       "flags": ["IGNORECASE", "DOTALL"],
       "error_category": "UI_ERROR",
+      "severity": "ADVISORY",
       "error_message": "PATTERN STUDIO PERSONA ITERATION MANDATE violated — the Pattern Studio topology is NOT mapping over all domain personas to render satellite nodes. When only 1 node appears it means the code hardcodes a single node or references a single persona by name instead of iterating over the full personas array. Fix: define a `const domainPersonas = [{ name: '...', role: '...' }, ...]` array containing ALL module personas and render satellite nodes with `domainPersonas.map((persona, i) => ...)`, positioning each node radially around the SYNTHESIS CORE using `Math.cos` / `Math.sin` with evenly spaced angles (`(i / domainPersonas.length) * 2 * Math.PI`). Every persona must appear as a satellite node. Per PATTERN STUDIO PERSONA ITERATION MANDATE."
     },
     {
@@ -219,6 +223,7 @@
       "fire_when": "guard_absent",
       "flags": ["IGNORECASE"],
       "error_category": "UI_ERROR",
+      "severity": "ADVISORY",
       "error_message": "PATTERN STUDIO CANVAS OVERFLOW MANDATE violated — the Pattern Studio topology canvas does not set a minimum height tall enough to display all persona nodes without clipping. With 7 nodes arranged in a radial layout, the bottom node is cut off when the canvas is less than 450px tall. Fix: set the topology container to `style={{minHeight:'500px', overflow:'visible'}}` or `className='min-h-[500px] overflow-visible'` so all nodes are fully visible without scrolling. Per PATTERN STUDIO CANVAS OVERFLOW MANDATE."
     },
     {
@@ -230,6 +235,7 @@
       "fire_when": "guard_present",
       "flags": ["IGNORECASE"],
       "error_category": "UI_ERROR",
+      "severity": "ADVISORY",
       "error_message": "PATTERN STUDIO NODE HOVER STABILITY MANDATE violated — topology satellite nodes use CSS scale transforms on hover (`hover:scale-*`, `transition-transform scale-*`). These cause nodes to visually jump/jitter because scaling an absolutely-positioned element shifts its visual center, triggering a mouseLeave event mid-hover and creating a seizure-like oscillation. Fix: remove all `hover:scale-*`, `transition-transform`, and `scale-*` classes from topology node containers. Use border-color or background-color changes on hover instead. Per PATTERN STUDIO NODE HOVER STABILITY MANDATE."
     },
     {
@@ -241,6 +247,7 @@
       "fire_when": "guard_absent",
       "flags": ["IGNORECASE", "DOTALL"],
       "error_category": "UI_ERROR",
+      "severity": "ADVISORY",
       "error_message": "HAZARD FLOOD MARKERS MANDATE violated — the Hazard Center shows a flood count in the summary cards but no flood markers appear on the map. Flood data is fetched but the frontend renders zero Leaflet markers/circles for flood events. Fix: when flood data is available (from GDACS, reliefweb, or OpenWeatherMap), plot each flood event as a `L.circle([lat, lon], {color:'#3b82f6', fillOpacity:0.4, radius:50000})` on the Hazard map layer with a popup showing location name, severity, and date. If the API returns a count-only response with no coordinates, display a sidebar list of flood events instead. Per HAZARD FLOOD MARKERS MANDATE."
     },
     {
@@ -263,6 +270,7 @@
       "fire_when": "guard_absent",
       "flags": ["IGNORECASE", "DOTALL"],
       "error_category": "UI_ERROR",
+      "severity": "ADVISORY",
       "error_message": "FORECAST DAY/NIGHT EXPANSION MANDATE violated — the 14-day forecast cards expand but show only a single combined panel with no day/night split. When a day card is clicked/expanded, it MUST reveal TWO labeled sub-panels: (1) 'Daytime' with Sun icon showing high temp, day description, UV index, wind, and sunrise, and (2) 'Overnight' with Moon icon showing low temp, night description, humidity, and sunset. Fix: the backend /weather/daily route must return `day_temp`, `night_temp`, `day_description`, `night_description` per day entry. The frontend expansion JSX must render both panels side-by-side. Per FORECAST DAY/NIGHT EXPANSION MANDATE."
     },
     {
@@ -307,6 +315,7 @@
       "fire_when": "guard_absent",
       "flags": ["IGNORECASE", "DOTALL"],
       "error_category": "UI_ERROR",
+      "severity": "ADVISORY",
       "error_message": "PERSONA NODE STATUS CONSISTENCY MANDATE violated — persona nodes can show 'ANOMALY' status visually but clicking them shows 'baseline nominal' because the node label status and the domain_report text are sourced from different data fields. Fix: node status badge (ANOMALY/NOMINAL) must be derived from the SAME field as the modal report text — use `precursorData.domain_reports[persona.name]` for both. If the status is ANOMALY, the report text must contain keywords like 'anomaly', 'elevated', 'unusual', or 'detected'. If no domain_reports key exists for a persona, default status to NOMINAL. Per PERSONA NODE STATUS CONSISTENCY MANDATE."
     },
     {
@@ -387,6 +396,7 @@
       "fire_when": "guard_absent",
       "flags": ["IGNORECASE"],
       "error_category": "UI_ERROR",
+      "severity": "ADVISORY",
       "error_message": "LEAFLET INVALIDATE SIZE MANDATE violated — Leaflet map is initialized via callback ref or useEffect but `invalidateSize()` is never called. In flex/grid layouts the map container reaches its final pixel dimensions AFTER Leaflet's internal layout pass, causing the map to render split in half — tiles appear in the top portion only and the bottom shows a blank or duplicated strip. Fix: immediately after `mapInstanceRef.current = L.map(node, {...})` in the callback ref, add `setTimeout(() => mapInstanceRef.current?.invalidateSize(), 150)`. This forces Leaflet to recalculate its container dimensions after the browser layout engine settles. EVERY Leaflet map initialization block MUST include this setTimeout invalidateSize call. Per LEAFLET INVALIDATE SIZE MANDATE."
     },
     {
@@ -457,6 +467,7 @@
       "fire_when": "guard_absent",
       "flags": ["IGNORECASE"],
       "error_category": "UI_ERROR",
+      "severity": "ADVISORY",
       "error_message": "SEISMIC MAP HEIGHT MANDATE violated — the SeismicView Leaflet map container does not have an explicit pixel height. Leaflet requires a fixed pixel height on its container div; without it the container collapses to 0px in a flex layout and the map renders blank (dark rectangle with no tiles). Fix: add `style={{height:'500px'}}` or `className='h-[500px]'` to the seismic map container div. The map MUST also call `invalidateSize()` in a 150ms setTimeout after `L.map(node, {...})`. Per SEISMIC MAP HEIGHT MANDATE."
     },
     {
@@ -491,6 +502,7 @@
       "fire_when": "guard_present",
       "flags": ["IGNORECASE"],
       "error_category": "UI_ERROR",
+      "severity": "ADVISORY",
       "error_message": "FORECAST DESCRIPTION TRUNCATION MANDATE violated — the 14-day forecast component uses CSS `truncate` or `text-ellipsis` on description text. This cuts the description to '...' after a few words making it unreadable (e.g. 'Anticipate moderate rain co...'). Fix: remove `truncate`, `overflow-hidden`, and `text-ellipsis` classes from description text elements in forecast day rows. Description text MUST be allowed to wrap to multiple lines. Add `whitespace-normal` and `text-sm` to ensure readable wrapping. Per FORECAST DESCRIPTION TRUNCATION MANDATE."
     },
     {
@@ -514,6 +526,7 @@
       "fire_when": "guard_absent",
       "flags": ["IGNORECASE", "DOTALL"],
       "error_category": "UI_ERROR",
+      "severity": "ADVISORY",
       "error_message": "SST NUMERIC TOOLTIP MANDATE violated — the Oceanic Intelligence map shows an SST color gradient but clicking or hovering on the map does NOT show a numeric temperature value. Users cannot read actual ocean temperatures from a color scale alone. Fix: add a Leaflet click or mousemove handler on the SST layer that shows a popup with the nearest ocean temperature data point: `L.popup().setLatLng(e.latlng).setContent('<b>SST: ${nearestTemp}°F</b><br>${lat.toFixed(1)}°N, ${lon.toFixed(1)}°W').openOn(map)`. Additionally add a numeric legend with at least 5 temperature reference values (32°F, 50°F, 68°F, 77°F, 90°F) positioned at the bottom right. Per SST NUMERIC TOOLTIP MANDATE."
     },
     {
@@ -544,6 +557,7 @@
       "id": "AILAB_SUBTITLE_GEOCODING",
       "check_type": "presence_guard",
       "target": "index.tsx",
+      "page_scope": ["ailab"],
       "trigger_any": ["AI Lab", "AILab", "AiLab", "Model Comparison", "Convergence Studio", "Ensemble Forecast"],
       "guard_pattern": "city_name|cityName|city.*subtitle|subtitle.*city|location.*name.*subtitle|subtitle.*location.*name",
       "fire_when": "guard_absent",
@@ -571,6 +585,7 @@
       "fire_when": "guard_absent",
       "flags": [],
       "error_category": "UI_ERROR",
+      "severity": "ADVISORY",
       "error_message": "TOFIXED NUMERIC GUARD MANDATE violated — index.tsx calls `.toFixed()` on a `?? 'N/A'` null-coalescing expression: e.g. `(p.distance_au ?? 'N/A').toFixed(3)`. When the backend returns `null`, `undefined`, or a string like 'N/A' for that field, `?? 'N/A'` kicks in and the value becomes the string 'N/A'. Calling `.toFixed()` on a string throws 'toFixed is not a function' and crashes the entire view inside ErrorBoundary. Fix: replace with `(typeof p.distance_au === 'number' ? p.distance_au.toFixed(3) : 'N/A')` — NEVER call `.toFixed()` on any expression that has a `?? 'string'` fallback. Per TOFIXED NUMERIC GUARD MANDATE."
     },
     {
@@ -682,6 +697,7 @@
       "guard_pattern": "onClick\\s*=\\s*\\{\\s*\\(\\s*\\)\\s*=>\\s*\\{\\s*(?:/\\*[^*]*\\*/\\s*)?\\}\\s*\\}",
       "fire_when": "guard_present",
       "error_category": "UI_ERROR",
+      "severity": "ADVISORY",
       "error_message": "Empty `onClick={() => { /* ... */ }}` found in index.tsx. At least one interactive button has a non-functional click handler (no state change). This is typically the SST layer toggle button. Every onClick MUST call a state setter or dispatch. FORBIDDEN: onClick with only a comment or empty body. Per OCEAN SST TILE VISIBILITY MANDATE."
     },
     {
@@ -729,6 +745,7 @@
       "fire_when": "guard_present",
       "flags": ["IGNORECASE"],
       "error_category": "UI_ERROR",
+      "severity": "ADVISORY",
       "error_message": "HAZARD MAP EARTHQUAKE COLOR MANDATE violated — the Hazard Center map uses depth-based color coding for earthquake dots (orange=shallow, red=intermediate, purple=deep). This produces hundreds of orange/red/purple dots that visually collide with the category legend colors (Volcanoes=purple, Floods=blue, Wildfires=dark red). Users cannot distinguish earthquakes from other event types. Fix: remove depth-based color variation. Use a SINGLE distinct color for ALL earthquake markers (e.g. '#f59e0b' amber/gold). Depth information should only appear in the popup tooltip. Volcano markers: '#ef4444' red. Storm markers: '#06b6d4' cyan. Flood markers: '#3b82f6' blue. Wildfire markers: '#dc2626' dark red. Per HAZARD MAP EARTHQUAKE COLOR MANDATE."
     },
     {

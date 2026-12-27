@@ -87,6 +87,28 @@
       "narrate_template": "RULES REPAIR (deterministic): Replaced {count} VIIRS_SNPP_NRT country-specific code(s) with `world` (fallback pattern) — all global wildfires now visible."
     },
     {
+      "id": "FIRMS_WORLD_URL_AREA_FALLBACK",
+      "error_signature": "FIRMS URL MANDATE",
+      "target_file": "app.py",
+      "type": "regex_sub",
+      "pattern": "(firms\\.modaps\\.eosdis\\.nasa\\.gov/api/area/)(?!world\\b)([A-Za-z][A-Za-z0-9_]*|\\{[^/}]+\\})",
+      "replacement": "\\1world",
+      "flags": ["IGNORECASE"],
+      "narrate_persona": "Isaac Moreno",
+      "narrate_template": "RULES REPAIR (deterministic): Replaced {count} FIRMS area-specific code(s) with `world` (area endpoint) — all global wildfires now visible."
+    },
+    {
+      "id": "FIRMS_WORLD_URL_GENERIC_FALLBACK",
+      "error_signature": "FIRMS URL MANDATE",
+      "target_file": "app.py",
+      "type": "regex_sub",
+      "pattern": "(firms\\.modaps\\.eosdis\\.nasa\\.gov/api/[^/]+/)(?!world\\b)([A-Za-z][A-Za-z0-9_]*|\\{[^/}]+\\})(?=/)",
+      "replacement": "\\1world",
+      "flags": ["IGNORECASE"],
+      "narrate_persona": "Isaac Moreno",
+      "narrate_template": "RULES REPAIR (deterministic): Replaced {count} FIRMS generic endpoint code(s) with `world` — all global wildfires now visible."
+    },
+    {
       "id": "NULLISH_COALESCING_OR_PRECEDENCE",
       "error_signature": "NULLISH COALESCING OR PRECEDENCE",
       "target_file": "index.tsx",
@@ -133,7 +155,7 @@
       "error_signature": "LUCIDE-REACT NATIVE CONSTRUCTOR SHADOW MANDATE",
       "target_file": "index.tsx",
       "type": "regex_sub",
-      "pattern": "<(Map|Set|Symbol|Event|URL|Promise|Date|Array|Image|Text|Screen|Selection|History|Location|Document|Window|Worker|Request|Response|Headers|FormData|Blob|File)(\\s|/)",
+      "pattern": "<(Map|Set|Symbol|Event|URL|Promise|Date|Array|Image|Text|Screen|Selection|History|Location|Document|Window|Worker|Request|Response|Headers|FormData|Blob|File|Navigation)(\\s|/)",
       "replacement": "<span\\2",
       "narrate_persona": "Juniper Ryle",
       "narrate_template": "RULES REPAIR (deterministic): Replaced {count} native-builtin JSX opening tag(s) with <span> — avoids creating undefined XIcon aliases that esbuild rejects."
@@ -415,7 +437,7 @@
       "error_signature": "SEISMIC USGS LIVE DATA MANDATE",
       "target_file": "app.py",
       "type": "regex_sub",
-      "pattern": "(f?['\"]https?://earthquake\\.usgs\\.gov/fdsnws/event/1/query\\?[^'\"\\n]*?)(['\"])",
+      "pattern": "(f?['\"]https?://earthquake\\.usgs\\.gov/fdsnws/event/1/query\\?(?!.*minmagnitude)[^'\"\\{\\n]*?)(['\"\\{])",
       "replacement": "\\1&minmagnitude=2.5&orderby=time&limit=500\\2",
       "flags": ["IGNORECASE"],
       "narrate_persona": "Isaac Moreno",
@@ -426,7 +448,7 @@
       "error_signature": "SEISMIC USGS LIVE DATA MANDATE",
       "target_file": "app.py",
       "type": "regex_sub",
-      "pattern": "(f?['\"]https?://earthquake\\.usgs\\.gov/fdsnws/event/1/query)(['\"])",
+      "pattern": "(f?['\"]https?://earthquake\\.usgs\\.gov/fdsnws/event/1/query)(['\"\\{])",
       "replacement": "\\1?format=geojson&minmagnitude=2.5&orderby=time&limit=500\\2",
       "flags": ["IGNORECASE"],
       "narrate_persona": "Isaac Moreno",
@@ -1717,6 +1739,140 @@
       "injection": "useEffect(() => { fetch('/api/{module_name}/seismic/precursor/analysis').then(r => r.ok ? r.json() : null).then(d => { if (d && typeof setPrecursorData === 'function') setPrecursorData(d); else if (d && typeof setPrecursor === 'function') setPrecursor(d); }).catch(() => {}); }, []);",
       "narrate_persona": "Juniper Ryle",
       "narrate_template": "RULES REPAIR (deterministic): Injected precursor/analysis auto-load useEffect into {count} seismic View component(s) — SEISMIC PRECURSOR AUTO-LOAD MANDATE satisfied."
+    },
+    {
+      "id": "SPACE_WEATHER_SUNSPOT_INJECT",
+      "error_signature": "SPACE WEATHER SUNSPOT MANDATE",
+      "target_file": "app.py",
+      "type": "regex_replace_first",
+      "pattern": "(@router\\.(?:get|post)\\([^)]*space[^)]*\\)[\\s\\S]{0,5000}?\\n)([ \\t]*)(return\\s+\\{)",
+      "replacement": "\\1\\2# SPACE WEATHER SUNSPOT MANDATE: Fetch sunspot number from NOAA SWPC\\n\\2_sunspot_data = []\\n\\2try:\\n\\2    _ss_r = httpx.get(\"https://services.swpc.noaa.gov/json/sunspot_number_daily.json\", timeout=10)\\n\\2    if _ss_r.status_code == 200:\\n\\2        _sunspot_data = _ss_r.json()\\n\\2except Exception:\\n\\2    pass\\n\\2sunspot_number = _sunspot_data[-1].get('ssn') if _sunspot_data else None\\n\\2\\3",
+      "guard_pattern": "sunspot_number\\s*=",
+      "flags": ["DOTALL"],
+      "narrate_persona": "Isaac Moreno",
+      "narrate_template": "RULES REPAIR (deterministic): Injected sunspot number fetch from NOAA SWPC — sunspot_number now populated from services.swpc.noaa.gov. SPACE WEATHER SUNSPOT MANDATE satisfied."
+    },
+    {
+      "id": "SPACE_WEATHER_KP_FORECAST_INJECT",
+      "error_signature": "SPACE WEATHER KP FORECAST MANDATE",
+      "target_file": "app.py",
+      "type": "regex_replace_first",
+      "pattern": "(@router\\.(?:get|post)\\([^)]*space[^)]*\\)[\\s\\S]{0,5000}?\\n)([ \\t]*)(return\\s+\\{)",
+      "replacement": "\\1\\2# SPACE WEATHER KP FORECAST MANDATE: Fetch Kp forecast from NOAA SWPC\\n\\2_kp_forecast = []\\n\\2try:\\n\\2    _kp_r = httpx.get(\"https://services.swpc.noaa.gov/products/noaa-geomagnetic-forecast.json\", timeout=10)\\n\\2    if _kp_r.status_code == 200:\\n\\2        _kp_rows = _kp_r.json()\\n\\2        if isinstance(_kp_rows, list) and len(_kp_rows) > 0 and isinstance(_kp_rows[0], list):\\n\\2            _kp_forecast = [{\"time\": row[0], \"kp\": float(row[1])} for row in _kp_rows if len(row) > 1 and row[1] is not None]\\n\\2except Exception:\\n\\2    pass\\n\\2\\3",
+      "guard_pattern": "_kp_forecast\\s*=",
+      "flags": ["DOTALL"],
+      "narrate_persona": "Isaac Moreno",
+      "narrate_template": "RULES REPAIR (deterministic): Injected Kp forecast fetch from NOAA SWPC — kp_forecast array now populated for Impact Timeline. SPACE WEATHER KP FORECAST MANDATE satisfied."
+    },
+    {
+      "id": "VOLCANO_ALERT_LEVEL_PARSE",
+      "error_signature": "VOLCANO FEED ALERT MANDATE",
+      "target_file": "app.py",
+      "type": "regex_sub",
+      "pattern": "(?m)^([ \\t]*)for\\s+(\\w+)\\s+in\\s+(\\w+):\\s*\\n(?!.*alert_level)",
+      "replacement": "\\1for \\2 in \\3:\\n\\1    \\2['alert_level'] = \\2.get('alert_level', 'normal').lower()\\n\\1    \\2['is_active'] = \\2.get('alert_level', 'normal').lower() in ('advisory', 'watch', 'warning') or \\2.get('color_code', 'GREEN').upper() in ('YELLOW', 'ORANGE', 'RED')\\n",
+      "guard_pattern": "\\['alert_level'\\]\\s*=",
+      "flags": ["MULTILINE"],
+      "narrate_persona": "Isaac Moreno",
+      "narrate_template": "RULES REPAIR (deterministic): Added alert_level parsing and is_active flag to {count} volcano data loop(s) — VOLCANO FEED ALERT MANDATE satisfied."
+    },
+    {
+      "id": "ABSOLUTE_TO_RELATIVE_IMPORT",
+      "error_signature": "Could not resolve",
+      "target_file": "*.tsx",
+      "type": "regex_sub",
+      "pattern": "(from\\s+['\"])components/",
+      "replacement": "\\1./components/",
+      "narrate_persona": "Juniper Ryle",
+      "narrate_template": "RULES REPAIR (deterministic): Converted {count} absolute component import(s) to relative imports — esbuild can now resolve local modules."
+    },
+    {
+      "id": "FETCH_CALL_MISSING_URL",
+      "error_signature": "Expected \";\" but found \":\"",
+      "target_file": "*.tsx",
+      "type": "regex_sub",
+      "pattern": "(try\\s*\\{\\s*)method:\\s*'POST'",
+      "replacement": "\\1const res = await fetch('/api/ai/quick-analysis', {\n        method: 'POST'",
+      "flags": ["MULTILINE"],
+      "narrate_persona": "Juniper Ryle",
+      "narrate_template": "RULES REPAIR (deterministic): Fixed {count} malformed fetch call(s) — added missing fetch URL and opening brace."
+    },
+    {
+      "id": "FETCH_CALL_MISSING_URL_GENERIC",
+      "error_signature": "Expected \";\" but found \":\"",
+      "target_file": "*.tsx",
+      "type": "regex_sub",
+      "pattern": "(const \\w+ = [^;]+;\\s*)method:\\s*'POST'",
+      "replacement": "\\1const res = await fetch('/api/ai/quick-analysis', {\n        method: 'POST'",
+      "flags": ["MULTILINE", "DOTALL"],
+      "narrate_persona": "Juniper Ryle",
+      "narrate_template": "RULES REPAIR (deterministic): Fixed {count} malformed fetch call(s) — added missing fetch URL and opening brace."
+    },
+    {
+      "id": "LEAFLET_CIRCLEMARKER_MISSING_DECLARATION",
+      "error_signature": "Expected \";\" but found \":\"",
+      "target_file": "*.tsx",
+      "type": "regex_sub",
+      "pattern": "(if \\(typeof [a-z]+\\.lat !== 'number'[^\\)]+\\) return;\\s*)radius:",
+      "replacement": "\\1const marker = L.circleMarker([fire.lat, fire.lon], {\n          radius:",
+      "flags": ["MULTILINE"],
+      "narrate_persona": "Juniper Ryle",
+      "narrate_template": "RULES REPAIR (deterministic): Fixed {count} Leaflet circleMarker declaration(s) — added missing marker variable initialization."
+    },
+    {
+      "id": "LEAFLET_CIRCLEMARKER_MISSING_DECLARATION_V2",
+      "error_signature": "Expected \";\" but found \":\"",
+      "target_file": "*.tsx",
+      "type": "regex_sub",
+      "pattern": "(const (?:size|radius) = Math\\.[^;]+;\\s*)radius:",
+      "replacement": "\\1const marker = L.circleMarker([lat, lon], {\n          radius:",
+      "flags": ["MULTILINE"],
+      "narrate_persona": "Juniper Ryle",
+      "narrate_template": "RULES REPAIR (deterministic): Fixed {count} Leaflet circleMarker declaration(s) — added missing marker variable initialization after size calculation."
+    },
+    {
+      "id": "FETCH_CALL_MISSING_URL_AFTER_PROMPT",
+      "error_signature": "Expected \";\" but found \":\"",
+      "target_file": "*.tsx",
+      "type": "regex_sub",
+      "pattern": "(const prompt = `[^`]+`;\\s*)method:\\s*'POST'",
+      "replacement": "\\1const res = await fetch('/api/ai/quick-analysis', {\n        method: 'POST'",
+      "flags": ["MULTILINE", "DOTALL"],
+      "narrate_persona": "Juniper Ryle",
+      "narrate_template": "RULES REPAIR (deterministic): Fixed {count} malformed fetch call(s) after prompt variable — added missing fetch URL and opening brace."
+    },
+    {
+      "id": "FETCH_RESULT_JSON_PARSING",
+      "error_signature": "Expected \";\" but found",
+      "target_file": "*.tsx",
+      "type": "regex_sub",
+      "pattern": "(if \\(res\\.ok\\) \\{\\s*)set\\w+\\(typeof data\\.",
+      "replacement": "\\1const data = await res.json();\n        set",
+      "flags": ["MULTILINE"],
+      "narrate_persona": "Juniper Ryle",
+      "narrate_template": "RULES REPAIR (deterministic): Fixed {count} missing JSON parsing — added 'const data = await res.json()' before data access."
+    },
+    {
+      "id": "STRIP_MARKDOWN_CODE_FENCES",
+      "error_signature": "No matching export",
+      "target_file": "*.tsx",
+      "type": "regex_sub",
+      "pattern": "^```(?:typescript|tsx|jsx|ts|js)?\\s*$\\n?",
+      "replacement": "",
+      "flags": ["MULTILINE"],
+      "narrate_persona": "Juniper Ryle",
+      "narrate_template": "RULES REPAIR (deterministic): Stripped {count} markdown code fence(s) from TSX file(s) — these were preventing esbuild from parsing exports."
+    },
+    {
+      "id": "TSX_AUTOLOAD_INJECT_USEEFFECT",
+      "error_signature": "AUTO-LOAD MANDATE",
+      "target_file": "*.tsx",
+      "type": "regex_replace_first",
+      "pattern": "(const\\s+\\w+View[^{]*\\{[^}]*?)(const\\s+fetch\\w+\\s*=\\s*async\\s*\\(\\)\\s*=>\\s*\\{[^}]*?fetch\\(['\"]([^'\"]+)['\"])",
+      "replacement": "\\1\\2\\n  useEffect(() => { fetch(); }, []);",
+      "flags": ["DOTALL", "MULTILINE"],
+      "narrate_persona": "Juniper Ryle",
+      "narrate_template": "RULES REPAIR (deterministic): Injected {count} useEffect mount hook(s) to auto-fetch route on component load — satisfies AUTO-LOAD MANDATE."
     }
   ]
 }

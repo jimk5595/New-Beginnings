@@ -442,10 +442,13 @@ def RUN_SINGLE_ISSUE_PATCH(module_name: str, rel_path: str, issue_text: str, mod
 
     from core.llm_client import call_llm
     from core.config import Config as _RepairConfig
+    from llm_router import _strip_api_keys_from_text
 
     _rcfg = _RepairConfig()
     _repair_model = _rcfg.MODEL_QWEN_PLUS
     _repair_blocked = []
+
+    original = _strip_api_keys_from_text(original)
 
     system_instruction = (
         "You are Alex Rivera, a specialist debugger fixing ONE specific issue in a file. "
@@ -490,6 +493,44 @@ def RUN_SINGLE_ISSUE_PATCH(module_name: str, rel_path: str, issue_text: str, mod
     if patch_text.startswith("```"):
         patch_text = re.sub(r'^```(?:[\w]*)?\n?', '', patch_text)
         patch_text = re.sub(r'\n?```$', '', patch_text).strip()
+
+    # CRITICAL: Reject empty or trivially short responses
+    if not patch_text or len(patch_text) < 20:
+        narrate("Alex Rivera", f"REPAIR RETRY: LLM returned empty or trivially short response ({len(patch_text)} chars) for {rel_path}. Retrying with focused prompt...")
+        # Retry once with a more explicit prompt
+        retry_prompt = (
+            f"MODULE: {module_name}\n"
+            f"FILE: {rel_path}\n\n"
+            f"THE ONE ISSUE TO FIX:\n{issue_text}\n\n"
+        )
+        if surgical_context:
+            retry_prompt += f"ARCHITECTURE CONTRACT CONTEXT:\n{surgical_context}\n\n"
+        retry_prompt += (
+            f"FILE CONTENT ({len(original)} chars):\n{original}\n\n"
+            f"CRITICAL: You MUST return a valid ===PATCH=== block with FIND and REPLACE sections. "
+            f"Do NOT return empty text or explanations. Output ONLY the patch in the exact format shown."
+        )
+        try:
+            retry_result = call_llm(
+                model_name=_repair_model,
+                prompt=retry_prompt,
+                system_instruction=system_instruction,
+                persona_name="Alex Rivera",
+                blocked_models=_repair_blocked,
+            )
+            patch_text = (retry_result.get("text", "") or "").strip()
+            if patch_text.startswith("```"):
+                patch_text = re.sub(r'^```(?:[\w]*)?\n?', '', patch_text)
+                patch_text = re.sub(r'\n?```$', '', patch_text).strip()
+            narrate("Alex Rivera", f"REPAIR RETRY: Received {len(patch_text)} chars on retry")
+        except Exception as e:
+            narrate("Alex Rivera", f"REPAIR RETRY FAILED: {e}")
+            return {"applied": False, "patches_applied": 0, "rejected": [], "error": f"Retry failed: {e}", "patch_text": ""}
+    
+    # Final rejection if still empty or too short after retry
+    if not patch_text or len(patch_text) < 20:
+        narrate("Alex Rivera", f"REPAIR REJECTED: LLM returned empty or trivially short response ({len(patch_text)} chars) for {rel_path} after retry. Prompt: {issue_text[:200]}...")
+        return {"applied": False, "patches_applied": 0, "rejected": [], "error": f"LLM returned empty or trivially short response ({len(patch_text)} chars) after retry", "patch_text": patch_text}
 
     if not patch_text or "===PATCH===" not in patch_text:
         return {"applied": False, "patches_applied": 0, "rejected": [], "error": "LLM returned no patch", "patch_text": ""}

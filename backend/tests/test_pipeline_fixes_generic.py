@@ -196,8 +196,8 @@ class TestFix3RouteRepairErrorsToCorrectFile:
         # Must check for domain view files
         assert "*View.tsx" in orchestrator_code or "domain_view_files" in orchestrator_code
         
-        # Must match component names to view files
-        assert "view_name" in orchestrator_code
+        # Must match component names to view files via stem matching
+        assert "tsx_file.stem" in orchestrator_code or "base_name" in orchestrator_code
 
     def test_target_file_falls_back_to_app_py_when_no_domain_files(self):
         """Verify repair_orchestrator falls back to app.py when no domain files exist."""
