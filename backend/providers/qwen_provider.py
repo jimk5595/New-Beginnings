@@ -74,7 +74,7 @@ class QwenProvider(BaseProvider):
         self.api_url = f"{self.api_base.rstrip('/')}/chat/completions"
         self.default_model = default_model or os.getenv("QWEN_MAX_MODEL", "qwen4-max")
 
-    async def generate(self, system_prompt: str, user_prompt: str, max_tokens: int = _DEFAULT_MAX_TOKENS, model: str = None, tools: list = None, max_tool_rounds: int = 40) -> str:
+    async def generate(self, system_prompt: str, user_prompt: str, max_tokens: int = _DEFAULT_MAX_TOKENS, model: str = None, tools: list = None, max_tool_rounds: int = 200) -> str:
         if not self.api_key:
             raise ValueError("ALIBABA_API_KEY not set")
 
@@ -180,14 +180,20 @@ class QwenProvider(BaseProvider):
                 # no-tools completion so the model summarizes/reports on what it
                 # already found instead of the caller getting nothing at all.
                 logger.warning(f"Qwen tool-calling loop exceeded {max_tool_rounds} rounds for model '{chosen_model}' — forcing final wrap-up completion.")
+                
+                # Trim conversation history to preserve context window for the response.
+                # Keep system message + last 30 tool rounds (60 messages) to free up space.
+                if len(messages) > 62:  # system + 60 messages + user prompt
+                    messages = messages[:1] + messages[-60:]  # Keep system + last 60
+                
                 messages.append({
                     "role": "user",
-                    "content": "You have reached the tool-call limit for this task. Do not call any more tools. Based on everything you have gathered so far, provide your final answer/report now.",
+                    "content": "You have reached the tool-call limit for this task. Do not call any more tools. Based on everything you have gathered so far, provide your COMPLETE final answer/report now. Do not truncate or abbreviate — provide the full detailed report.",
                 })
                 wrapup_payload = {
                     "model": chosen_model,
                     "messages": messages,
-                    "max_tokens": safe_max_tokens,
+                    "max_tokens": _HARD_MAX_TOKENS,  # Use maximum possible for wrap-up
                     "temperature": 0.6,
                     "enable_thinking": False,
                 }
@@ -298,14 +304,12 @@ class QwenProvider(BaseProvider):
                             await asyncio.sleep(wait)
                             continue
                         else:
-                            logger.error(
-                                f"Qwen streamed completion TRUNCATED and all retries exhausted. "
+                            logger.warning(
+                                f"Qwen streamed completion TRUNCATED but returning partial content. "
                                 f"Final max_tokens={safe_max_tokens}, chars={len(_stream_text)}."
                             )
-                            raise RuntimeError(
-                                f"Response truncated at {len(_stream_text)} chars (finish_reason='length'). "
-                                f"Retry with higher max_tokens or smaller scope."
-                            )
+                            # Return what we have instead of raising an error
+                            return _stream_text
                     else:
                         logger.info(f"Qwen streamed completion finished with finish_reason='{_stream_finish_reason}' ({len(_stream_text)} chars).")
                     return _stream_text
