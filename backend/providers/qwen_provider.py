@@ -181,11 +181,6 @@ class QwenProvider(BaseProvider):
                 # already found instead of the caller getting nothing at all.
                 logger.warning(f"Qwen tool-calling loop exceeded {max_tool_rounds} rounds for model '{chosen_model}' — forcing final wrap-up completion.")
                 
-                # Trim conversation history to preserve context window for the response.
-                # Keep system message + last 30 tool rounds (60 messages) to free up space.
-                if len(messages) > 62:  # system + 60 messages + user prompt
-                    messages = messages[:1] + messages[-60:]  # Keep system + last 60
-                
                 messages.append({
                     "role": "user",
                     "content": "You have reached the tool-call limit for this task. Do not call any more tools. Based on everything you have gathered so far, provide your COMPLETE final answer/report now. Do not truncate or abbreviate — provide the full detailed report.",
@@ -193,43 +188,59 @@ class QwenProvider(BaseProvider):
                 wrapup_payload = {
                     "model": chosen_model,
                     "messages": messages,
-                    "max_tokens": _HARD_MAX_TOKENS,  # Use maximum possible for wrap-up
+                    "max_tokens": _HARD_MAX_TOKENS,
                     "temperature": 0.6,
                     "enable_thinking": False,
                 }
-                for attempt in range(max_retries):
-                    try:
-                        async with httpx.AsyncClient(timeout=timeout) as client:
-                            resp = await client.post(self.api_url, json=wrapup_payload, headers=headers)
-                        if resp.status_code == 429:
-                            wait = backoff * (2 ** attempt)
-                            await asyncio.sleep(wait)
-                            continue
-                        if resp.status_code >= 400:
-                            raise RuntimeError(f"Qwen API {resp.status_code}: {resp.text[:500]}")
-                        data = resp.json()
-                        _choice = data["choices"][0]
-                        _finish_reason = _choice.get("finish_reason")
-                        _content = _choice["message"].get("content") or ""
-                        if _finish_reason == "length":
-                            logger.warning(
-                                f"Qwen wrap-up completion truncated by finish_reason='length' for model "
-                                f"'{chosen_model}' — {len(_content)} chars returned, requested "
-                                f"max_tokens={safe_max_tokens}. The {max_tool_rounds}-round tool-call history "
-                                f"accumulated in the conversation is likely consuming most of the context "
-                                f"window, leaving less completion budget than max_tokens requested."
-                            )
-                        else:
-                            logger.info(f"Qwen wrap-up completion finished with finish_reason='{_finish_reason}' ({len(_content)} chars).")
-                        return _content
-                    except RuntimeError:
-                        raise
-                    except Exception as e:
-                        if attempt < max_retries - 1:
-                            wait = backoff * (2 ** attempt)
-                            await asyncio.sleep(wait)
-                        else:
-                            raise RuntimeError(f"Qwen tool-calling loop exceeded {max_tool_rounds} rounds for model '{chosen_model}' and wrap-up completion also failed: {e}")
+                _accumulated_report = ""
+                _max_continuation_rounds = 10
+                for _cont_round in range(_max_continuation_rounds):
+                    for attempt in range(max_retries):
+                        try:
+                            async with httpx.AsyncClient(timeout=timeout) as client:
+                                resp = await client.post(self.api_url, json=wrapup_payload, headers=headers)
+                            if resp.status_code == 429:
+                                wait = backoff * (2 ** attempt)
+                                await asyncio.sleep(wait)
+                                continue
+                            if resp.status_code >= 400:
+                                raise RuntimeError(f"Qwen API {resp.status_code}: {resp.text[:500]}")
+                            data = resp.json()
+                            _choice = data["choices"][0]
+                            _finish_reason = _choice.get("finish_reason")
+                            _content = _choice["message"].get("content") or ""
+                            _accumulated_report += _content
+                            if _finish_reason == "length":
+                                logger.info(
+                                    f"Qwen wrap-up part {_cont_round + 1} truncated (finish_reason='length') — "
+                                    f"{len(_content)} chars this part, {len(_accumulated_report)} total so far. "
+                                    f"Continuing..."
+                                )
+                                messages.append({"role": "assistant", "content": _content})
+                                messages.append({
+                                    "role": "user",
+                                    "content": "Continue your report from EXACTLY where you left off. Do not repeat any content. Output ONLY the remaining portion.",
+                                })
+                                wrapup_payload["messages"] = messages
+                                break
+                            else:
+                                logger.info(f"Qwen wrap-up completion finished with finish_reason='{_finish_reason}' ({len(_content)} chars, total report: {len(_accumulated_report)} chars).")
+                                return _accumulated_report
+                        except RuntimeError:
+                            raise
+                        except Exception as e:
+                            if attempt < max_retries - 1:
+                                wait = backoff * (2 ** attempt)
+                                await asyncio.sleep(wait)
+                            else:
+                                if _accumulated_report:
+                                    logger.warning(f"Qwen wrap-up failed after {_cont_round + 1} parts but returning accumulated content ({len(_accumulated_report)} chars).")
+                                    return _accumulated_report
+                                raise RuntimeError(f"Qwen tool-calling loop exceeded {max_tool_rounds} rounds for model '{chosen_model}' and wrap-up completion also failed: {e}")
+                if _accumulated_report:
+                    logger.warning(f"Qwen wrap-up reached {_max_continuation_rounds} continuation rounds — returning accumulated content ({len(_accumulated_report)} chars).")
+                    return _accumulated_report
+                raise RuntimeError(f"Qwen wrap-up exceeded {_max_continuation_rounds} continuation rounds with no content for model '{chosen_model}'")
 
         payload = {
             "model": chosen_model,
@@ -304,12 +315,68 @@ class QwenProvider(BaseProvider):
                             await asyncio.sleep(wait)
                             continue
                         else:
-                            logger.warning(
-                                f"Qwen streamed completion TRUNCATED but returning partial content. "
-                                f"Final max_tokens={safe_max_tokens}, chars={len(_stream_text)}."
-                            )
-                            # Return what we have instead of raising an error
-                            return _stream_text
+                            # Accumulate and continue instead of truncating
+                            _accumulated_stream = _stream_text
+                            _max_stream_continuations = 10
+                            for _stream_cont in range(_max_stream_continuations):
+                                logger.info(
+                                    f"Qwen stream continuation {_stream_cont + 1}: accumulated {len(_accumulated_stream)} chars so far. Continuing..."
+                                )
+                                messages.append({"role": "assistant", "content": _stream_text})
+                                messages.append({
+                                    "role": "user",
+                                    "content": "Continue from EXACTLY where you left off. Do not repeat any content. Output ONLY the remaining portion.",
+                                })
+                                payload["messages"] = messages
+                                payload["max_tokens"] = _HARD_MAX_TOKENS
+                                
+                                # Stream the continuation
+                                _cont_collected = []
+                                _cont_stream_resp = None
+                                try:
+                                    async with httpx.AsyncClient(timeout=timeout) as client:
+                                        _cont_stream_resp = await client.send(
+                                            client.build_request("POST", self.api_url, json=payload, headers=headers),
+                                            stream=True
+                                        )
+                                        if _cont_stream_resp.status_code >= 400:
+                                            err_body = await _cont_stream_resp.aread()
+                                            logger.warning(f"Stream continuation failed: {_cont_stream_resp.status_code}")
+                                            break
+                                        
+                                        _cont_finish = None
+                                        async for line in _cont_stream_resp.aiter_lines():
+                                            if not line or not line.startswith("data: "):
+                                                continue
+                                            data_str = line[6:]
+                                            if data_str == "[DONE]":
+                                                break
+                                            try:
+                                                chunk = json.loads(data_str)
+                                                _fr = chunk["choices"][0].get("finish_reason")
+                                                if _fr:
+                                                    _cont_finish = _fr
+                                                delta = chunk["choices"][0]["delta"].get("content", "")
+                                                if delta:
+                                                    _cont_collected.append(delta)
+                                            except (json.JSONDecodeError, KeyError, IndexError):
+                                                continue
+                                except Exception as e:
+                                    logger.warning(f"Stream continuation error: {e}")
+                                    break
+                                finally:
+                                    if _cont_stream_resp:
+                                        await _cont_stream_resp.aclose()
+                                
+                                _stream_text = "".join(_cont_collected)
+                                _accumulated_stream += _stream_text
+                                
+                                if _cont_finish != "length":
+                                    logger.info(f"Stream continuation complete. Total: {len(_accumulated_stream)} chars.")
+                                    return _accumulated_stream
+                            
+                            logger.warning(f"Stream reached {_max_stream_continuations} continuations. Returning {len(_accumulated_stream)} chars.")
+                            return _accumulated_stream
                     else:
                         logger.info(f"Qwen streamed completion finished with finish_reason='{_stream_finish_reason}' ({len(_stream_text)} chars).")
                     return _stream_text
