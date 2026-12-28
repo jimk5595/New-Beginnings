@@ -145,7 +145,7 @@ def RUN_BUILD_SCRIPT(module_name: str = None) -> str:
         cmd = [sys.executable, os.path.join(backend_dir, "build.py")]
         if module_name:
             cmd.extend(["--module", module_name])
-        result = subprocess.run(cmd, capture_output=True, text=True, creationflags=creation_flags)
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=300, creationflags=creation_flags)
         return result.stdout + result.stderr
     except Exception as e:
         return f"Error: {str(e)}"

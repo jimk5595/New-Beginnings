@@ -15,7 +15,7 @@
     {
       "id": "US_CENTER_COORDS",
       "error_signature": "BROWSER GEOLOCATION INITIALIZATION RULE",
-      "target_file": "index.tsx",
+      "target_file": "*.tsx",
       "type": "regex_sub",
       "pattern": "(?<![\\d.])(?:39\\.82(?:83)?|-?98\\.57(?:95)?)(?![\\d])",
       "replacement": "0",
@@ -45,7 +45,7 @@
     {
       "id": "GEOCODING_REGION_PREFIX",
       "error_signature": "WEATHER CITY GEOCODING RULE",
-      "target_file": "index.tsx",
+      "target_file": "*.tsx",
       "type": "regex_sub",
       "pattern": "Region\\s+(?=\\$\\{[^}]*lat)",
       "replacement": "",
@@ -111,7 +111,7 @@
     {
       "id": "NULLISH_COALESCING_OR_PRECEDENCE",
       "error_signature": "NULLISH COALESCING OR PRECEDENCE",
-      "target_file": "index.tsx",
+      "target_file": "*.tsx",
       "type": "regex_sub",
       "pattern": "([\\w$][\\w$.]*(?:\\?\\.[\\w$]+)*(?:\\[[^\\]]+\\])*(?:\\.[\\w$]+)*)(\\s*\\?\\?\\s*(?:\\d+(?:\\.\\d+)?|'[^']*'|\"[^\"]*\"|`[^`]*`|\\b(?:null|undefined|false|true)\\b|[\\w$][\\w$.]*(?:\\?\\.[\\w$]+)*(?:\\[[^\\]]+\\])*(?:\\.[\\w$]+)*))(\\s*\\|\\|)",
       "replacement": "(\\1\\2)\\3",
@@ -122,7 +122,7 @@
     {
       "id": "OCEAN_SST_TILE_NOLABELS",
       "error_signature": "dark_nolabels",
-      "target_file": "index.tsx",
+      "target_file": "*.tsx",
       "type": "regex_sub",
       "pattern": "(?:dark_nolabels|light_nolabels)(?=[^'\"\\n]{0,200}['\"])",
       "replacement": "dark_only_labels",
@@ -133,7 +133,7 @@
     {
       "id": "ERROR_BOUNDARY_HEADING",
       "error_signature": "ERROR BOUNDARY NAMING CONVENTION RULE",
-      "target_file": "index.tsx",
+      "target_file": "*.tsx",
       "type": "regex_sub",
       "pattern": "(?:View Render Failure|View Crashed|Module Rendering Error|\\bView Error\\b)",
       "replacement": "Module View Error",
@@ -143,7 +143,7 @@
     {
       "id": "ERROR_BOUNDARY_RETRY_LABEL",
       "error_signature": "ERROR BOUNDARY NAMING CONVENTION RULE",
-      "target_file": "index.tsx",
+      "target_file": "*.tsx",
       "type": "regex_sub",
       "pattern": "(?:Attempt Recovery|Retry View Initialization)",
       "replacement": "Retry",
@@ -153,7 +153,7 @@
     {
       "id": "JSX_BUILTIN_MAP_TO_SPAN",
       "error_signature": "LUCIDE-REACT NATIVE CONSTRUCTOR SHADOW MANDATE",
-      "target_file": "index.tsx",
+      "target_file": "*.tsx",
       "type": "regex_sub",
       "pattern": "<(Map|Set|Symbol|Event|URL|Promise|Date|Array|Image|Text|Screen|Selection|History|Location|Document|Window|Worker|Request|Response|Headers|FormData|Blob|File|Navigation)(\\s|/)",
       "replacement": "<span\\2",
@@ -163,7 +163,7 @@
     {
       "id": "JSX_BUILTIN_CLOSING_TAG_TO_SPAN",
       "error_signature": "LUCIDE-REACT NATIVE CONSTRUCTOR SHADOW MANDATE",
-      "target_file": "index.tsx",
+      "target_file": "*.tsx",
       "type": "regex_sub",
       "pattern": "</(Map|Set|Symbol|Event|URL|Promise|Date|Array|Image|Text|Screen|Selection|History|Location|Document|Window|Worker|Request|Response|Headers|FormData|Blob|File)>",
       "replacement": "</span>",
@@ -173,7 +173,7 @@
     {
       "id": "SVG_GROUP_HOVER_SCALE_REMOVE",
       "error_signature": "SVG GROUP HOVER SCALE MANDATE",
-      "target_file": "index.tsx",
+      "target_file": "*.tsx",
       "type": "regex_sub",
       "pattern": "(className=[\"'][^\"']*?)\\s*(?:hover:scale-\\S+|transition-transform|scale-\\d+)",
       "replacement": "\\1",
@@ -184,7 +184,7 @@
     {
       "id": "PATTERN_STUDIO_NODE_HOVER_JITTER",
       "error_signature": "PATTERN STUDIO NODE HOVER STABILITY MANDATE",
-      "target_file": "index.tsx",
+      "target_file": "*.tsx",
       "type": "regex_sub",
       "pattern": "\\s+(?:[\\w-]*-)?hover:scale-\\w+",
       "replacement": "",
@@ -195,7 +195,7 @@
     {
       "id": "PATTERN_STUDIO_TRANSITION_TRANSFORM_STRIP",
       "error_signature": "PATTERN STUDIO NODE HOVER STABILITY MANDATE",
-      "target_file": "index.tsx",
+      "target_file": "*.tsx",
       "type": "regex_sub",
       "pattern": "(?<=[\\s\"'`])transition-transform(?=[\\s\"'`])",
       "replacement": "",
@@ -206,7 +206,7 @@
     {
       "id": "PATTERN_STUDIO_STYLE_SCALE_STRIP",
       "error_signature": "PATTERN STUDIO NODE HOVER STABILITY MANDATE",
-      "target_file": "index.tsx",
+      "target_file": "*.tsx",
       "type": "regex_sub",
       "pattern": "(?:,\\s*)?\\btransform\\s*:\\s*(?:['\"`]scale\\([^)]*\\)['\"`]|[^,}]*\\?\\s*['\"`]scale\\([^)]*\\)['\"`]\\s*:\\s*['\"`]scale\\([^)]*\\)['\"`])",
       "replacement": "",
@@ -217,7 +217,7 @@
     {
       "id": "PATTERN_STUDIO_BARE_SCALE_CLEANUP",
       "error_signature": "PATTERN STUDIO NODE HOVER STABILITY MANDATE",
-      "target_file": "index.tsx",
+      "target_file": "*.tsx",
       "type": "regex_sub",
       "pattern": "(?<=[\\s\"'`])scale-\\d+(?=[\\s\"'`])",
       "replacement": "",
@@ -238,7 +238,7 @@
     {
       "id": "TRIPLE_SEMICOLON_IMPORT",
       "error_signature": "triple (or double) semicolon after an import",
-      "target_file": "index.tsx",
+      "target_file": "*.tsx",
       "type": "regex_sub",
       "pattern": "(from\\s+['\"][^'\"]+['\"])\\s*;{2,}",
       "replacement": "\\1;",

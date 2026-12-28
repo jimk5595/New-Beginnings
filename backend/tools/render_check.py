@@ -1,5 +1,7 @@
 import logging
+import os
 import re
+from pathlib import Path
 from typing import Dict
 from persona_logger import narrate
 
@@ -221,8 +223,7 @@ FUNCTIONAL_CHECK_JS = r"""() => {
         if (i >= 30) return;
         const label = (btn.textContent || btn.getAttribute('aria-label') || btn.getAttribute('title') || '').trim().substring(0, 60);
         const hasOnClick = !!btn.onclick;
-        const listeners = typeof getEventListeners === 'function' ? getEventListeners(btn) : null;
-        const hasListeners = listeners ? Object.keys(listeners).length > 0 : null;
+        // H-58: Removed getEventListeners check - it's a DevTools-only API not available in page context
         const reactFiber = Object.keys(btn).find(k => k.startsWith('__reactFiber') || k.startsWith('__reactInternalInstance'));
         const reactProps = Object.keys(btn).find(k => k.startsWith('__reactProps'));
         let hasReactHandler = false;
@@ -230,7 +231,7 @@ FUNCTIONAL_CHECK_JS = r"""() => {
             const props = btn[reactProps];
             hasReactHandler = !!(props && (props.onClick || props.onChange || props.onSubmit || props.onMouseDown));
         }
-        const hasHandler = hasOnClick || hasReactHandler || (hasListeners === true);
+        const hasHandler = hasOnClick || hasReactHandler;
         if (hasHandler) results.buttons.with_handlers++;
         const isDisabled = btn.disabled || btn.getAttribute('aria-disabled') === 'true';
         results.buttons.details.push({
@@ -437,7 +438,9 @@ PER_VIEW_TEST_JS = r"""async () => {
                     const tiles = mc.querySelectorAll('.leaflet-tile, .leaflet-tile-loaded');
                     const hasSvg = mc.querySelector('svg');
                     const hasCanvas = mc.querySelector('canvas');
-                    if (tiles.length > 0 || hasSvg || hasCanvas || mc.innerHTML.length > 200) mapsRendered++;
+                    // H-54: Removed innerHTML.length > 200 fallback - error messages or empty divs
+                    // with whitespace can exceed 200 chars. Tiles/SVG/canvas are reliable indicators.
+                    if (tiles.length > 0 || hasSvg || hasCanvas) mapsRendered++;
                 });
                 if (mapsRendered === 0) {
                     report.issues.push(`VIEW "${label}": ${maps.length} map container(s) found but NONE rendered — no tiles loaded, no SVG/canvas content`);
@@ -450,8 +453,9 @@ PER_VIEW_TEST_JS = r"""async () => {
                     // sibling/parent panels show numeric data > 0 (e.g. "Earthquakes (7-Day Total): 376").
                     const markerLayer = mc.querySelector('.leaflet-marker-pane, .leaflet-overlay-pane');
                     const markerCount = markerLayer ? markerLayer.children.length : 0;
-                    const viewRoot = mc.closest('section, main, div[class*="view"], div[class*="View"]') || document.body;
-                    const numericTexts = Array.from(viewRoot.querySelectorAll('[class*="card"] *, [class*="stat"] *, [class*="metric"] *'))
+                    // H-55: Renamed from viewRoot to avoid shadowing outer scope
+                    const mapContextRoot = mc.closest('section, main, div[class*="view"], div[class*="View"]') || document.body;
+                    const numericTexts = Array.from(mapContextRoot.querySelectorAll('[class*="card"] *, [class*="stat"] *, [class*="metric"] *'))
                         .map(el => (el.innerText || '').trim()).filter(t => /^\d{1,5}$/.test(t) && parseInt(t, 10) > 0);
                     if (numericTexts.length >= 1 && markerCount === 0 && mc.offsetHeight > 50) {
                         report.issues.push(`VIEW "${label}": Map shows 0 markers but data cards report ${numericTexts.slice(0,3).join(', ')} active items — markers not plotted. Likely: data fetched but markers not added to map layer.`);
@@ -488,10 +492,13 @@ PER_VIEW_TEST_JS = r"""async () => {
 
             const dataSections = viewRoot.querySelectorAll('[class*="card"], [class*="Card"], table, [class*="panel"], [class*="Panel"]');
             let withContent = 0, empty = 0;
+            // H-57: Filter out placeholder text that shouldn't count as real data
+            const placeholderPattern = /^(Loading|Fetching|Waiting|Calculating|Processing|Retrieving|Initializing|Please wait|No data|No results|Empty|null|undefined|\.\.\.)$/i;
             dataSections.forEach(ds => {
                 if (!ds.offsetHeight || !ds.offsetWidth) return;
                 const text = (ds.innerText || '').trim();
-                if (text.length > 15) withContent++;
+                // H-57: Check length AND ensure it's not just placeholder text
+                if (text.length > 15 && !placeholderPattern.test(text)) withContent++;
                 else empty++;
             });
             if (dataSections.length > 3 && withContent === 0) {
@@ -530,7 +537,8 @@ PER_VIEW_TEST_JS = r"""async () => {
 
             // MAP HEIGHT OVERFLOW CHECK — map containers taller than 85% of viewport
             // indicate missing height constraints (h-full / flex-grow without bounds).
-            const mapContainersInView = document.querySelectorAll('.leaflet-container, [class*="map-container"], [class*="mapContainer"]');
+            // H-56: Use viewRoot instead of document to scope to current view
+            const mapContainersInView = viewRoot.querySelectorAll('.leaflet-container, [class*="map-container"], [class*="mapContainer"]');
             mapContainersInView.forEach(mc => {
                 if (mc.offsetHeight > window.innerHeight * 0.85) {
                     report.issues.push(`VIEW "${label}": Map container is ${mc.offsetHeight}px tall (viewport=${window.innerHeight}px) — exceeds 85% viewport height. Add an explicit max-height or fixed height style to prevent blank tile overflow.`);
@@ -543,7 +551,8 @@ PER_VIEW_TEST_JS = r"""async () => {
             const zeroPattern = /^(?:0|0\.0+|0°|0 mph|0 km\/h|0\.00|N\/A|--+|-+|none|null|undefined|Waiting.*|No .*found\.|Fetching.*|Calculating\.|Loading\.)$/i;
             const allCapsLabelPattern = /^[A-Z][A-Z\s\d\(\)\/\-\u2013&%°\.,:!]+$/;
             const pureTimePattern = /^\d{1,2}:\d{2}(\s*(AM|PM))?$/i;
-            const statCells = document.querySelectorAll('[class*="card"] *, [class*="stat"] *, [class*="metric"] *, [class*="value"] *, td, [class*="panel"] *');
+            // H-56: Use viewRoot instead of document to scope to current view
+            const statCells = viewRoot.querySelectorAll('[class*="card"] *, [class*="stat"] *, [class*="metric"] *, [class*="value"] *, td, [class*="panel"] *');
             let zeroValCount = 0, realDataCount = 0;
             statCells.forEach(el => {
                 if (!el.offsetHeight || el.children.length > 0) return;
@@ -610,7 +619,7 @@ PER_VIEW_TEST_JS = r"""async () => {
                     }
                 }
             }
-            });
+            );
 
             if (report.issues.length > 0) {
                 results.view_reports.push(report);
@@ -624,7 +633,15 @@ PER_VIEW_TEST_JS = r"""async () => {
 }"""
 
 
-async def check_module_renders(module_name: str, port: int = 8000, timeout_ms: int = 8000) -> Dict:
+async def check_module_renders(module_name: str, port: int = None, timeout_ms: int = 8000) -> Dict:
+    # H-61: Use configured port, not hardcoded 8000
+    if port is None:
+        try:
+            from core.config import Config
+            port = int(os.getenv("PORT", "8000"))
+        except Exception:
+            port = 8000
+    
     result = {
         "rendered": False,
         "root_html_length": 0,
@@ -853,6 +870,10 @@ async def check_module_renders(module_name: str, port: int = 8000, timeout_ms: i
 
         # ── FUNCTIONAL SMOKE TESTS ──
         functional_failures = []
+        func_results = {}
+        maps = {}
+        btns = {}
+        navs = {}
 
         try:
             func_results = await page.evaluate(FUNCTIONAL_CHECK_JS)
@@ -1111,6 +1132,9 @@ async def check_module_renders(module_name: str, port: int = 8000, timeout_ms: i
                 return 0
             if v is None or v is False:
                 return 0
+            # H-59: Boolean true should not score as a data point
+            if isinstance(v, bool):
+                return 0
             if isinstance(v, (int, float)):
                 return 1 if v != 0 else 0
             if isinstance(v, str):
@@ -1182,12 +1206,11 @@ async def check_module_renders(module_name: str, port: int = 8000, timeout_ms: i
                 + ". These MUST be implemented with a real upstream data source -- this is NOT a "
                 "transient empty-data condition, the route has no implementation at all."
             )
-        # One quiet endpoint can be legitimate (e.g. genuinely no active storms
-        # worldwide on a calm day). Two or more all-empty data routes — or half
-        # of everything probed — is a systemic failure signature: swallowed
-        # exceptions, missing/expired API keys, or dead upstream URLs.
-        if len(_empty_data_routes) >= 2 or (
-            _probed_data_routes >= 2 and len(_empty_data_routes) >= _probed_data_routes / 2
+        # H-60: Lowered threshold — even a single empty route in a single-route module
+        # is a real problem. Previously required >=2 empty routes, letting single-route
+        # modules return empty forever without being flagged.
+        if len(_empty_data_routes) >= 1 or (
+            _probed_data_routes >= 1 and len(_empty_data_routes) >= _probed_data_routes / 2
         ):
             functional_failures.append(
                 f"API EMPTY DATA: {len(_empty_data_routes)}/{_probed_data_routes} data route(s) "
@@ -1210,7 +1233,17 @@ async def check_module_renders(module_name: str, port: int = 8000, timeout_ms: i
         _maps_found = maps.get("found", 0)
         _btns_found = btns.get("found", 0)
         _navs_found = navs.get("found", 0)
-        _is_multi_page = len(extracted_views) if 'extracted_views' in dir() else False
+        _is_multi_page = False
+        try:
+            _module_json_path = Path(__file__).resolve().parent.parent / "modules" / module_name / "module.json"
+            if _module_json_path.exists():
+                import json
+                with open(_module_json_path, "r", encoding="utf-8") as _mjf:
+                    _module_data = json.load(_mjf)
+                _declared_views = len(_module_data.get("views", []))
+                _is_multi_page = _declared_views > 1
+        except Exception:
+            pass
         if _is_multi_page and _maps_found == 0 and _btns_found == 0 and _navs_found == 0:
             functional_failures.append(
                 f"EMPTY SHELL DETECTED: Multi-page module rendered but found 0 maps, 0 buttons, "

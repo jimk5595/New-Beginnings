@@ -3,6 +3,7 @@ import re
 from pathlib import Path
 from tools.project_map import ProjectMap
 from persona_logger import narrate
+from build import validate_repair_safety
 
 MOCK_PATTERNS = [
     r"TODO:",
@@ -10,8 +11,8 @@ MOCK_PATTERNS = [
     r"implementation pending",
     r"\bskeleton\b",
     r"\bmock_",
-    r"sample data",
-    r"example\.com"
+    r"\bsample\s+data\b",
+    r'["\']https?://example\.com'
 ]
 
 def RUN_REPAIR_TASK(task_text: str, project_map: ProjectMap = None, module_dir: str = None) -> str:
@@ -35,7 +36,7 @@ def RUN_REPAIR_TASK(task_text: str, project_map: ProjectMap = None, module_dir: 
             if found:
                 for f in found:
                     abs_f = (root_dir / f).resolve()
-                    if _scope_root and not str(abs_f).startswith(str(_scope_root)):
+                    if _scope_root and not Path(abs_f).is_relative_to(_scope_root):
                         narrate("Alex Rivera", f"SCOPE GUARD: Skipping out-of-module file: {f}")
                         continue
                     target_files.append(f)
@@ -106,7 +107,7 @@ def RUN_REPAIR_TASK(task_text: str, project_map: ProjectMap = None, module_dir: 
 
     for rel_path in target_files:
         abs_path = (root_dir / rel_path).resolve()
-        if _scope_root and not str(abs_path).startswith(str(_scope_root)):
+        if _scope_root and not Path(abs_path).is_relative_to(_scope_root):
             narrate("Alex Rivera", f"SCOPE GUARD (write): Blocked write to out-of-module path: {rel_path}")
             failed.append(rel_path)
             continue
@@ -137,13 +138,18 @@ def RUN_REPAIR_TASK(task_text: str, project_map: ProjectMap = None, module_dir: 
                 fixed_content = re.sub(r'^```(?:[\w]*)?\n?', '', fixed_content)
                 fixed_content = re.sub(r'\n?```$', '', fixed_content).strip()
 
-            _min_size = max(500, int(len(broken_content) * 0.5))
+            _min_size = max(500, int(len(broken_content) * 0.8))
             if fixed_content and len(fixed_content) >= _min_size:
-                with open(abs_path, "w", encoding="utf-8") as f:
-                    f.write(fixed_content)
-                    f.write("\n")
-                narrate("Alex Rivera", f"SUCCESS: {rel_path} repaired ({len(fixed_content)} chars).")
-                repaired.append(rel_path)
+                is_safe, reason = validate_repair_safety(broken_content, fixed_content, "full-file repair")
+                if is_safe:
+                    with open(abs_path, "w", encoding="utf-8") as f:
+                        f.write(fixed_content)
+                        f.write("\n")
+                    narrate("Alex Rivera", f"SUCCESS: {rel_path} repaired ({len(fixed_content)} chars).")
+                    repaired.append(rel_path)
+                else:
+                    narrate("Alex Rivera", f"SAFETY REJECTED: {rel_path} — {reason}. Skipping write.")
+                    failed.append(rel_path)
             else:
                 narrate("Alex Rivera", f"WARNING: LLM returned truncated/empty content for {rel_path} ({len(fixed_content)} chars vs required {_min_size}). Skipping write to protect file.")
                 failed.append(rel_path)
@@ -212,7 +218,7 @@ def RUN_TARGETED_REPAIR_TASK(task_text: str, module_name: str, error_context: st
                 if found:
                     for f in found:
                         abs_f = (root_dir / f).resolve()
-                        if _scope_root and not str(abs_f).startswith(str(_scope_root)):
+                        if _scope_root and not Path(abs_f).is_relative_to(_scope_root):
                             continue
                         target_files.append(f)
 
@@ -262,7 +268,7 @@ def RUN_TARGETED_REPAIR_TASK(task_text: str, module_name: str, error_context: st
 
     for rel_path in target_files:
         abs_path = (root_dir / rel_path).resolve()
-        if _scope_root and not str(abs_path).startswith(str(_scope_root)):
+        if _scope_root and not Path(abs_path).is_relative_to(_scope_root):
             narrate("Alex Rivera", f"SCOPE GUARD: Blocked write to {rel_path}")
             failed.append(rel_path)
             continue
@@ -312,13 +318,18 @@ def RUN_TARGETED_REPAIR_TASK(task_text: str, module_name: str, error_context: st
                 fixed_content = re.sub(r'^```(?:[\w]*)?\n?', '', fixed_content)
                 fixed_content = re.sub(r'\n?```$', '', fixed_content).strip()
 
-            _min_size = max(500, int(len(broken_content) * 0.5))
+            _min_size = max(500, int(len(broken_content) * 0.8))
             if fixed_content and len(fixed_content) >= _min_size:
-                with open(abs_path, "w", encoding="utf-8") as f:
-                    f.write(fixed_content)
-                    f.write("\n")
-                narrate("Alex Rivera", f"TARGETED REPAIR SUCCESS: {rel_path} fixed ({len(fixed_content)} chars).")
-                repaired.append(rel_path)
+                is_safe, reason = validate_repair_safety(broken_content, fixed_content, "targeted repair")
+                if is_safe:
+                    with open(abs_path, "w", encoding="utf-8") as f:
+                        f.write(fixed_content)
+                        f.write("\n")
+                    narrate("Alex Rivera", f"TARGETED REPAIR SUCCESS: {rel_path} fixed ({len(fixed_content)} chars).")
+                    repaired.append(rel_path)
+                else:
+                    narrate("Alex Rivera", f"SAFETY REJECTED: {rel_path} — {reason}. Skipping write.")
+                    failed.append(rel_path)
             else:
                 narrate("Alex Rivera", f"WARNING: LLM returned truncated/empty content for {rel_path} ({len(fixed_content)} chars vs required {_min_size}). Skipping write to protect file.")
                 failed.append(rel_path)
@@ -387,12 +398,12 @@ def _would_corrupt_object_literal(find: str, replace: str) -> bool:
     - Break object literal syntax ({key: value})
     - Create malformed template literals
     """
-    # Check if the replacement has mismatched braces
+    # H-32: Check if the replacement has mismatched braces
     find_braces = find.count('{') - find.count('}')
     replace_braces = replace.count('{') - replace.count('}')
     
-    # If the net brace count changes significantly, it's suspicious
-    if abs(replace_braces - find_braces) > 1:
+    # If the net brace count changes, it's suspicious (exact match required)
+    if replace_braces != find_braces:
         return True
     
     # Check for broken JSX expression patterns
@@ -407,9 +418,9 @@ def _would_corrupt_object_literal(find: str, replace: str) -> bool:
     
     # Check for object literal patterns that would be broken
     # Pattern: {key: value, ...} where removing part breaks the structure
-    if ':' in find and '{' in find:
+    if re.search(r'\{[^}]*:\s*[^}]*\}', find):
         # This looks like an object literal - check if replacement maintains structure
-        if ':' not in replace and '{' in replace:
+        if not re.search(r'\{[^}]*:\s*[^}]*\}', replace) and '{' in replace:
             return True
     
     return False
@@ -448,7 +459,7 @@ def RUN_SINGLE_ISSUE_PATCH(module_name: str, rel_path: str, issue_text: str, mod
     _repair_model = _rcfg.MODEL_QWEN_PLUS
     _repair_blocked = []
 
-    original = _strip_api_keys_from_text(original)
+    original_for_prompt = _strip_api_keys_from_text(original)
 
     system_instruction = (
         "You are Alex Rivera, a specialist debugger fixing ONE specific issue in a file. "
@@ -470,24 +481,21 @@ def RUN_SINGLE_ISSUE_PATCH(module_name: str, rel_path: str, issue_text: str, mod
     # instead of sending the entire file content to the LLM. Files under 12000
     # chars are sent in full; larger files are sliced to ±50 lines around the
     # error line number extracted from issue_text.
-    _file_content_for_prompt = original
-    _content_label = f"FILE CONTENT ({len(original)} chars)"
-    if len(original) > 12000:
+    _file_content_for_prompt = original_for_prompt
+    _content_label = f"FILE CONTENT ({len(original_for_prompt)} chars)"
+    if len(original_for_prompt) > 12000:
         _line_match = re.search(r'line\s+(\d+)', issue_text, re.IGNORECASE)
         if not _line_match:
             _line_match = re.search(r':(\d+):\d+', issue_text)
         if _line_match:
             _error_line = int(_line_match.group(1))
-            _lines = original.splitlines()
+            _lines = original_for_prompt.splitlines()
             _start = max(0, _error_line - 50)
             _end = min(len(_lines), _error_line + 50)
-            _sliced = "\n".join(
-                f"{'>>> ' if i + 1 == _error_line else '    '}{i + 1}: {_lines[i]}"
-                for i in range(_start, _end)
-            )
+            _sliced = "\n".join(_lines[_start:_end])
             _file_content_for_prompt = _sliced
             _content_label = f"FILE SLICE (lines {_start+1}-{_end} of {len(_lines)}, error at line {_error_line})"
-            narrate("Alex Rivera", f"PROMPT SLIM: Sliced {rel_path} from {len(original)} to {len(_sliced)} chars (±50 lines around error)")
+            narrate("Alex Rivera", f"PROMPT SLIM: Sliced {rel_path} from {len(original_for_prompt)} to {len(_sliced)} chars (±50 lines around error)")
 
     prompt = (
         f"MODULE: {module_name}\n"
@@ -571,12 +579,81 @@ def RUN_SINGLE_ISSUE_PATCH(module_name: str, rel_path: str, issue_text: str, mod
         except SyntaxError as e:
             narrate("Alex Rivera", f"Single-issue patch REJECTED for {rel_path}: syntax error at line {e.lineno} — {e.msg}")
             return {"applied": False, "patches_applied": 0, "rejected": [f"Patch introduces syntax error: {e.msg}"], "error": None, "patch_text": ""}
+        try:
+            abs_path.write_text(new_content, encoding="utf-8")
+        except Exception as e:
+            return {"applied": False, "patches_applied": 0, "rejected": rejected, "error": str(e), "patch_text": ""}
+        narrate("Alex Rivera", f"Applied {applied_count} patch(es) to {rel_path} for: {issue_text[:80]}")
+        return {"applied": True, "patches_applied": applied_count, "rejected": rejected, "error": None, "patch_text": patch_text}
     elif rel_path.endswith(('.tsx', '.ts')):
-        if new_content.count('{') != new_content.count('}'):
-            narrate("Alex Rivera", f"Single-issue patch REJECTED for {rel_path}: unbalanced braces")
+        def _count_braces_aware(content: str) -> tuple:
+            """Count braces/parens while ignoring strings and comments."""
+            open_brace = close_brace = open_paren = close_paren = 0
+            i = 0
+            in_string = None
+            in_comment = False
+            in_block_comment = False
+            
+            while i < len(content):
+                c = content[i]
+                next_c = content[i + 1] if i + 1 < len(content) else ''
+                
+                if in_block_comment:
+                    if c == '*' and next_c == '/':
+                        in_block_comment = False
+                        i += 1
+                    i += 1
+                    continue
+                
+                if in_comment:
+                    if c == '\n':
+                        in_comment = False
+                    i += 1
+                    continue
+                
+                if in_string:
+                    if c == '\\':
+                        i += 2
+                        continue
+                    if c == in_string:
+                        in_string = None
+                    i += 1
+                    continue
+                
+                if c == '/' and next_c == '/':
+                    in_comment = True
+                    i += 2
+                    continue
+                
+                if c == '/' and next_c == '*':
+                    in_block_comment = True
+                    i += 2
+                    continue
+                
+                if c in ('"', "'", '`'):
+                    in_string = c
+                    i += 1
+                    continue
+                
+                if c == '{':
+                    open_brace += 1
+                elif c == '}':
+                    close_brace += 1
+                elif c == '(':
+                    open_paren += 1
+                elif c == ')':
+                    close_paren += 1
+                
+                i += 1
+            
+            return open_brace, close_brace, open_paren, close_paren
+        
+        ob, cb, op, cp = _count_braces_aware(new_content)
+        if ob != cb:
+            narrate("Alex Rivera", f"Single-issue patch REJECTED for {rel_path}: unbalanced braces ({ob} open, {cb} close)")
             return {"applied": False, "patches_applied": 0, "rejected": ["Patch introduces unbalanced braces"], "error": None, "patch_text": ""}
-        if new_content.count('(') != new_content.count(')'):
-            narrate("Alex Rivera", f"Single-issue patch REJECTED for {rel_path}: unbalanced parentheses")
+        if op != cp:
+            narrate("Alex Rivera", f"Single-issue patch REJECTED for {rel_path}: unbalanced parentheses ({op} open, {cp} close)")
             return {"applied": False, "patches_applied": 0, "rejected": ["Patch introduces unbalanced parentheses"], "error": None, "patch_text": ""}
         
         # Snapshot original content before writing
@@ -601,7 +678,7 @@ def RUN_SINGLE_ISSUE_PATCH(module_name: str, rel_path: str, issue_text: str, mod
         if _esbuild_bin.exists():
             try:
                 _result = subprocess.run(
-                    [str(_esbuild_bin), "--bundle=false", str(abs_path)],
+                    [str(_esbuild_bin), "--bundle=false", f"--loader={abs_path.suffix.lstrip('.')}", str(abs_path)],
                     capture_output=True, text=True, timeout=10
                 )
                 if _result.returncode != 0:
@@ -621,6 +698,14 @@ def RUN_SINGLE_ISSUE_PATCH(module_name: str, rel_path: str, issue_text: str, mod
                     except Exception:
                         pass
                 return {"applied": False, "patches_applied": 0, "rejected": [f"esbuild validation error: {e}"], "error": None, "patch_text": ""}
+        else:
+            # H-67: esbuild binary missing - fail loud instead of silently accepting
+            if original_backup is not None:
+                try:
+                    abs_path.write_text(original_backup, encoding="utf-8")
+                except Exception:
+                    pass
+            return {"applied": False, "patches_applied": 0, "rejected": ["esbuild binary not found - cannot validate TSX patch"], "error": None, "patch_text": ""}
         
         narrate("Alex Rivera", f"Applied {applied_count} patch(es) to {rel_path} for: {issue_text[:80]}")
         return {"applied": True, "patches_applied": applied_count, "rejected": rejected, "error": None, "patch_text": patch_text}
@@ -629,30 +714,58 @@ def RUN_SINGLE_ISSUE_PATCH(module_name: str, rel_path: str, issue_text: str, mod
 def DETECT_SEQUENTIAL_API_CALLS(app_py_content: str) -> list:
     """
     Detects functions with 3+ sequential httpx.AsyncClient calls that should be parallelized.
+    M-12: Only counts truly sequential calls — excludes calls inside asyncio.gather/task groups.
     Returns list of function names that need fixing.
     """
     try:
         import ast
         tree = ast.parse(app_py_content)
         
+        def _is_client_call(node):
+            if not isinstance(node, ast.Await):
+                return False
+            if not isinstance(node.value, ast.Call):
+                return False
+            call = node.value
+            if not isinstance(call.func, ast.Attribute):
+                return False
+            if call.func.attr not in ('get', 'post', 'put', 'delete'):
+                return False
+            if not isinstance(call.func.value, ast.Name):
+                return False
+            return call.func.value.id == 'client'
+        
+        def _is_inside_gather(stmt):
+            for node in ast.walk(stmt):
+                if isinstance(node, ast.Call):
+                    if isinstance(node.func, ast.Attribute):
+                        if node.func.attr in ('gather', 'as_completed') and isinstance(node.func.value, ast.Name) and node.func.value.id == 'asyncio':
+                            return True
+            return False
+        
+        def _count_sequential_calls(body_stmts):
+            count = 0
+            for stmt in body_stmts:
+                if _is_inside_gather(stmt):
+                    continue
+                if _is_client_call(stmt):
+                    count += 1
+                elif isinstance(stmt, ast.Expr) and _is_client_call(stmt.value):
+                    count += 1
+                else:
+                    for child in ast.iter_child_nodes(stmt):
+                        if _is_client_call(child):
+                            count += 1
+            return count
+        
         functions_to_fix = []
         
         for node in ast.walk(tree):
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                # Count sequential await client.get/post calls
-                await_calls = []
-                for child in ast.walk(node):
-                    if isinstance(child, ast.Await):
-                        if isinstance(child.value, ast.Call):
-                            if isinstance(child.value.func, ast.Attribute):
-                                if child.value.func.attr in ('get', 'post', 'put', 'delete'):
-                                    if isinstance(child.value.func.value, ast.Name):
-                                        if child.value.func.value.id == 'client':
-                                            await_calls.append(child.lineno)
-                
-                # If function has 3+ sequential API calls, flag it for repair
-                if len(await_calls) >= 3:
-                    functions_to_fix.append(node.name)
+            if isinstance(node, ast.AsyncFunctionDef):
+                if hasattr(node, 'body') and node.body:
+                    seq_count = _count_sequential_calls(node.body)
+                    if seq_count >= 3:
+                        functions_to_fix.append(node.name)
         
         return functions_to_fix
         

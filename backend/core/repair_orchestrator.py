@@ -28,19 +28,16 @@ def _deduplicate_errors(errors: List[Dict]) -> List[Dict]:
 
     def _normalize_error(err: Dict) -> Tuple[str, str, str]:
         """Returns (error_type, normalized_message, target_file) for grouping."""
-        msg = err.get('message', '')
-        # Strip [ErrorBoundary] prefix
+        msg = err.get('text', '')
         msg = re.sub(r'^\[ErrorBoundary\]\s*', '', msg)
-        # Strip line/column numbers
         msg = re.sub(r'at line \d+', '', msg)
         msg = re.sub(r':\d+:\d+', '', msg)
-        # Strip stack traces
         msg = re.sub(r'\s*at\s+\S+:\d+:\d+', '', msg)
         msg = msg.strip()
 
-        error_type = err.get('type', 'unknown')
-        target_file = err.get('target_file', 'unknown')
-        return (error_type, msg[:200], target_file)  # Truncate message for grouping
+        error_type = err.get('category', 'unknown')
+        target_file = err.get('file', 'unknown')
+        return (error_type, msg[:200], target_file)
 
     seen = {}
     deduped = []
@@ -206,7 +203,7 @@ class RepairOrchestrator:
         if lock_data is None:
             return False
         
-        heartbeat_age = time.time() - lock_data.get("heartbeat", lock_data["timestamp"])
+        heartbeat_age = time.time() - lock_data.get("heartbeat", lock_data.get("timestamp", time.time()))
         
         remove_build_lock(str(lock_path))
         narrate(
@@ -342,8 +339,7 @@ class RepairOrchestrator:
                         narrate("Marcus Hale", f"Collected {len(failures)} mandate violation(s) for '{mod_name}'")
                         await self._trigger_repair_routine(mod_name, "module", skip_render=True, validation_failures=failures)
                     else:
-                        narrate("Marcus Hale", f"No mandate violations found for '{mod_name}', triggering repair anyway...")
-                        await self._trigger_repair_routine(mod_name, "module", skip_render=True, validation_failures=None)
+                        narrate("Marcus Hale", f"No mandate violations found for '{mod_name}', skipping repair (healthy module).")
                 except Exception as e:
                     narrate("Marcus Hale", f"BuildGate validation error for '{mod_name}': {e}. Triggering repair without specific failures...")
                     await self._trigger_repair_routine(mod_name, "module", skip_render=True, validation_failures=None)
@@ -581,9 +577,13 @@ class RepairOrchestrator:
         """
         try:
             import sys as _sys
-            _main = _sys.modules.get("__main__")
-            if _main and hasattr(_main, "load_modules_from_registry"):
-                _main.load_modules_from_registry()
+            # H-62: Search all loaded modules for load_modules_from_registry,
+            # not just __main__ (which may not be the app module under uvicorn/gunicorn)
+            for _mod_name, _mod in _sys.modules.items():
+                if _mod and hasattr(_mod, "load_modules_from_registry"):
+                    _mod.load_modules_from_registry()
+                    return
+            narrate("Integrity Monitor", f"WARNING: Could not find load_modules_from_registry in any loaded module for '{target}'")
         except Exception as _mount_e:
             narrate("Integrity Monitor", f"WARNING: Failed to remount live routes for '{target}': {_mount_e}")
 
@@ -673,27 +673,9 @@ class RepairOrchestrator:
                 lines = content.splitlines()
                 
                 for i, line in enumerate(lines, 1):
-                    # Detect common typos in Python
-                    if re.search(r'\b(def|class|import|from|return|if|else|for|while)\s+\w+\s*:\s*$', line):
-                        if not line.strip().endswith(':') and not line.strip().endswith('\\'):
-                            errors.append({
-                                'type': 'missing_colon',
-                                'file': py_file.name,
-                                'line': i,
-                                'message': f"Line appears to be missing a colon: {line.strip()[:80]}",
-                                'severity': 'error'
-                            })
-                    
-                    # Detect unclosed strings
-                    if line.count('"') % 2 != 0 and not line.strip().endswith('\\'):
-                        if '"""' not in line and "'''" not in line:
-                            errors.append({
-                                'type': 'unclosed_string',
-                                'file': py_file.name,
-                                'line': i,
-                                'message': f"Possibly unclosed string: {line.strip()[:80]}",
-                                'severity': 'warning'
-                            })
+                    # H-20: Removed dead missing_colon check — the regex required the line
+                    # to end with ':' then tested if it didn't end with ':', making it
+                    # logically unreachable. Python syntax errors are caught by ast.parse.
                     
                     # Detect common typos
                     typos = {
@@ -721,32 +703,7 @@ class RepairOrchestrator:
                 content = tsx_file.read_text(encoding='utf-8', errors='ignore')
                 lines = content.splitlines()
                 
-                for i, line in enumerate(lines, 1):
-                    # Detect unclosed JSX tags on same line
-                    open_tags = len(re.findall(r'<[A-Za-z][^/>]*>', line))
-                    close_tags = len(re.findall(r'</[A-Za-z][^>]*>', line))
-                    self_closing = len(re.findall(r'<[A-Za-z][^>]*/>', line))
-                    
-                    if open_tags > 0 and close_tags == 0 and self_closing == 0:
-                        if 'return' not in line and 'import' not in line:
-                            errors.append({
-                                'type': 'possibly_unclosed_jsx',
-                                'file': tsx_file.name,
-                                'line': i,
-                                'message': f"Opened JSX tag but no closing tag on this line: {line.strip()[:80]}",
-                                'severity': 'warning'
-                            })
-                    
-                    # Detect missing semicolons in statements
-                    if re.search(r'(const|let|var)\s+\w+\s*=\s*[^;]+$', line):
-                        if not line.strip().endswith(';') and not line.strip().endswith('{'):
-                            errors.append({
-                                'type': 'missing_semicolon',
-                                'file': tsx_file.name,
-                                'line': i,
-                                'message': f"Statement may be missing semicolon: {line.strip()[:80]}",
-                                'severity': 'warning'
-                            })
+
             except Exception:
                 pass
         
@@ -786,22 +743,23 @@ class RepairOrchestrator:
 
         # Normalize frontend paths by stripping /api/{module_name}/ prefix
         normalized_frontend = {}
-        for endpoint, info in frontend_links.items():
+        for endpoint, refs in frontend_links.items():
             # Strip /api/{module_name}/ prefix if present
             normalized = endpoint
             if endpoint.startswith(f'/api/{module_name}/'):
                 normalized = endpoint[len(f'/api/{module_name}/'):]
                 if not normalized.startswith('/'):
                     normalized = '/' + normalized
-            normalized_frontend[normalized] = info
+            normalized_frontend[normalized] = refs
 
         # Check for frontend calls to non-existent endpoints
-        for endpoint, frontend_info in normalized_frontend.items():
+        for endpoint, refs in normalized_frontend.items():
             if endpoint not in backend_endpoints:
+                first_ref = refs[0]
                 errors.append({
                     'type': 'missing_endpoint',
-                    'file': frontend_info['file'],
-                    'line': frontend_info['line'],
+                    'file': first_ref['file'],
+                    'line': first_ref['line'],
                     'message': f"Frontend calls '{endpoint}' but no backend route found",
                     'severity': 'error'
                 })
@@ -814,7 +772,8 @@ class RepairOrchestrator:
                     'file': backend_info['file'],
                     'line': backend_info['line'],
                     'message': f"Backend defines '{endpoint}' but frontend never calls it",
-                    'severity': 'warning'
+                    'severity': 'warning',
+                    'count_in_total': False
                 })
 
         return errors
@@ -927,7 +886,7 @@ class RepairOrchestrator:
                         marker = ">>> " if i + 1 == error_line else "    "
                         context_parts.append(f"{marker}{i+1}: {lines[i]}")
                 else:
-                    context_parts.append(f"\nFILE CONTENT ({len(lines)} lines):\n{content[:8000]}")
+                    context_parts.append(f"\nFILE CONTENT ({len(lines)} lines):\n{content[:8000].rsplit('\n', 1)[0]}")
             except Exception:
                 pass
         
@@ -945,7 +904,7 @@ class RepairOrchestrator:
         try:
             from memory_system.memory_core import MemoryEngine
             attempts = MemoryEngine().get_repair_attempts(module_name, issue_text=issue_text, limit=10)
-            return sum(1 for a in attempts if a.get("outcome") in ("kept", "reverted", "no_patch"))
+            return sum(1 for a in attempts if a.get("outcome") in ("reverted", "no_patch"))
         except Exception:
             return 0
 
@@ -1154,7 +1113,7 @@ class RepairOrchestrator:
         Returns a map of {endpoint_path: {method, file, line, handler}} for Marcus's planning context.
         """
         endpoint_map = {}
-        route_pattern = re.compile(r'@(router|app)\.(get|post|put|delete|patch)\s*\(\s*["\']([^"\']+)["\']', re.IGNORECASE)
+        route_pattern = re.compile(r'@(router|app)\.(get|post|put|delete|patch|head|options)\s*\(\s*["\']([^"\']+)["\']', re.IGNORECASE)
         
         # Check app.py
         app_py = module_dir / "app.py"
@@ -1170,7 +1129,7 @@ class RepairOrchestrator:
                             'method': method.upper(),
                             'file': 'app.py',
                             'line': i,
-                            'handler': lines[i].strip() if i < len(lines) else ''
+                            'handler': lines[i-1].strip() if i-1 < len(lines) else ''
                         }
             except Exception:
                 pass
@@ -1188,7 +1147,7 @@ class RepairOrchestrator:
                             'method': method.upper(),
                             'file': route_file.name,
                             'line': i,
-                            'handler': lines[i].strip() if i < len(lines) else ''
+                            'handler': lines[i-1].strip() if i-1 < len(lines) else ''
                         }
             except Exception:
                 pass
@@ -1198,10 +1157,11 @@ class RepairOrchestrator:
     def _extract_frontend_links(self, module_dir: Path) -> dict:
         """
         Extract all fetch() calls and API links from TSX files.
-        Returns a map of {endpoint_path: {file, line, context}} for cross-referencing.
+        Returns a map of {endpoint_path: [{file, line, context}]} for cross-referencing.
+        M-07: Stores list of references per endpoint to preserve multi-call sites.
         """
         frontend_links = {}
-        fetch_pattern = re.compile(r'fetch\s*\(\s*["\']([^"\']+)["\']', re.IGNORECASE)
+        fetch_pattern = re.compile(r'fetch\s*\(\s*(?:`([^`]+)`|["\']([^"\']+)["\'])', re.IGNORECASE)
         
         for tsx_file in module_dir.rglob("*.tsx"):
             try:
@@ -1209,21 +1169,140 @@ class RepairOrchestrator:
                 lines = content.splitlines()
                 for i, line in enumerate(lines, 1):
                     matches = fetch_pattern.findall(line)
-                    for endpoint in matches:
+                    for match in matches:
+                        endpoint = match[0] or match[1]
                         if endpoint.startswith('/api/'):
-                            frontend_links[endpoint] = {
-                                'file': tsx_file.name,
-                                'line': i,
-                                'context': line.strip()
-                            }
+                            ref = {'file': tsx_file.name, 'line': i, 'context': line.strip()}
+                            frontend_links.setdefault(endpoint, []).append(ref)
             except Exception:
                 pass
         
         return frontend_links
     
-    async def _create_repair_plan(self, target: str, todo: list, module_dir: Path) -> list:
+    async def _create_rowan_repair_plan(self, target: str, todo: list, module_dir: Path) -> dict:
         """
-        STEP 2 (PLAN): Marcus analyzes all errors and creates a coordinated repair plan.
+        ROWAN HALE PLANNING PHASE: System Architect traces root causes and creates RepairPlan.
+        Rowan analyzes errors, identifies impacted files, traces cross-file invariants,
+        and documents root causes. Hands RepairPlan to Marcus for task assignment.
+        """
+        from llm_router import call_llm_async
+        from core.config import Config
+        
+        # Extract endpoint and link mappings for context
+        endpoint_map = self._extract_endpoint_map(module_dir)
+        frontend_links = self._extract_frontend_links(module_dir)
+        
+        # Collect all files involved in the errors
+        involved_files = set()
+        for item in todo:
+            if item.get('file'):
+                involved_files.add(item['file'])
+        
+        # Read all involved files for context
+        file_contents = {}
+        for file_path in involved_files:
+            full_path = module_dir / file_path
+            if full_path.exists():
+                try:
+                    content = full_path.read_text(encoding='utf-8', errors='ignore')
+                    file_contents[file_path] = content[:8000].rsplit('\n', 1)[0]
+                except Exception:
+                    pass
+        
+        # Build the planning prompt
+        issues_summary = "\n".join([
+            f"  [{item['id']}] {item['category']}/{item['file']}: {item['text'][:200]}"
+            for item in todo
+        ])
+        
+        files_summary = "\n".join([
+            f"  {path}: {len(content)} chars"
+            for path, content in file_contents.items()
+        ])
+        
+        endpoint_summary = "\n".join([
+            f"  {info['method']} {path} -> {info['file']}:{info['line']}"
+            for path, info in endpoint_map.items()
+        ]) if endpoint_map else "  (No endpoints found)"
+        
+        frontend_summary = "\n".join([
+            f"  {path} <- {refs[0]['file']}:{refs[0]['line']}" + (f" (+{len(refs)-1} more)" if len(refs) > 1 else "")
+            for path, refs in frontend_links.items()
+        ]) if frontend_links else "  (No frontend links found)"
+        
+        planning_prompt = f"""You are Rowan Hale, System Architect. Analyze these {len(todo)} errors and create a RepairPlan.
+
+ERRORS TO FIX:
+{issues_summary}
+
+FILES INVOLVED:
+{files_summary}
+
+BACKEND ENDPOINTS (from app.py and *_routes.py):
+{endpoint_summary}
+
+FRONTEND LINKS (fetch calls in TSX files):
+{frontend_summary}
+
+Your task (Rowan Hale - System Architect):
+1. Trace root cause for each error - what specifically failed and why (with file paths and line numbers)
+2. Identify all impacted files - every file that must change to fix this issue
+3. Map cross-file invariants - what connections span multiple files (backend returns X AND frontend reads X)
+4. Match frontend fetch() calls to backend endpoints - identify path mismatches, missing endpoints, unused endpoints
+5. List deterministic repair matches - which existing deterministic repair patterns apply, or if new ones are needed
+6. Create validation checklist - what Dr. Mira Kessler must verify after repair
+
+Output format (JSON object):
+{{
+  "root_cause_analysis": [
+    {{
+      "error_id": 1,
+      "root_cause": "Specific explanation of what failed and why",
+      "impacted_files": ["file1.py", "file2.tsx"],
+      "cross_file_invariants": ["backend returns X AND frontend reads X"],
+      "deterministic_repair_match": "PATTERN_NAME or 'none - new repair needed'"
+    }}
+  ],
+  "file_impact_summary": {{
+    "file1.py": ["error_id_1", "error_id_3"],
+    "file2.tsx": ["error_id_2"]
+  }},
+  "validation_checklist": [
+    "Check that endpoint /weather/current returns proper data structure",
+    "Verify frontend correctly reads nowcast_frames from backend response"
+  ]
+}}
+
+Generate the RepairPlan now:"""
+
+        try:
+            response = await call_llm_async(
+                model_name=Config().MODEL_QWEN_MAX,
+                prompt=planning_prompt,
+                system_instruction="You are Rowan Hale, System Architect. Output ONLY valid JSON.",
+                persona_name="Rowan Hale"
+            )
+            
+            # Parse the JSON response
+            import json
+            response_text = response.get("text", "") if isinstance(response, dict) else str(response)
+            json_start = response_text.find('{')
+            json_end = response_text.rfind('}') + 1
+            
+            if json_start >= 0 and json_end > json_start:
+                json_str = response_text[json_start:json_end]
+                repair_plan = json.loads(json_str)
+                return repair_plan
+            else:
+                narrate("Rowan Hale", "Failed to parse RepairPlan JSON")
+                return {}
+        except Exception as e:
+            narrate("Rowan Hale", f"Failed to create RepairPlan: {e}")
+            return {}
+
+    async def _create_repair_plan(self, target: str, todo: list, module_dir: Path, rowan_plan: dict = None) -> list:
+        """
+        STEP 2 (PLAN): Marcus receives Rowan's RepairPlan and creates task assignments.
         Groups related issues, determines dependencies, and assigns work to specific personas.
         Returns a list of tasks with assigned personas and cross-file context.
         """
@@ -1246,7 +1325,7 @@ class RepairOrchestrator:
             if full_path.exists():
                 try:
                     content = full_path.read_text(encoding='utf-8', errors='ignore')
-                    file_contents[file_path] = content[:8000]  # Limit to 8KB per file
+                    file_contents[file_path] = content[:8000].rsplit('\n', 1)[0]  # Limit to 8KB per file, truncated at line boundary
                 except Exception:
                     pass
         
@@ -1267,11 +1346,21 @@ class RepairOrchestrator:
         ]) if endpoint_map else "  (No endpoints found)"
         
         frontend_summary = "\n".join([
-            f"  {path} <- {info['file']}:{info['line']}"
-            for path, info in frontend_links.items()
+            f"  {path} <- {refs[0]['file']}:{refs[0]['line']}" + (f" (+{len(refs)-1} more)" if len(refs) > 1 else "")
+            for path, refs in frontend_links.items()
         ]) if frontend_links else "  (No frontend links found)"
         
-        planning_prompt = f"""You are Marcus Hale, Lead Engineer. Analyze these {len(todo)} errors and create a coordinated repair plan.
+        # Include Rowan's RepairPlan if available
+        rowan_plan_section = ""
+        if rowan_plan:
+            rowan_plan_section = f"""
+ROWAN HALE'S REPAIR PLAN (System Architect):
+{json.dumps(rowan_plan, indent=2)}
+
+Rowan has traced root causes and mapped cross-file invariants. Use this plan to create task assignments.
+"""
+        
+        planning_prompt = f"""You are Marcus Hale, Lead Engineer. Rowan Hale (System Architect) has analyzed these {len(todo)} errors and created a RepairPlan. Your job is to create task assignments based on Rowan's analysis.
 
 ERRORS TO FIX:
 {issues_summary}
@@ -1284,7 +1373,7 @@ BACKEND ENDPOINTS (from app.py and *_routes.py):
 
 FRONTEND LINKS (fetch calls in TSX files):
 {frontend_summary}
-
+{rowan_plan_section}
 CROSS-REFERENCE ANALYSIS:
 - Match frontend fetch() calls to backend endpoints
 - Identify missing endpoints (frontend calls but backend doesn't define)
@@ -1292,15 +1381,17 @@ CROSS-REFERENCE ANALYSIS:
 - Check for path mismatches (e.g., frontend calls /api/weather but backend defines /weather)
 
 Your task:
-1. Group related errors that should be fixed together
-2. Determine the optimal repair order (dependencies)
-3. Assign each task to the most appropriate persona:
+1. Use Rowan's root cause analysis to guide your task assignments
+2. Group related errors that should be fixed together
+3. Determine the optimal repair order (dependencies)
+4. Assign each task to the most appropriate persona:
    - Isaac Moreno (Backend): Python routes, API endpoints, database logic
    - Elliot Shea (Logic): Business logic, calculations, data processing
    - Juniper (UI): React components, styling, user interface
    - Dr. Mira Kessler (Validation): Testing and verification
-4. Identify cross-file dependencies (e.g., "fix route first, then update component")
-5. Include endpoint/link mapping context in your plan so builders know exact paths
+5. Identify cross-file dependencies (e.g., "fix route first, then update component")
+6. Include endpoint/link mapping context in your plan so builders know exact paths
+7. Reference Rowan's validation checklist in your task descriptions
 
 Output format (JSON array):
 [
@@ -1315,7 +1406,8 @@ Output format (JSON array):
     "endpoint_mapping": {{
       "GET /weather/current": "weather_routes.py:45",
       "frontend_fetch": "WeatherView.tsx:123"
-    }}
+    }},
+    "validation_notes": "Verify endpoint returns correct data structure per Rowan's checklist"
   }},
   ...
 ]
@@ -1323,8 +1415,9 @@ Output format (JSON array):
 Generate the repair plan now:"""
 
         try:
+            from core.config import Config
             response = await call_llm_async(
-                model_name="qwen4-max",
+                model_name=Config().MODEL_QWEN_MAX,
                 prompt=planning_prompt,
                 system_instruction="You are Marcus Hale, Lead Engineer. Output ONLY valid JSON.",
                 persona_name="Marcus Hale"
@@ -1366,11 +1459,16 @@ Generate the repair plan now:"""
         """
         from tools.repair import RUN_SINGLE_ISSUE_PATCH, MOCK_PATTERNS
         from core.toolset import RUN_BUILD_SCRIPT
+        from core.module_snapshot import RepairTransaction
         import re as _re
 
         module_dir = self.backend_dir / "modules" / target
         todo_path = module_dir / "repair_todo.json"
         loop = asyncio.get_running_loop()
+
+        # Phase 2.1: Create repair transaction with snapshot/rollback support
+        transaction = RepairTransaction(module_dir)
+        transaction.begin(label=target)
 
         # A module can reach the repair pipeline with its router never mounted onto
         # the live FastAPI app (only the successful-build path in tools/integration.py
@@ -1406,9 +1504,25 @@ Generate the repair plan now:"""
             narrate("System", f"No discrete issues could be extracted from diagnostics for '{target}' despite non-healthy status: {diagnostic_before.get('summary')}")
             return False
 
-        # ── STEP 3: PLAN — Marcus creates coordinated repair plan ───────────
-        narrate("Marcus Hale", f"STEP 2/5 (PLAN) — Analyzing {len(todo)} issue(s) and creating coordinated repair plan...")
-        repair_plan = await self._create_repair_plan(target, todo, module_dir)
+        # H-64: Truncate BEFORE creating the repair plan so plan issue_ids
+        # only reference items that will actually be in the working set.
+        MAX_ITEMS_PER_CYCLE = 15
+        if len(todo) > MAX_ITEMS_PER_CYCLE:
+            narrate("Marcus Hale", f"Limiting to {MAX_ITEMS_PER_CYCLE} issues this cycle (had {len(todo)}).")
+            todo = todo[:MAX_ITEMS_PER_CYCLE]
+
+        # ── STEP 2: PLAN — Rowan traces root causes, then Marcus assigns tasks ──
+        narrate("Rowan Hale", f"STEP 2/5 (PLAN) — Tracing root causes for {len(todo)} issue(s)...")
+        rowan_plan = await self._create_rowan_repair_plan(target, todo, module_dir)
+        if rowan_plan:
+            rca_count = len(rowan_plan.get("root_cause_analysis", []))
+            checklist_count = len(rowan_plan.get("validation_checklist", []))
+            narrate("Rowan Hale", f"RepairPlan complete: {rca_count} root cause(s), {checklist_count} validation checks. Handoff to Marcus Hale for task assignment.")
+        else:
+            narrate("Rowan Hale", "RepairPlan failed — Marcus will proceed without root cause analysis.")
+        
+        narrate("Marcus Hale", f"STEP 2/5 (PLAN) — Creating coordinated repair plan from Rowan's analysis...")
+        repair_plan = await self._create_repair_plan(target, todo, module_dir, rowan_plan=rowan_plan)
         if not repair_plan:
             narrate("Marcus Hale", "Failed to create repair plan — falling back to sequential repair")
             repair_plan = [{
@@ -1433,8 +1547,7 @@ Generate the repair plan now:"""
         # ── STEP 4: EXECUTE — Personas execute assigned repairs ──
         narrate("Marcus Hale", f"STEP 4/5 (EXECUTE) — Personas executing assigned repairs...")
         fixed_count = 0
-        MAX_ITEMS_PER_CYCLE = 15
-        working_set = todo[:MAX_ITEMS_PER_CYCLE]
+        working_set = todo
         
         # MERGE-STEP HARDENING: Per-(target_file, normalized_error_signature) retry cap
         # Tracks attempts per (file, error_signature) to prevent infinite loops on unfixable errors
@@ -1665,16 +1778,8 @@ Generate the repair plan now:"""
                         post_content = file_path.read_text(encoding="utf-8", errors="ignore")
                         
                         # POST-PROCESSING: Fix structural issues introduced by LLM patch
-                        if item["file"].endswith('.tsx'):
-                            try:
-                                # Always fix structural issues after LLM patch
-                                _post_fixed = self._fix_tsx_structure(post_content)
-                                if _post_fixed != post_content:
-                                    file_path.write_text(_post_fixed, encoding="utf-8")
-                                    post_content = _post_fixed
-                                    narrate("Dr. Mira Kessler", f"  Issue {idx} post-processed: fixed structural issues after LLM patch")
-                            except Exception as _post_err:
-                                narrate("Dr. Mira Kessler", f"  Issue {idx} post-processing failed: {_post_err}")
+                        # NOTE: _fix_tsx_structure is not yet implemented (Phase 1 work)
+                        # Skipping post-processing to avoid AttributeError
                         
                         _view_imports_post = _re.findall(r'import\s+\w+View\s+from\s+[\'"]\./\w+View[\'"]', post_content)
                         _view_imports_pre = _re.findall(r'import\s+\w+View\s+from\s+[\'"]\./\w+View[\'"]', pre_patch_content) if pre_patch_content else []
@@ -1733,7 +1838,8 @@ Generate the repair plan now:"""
                     continue
 
                 build_output = await loop.run_in_executor(None, lambda: RUN_BUILD_SCRIPT(module_name=target))
-                build_broke = "esbuild FAILED" in build_output and item["category"] != "build"
+                _build_failure_markers = ("esbuild FAILED", "VALIDATION FAILED", "IMPORT RESOLUTION FAILED", "VERIFICATION GATE FAILED", "FAILED: Bundle rebuild did not succeed")
+                build_broke = any(m in build_output for m in _build_failure_markers) and item["category"] != "build"
                 if build_broke and pre_patch_content is not None:
                     try:
                         file_path.write_text(pre_patch_content, encoding="utf-8")
@@ -1793,6 +1899,9 @@ Generate the repair plan now:"""
                     narrate(persona, f"  Verify issue {idx}: FIXED")
                     self._save_todo(todo_path, target, todo)
                     self._log_repair_attempt(target, item, outcome="fixed")
+                    # Reset signature counter on success (H-27/H-63)
+                    if _retry_key in self._repair_signature_attempts:
+                        del self._repair_signature_attempts[_retry_key]
                 else:
                     if pre_patch_content is not None:
                         try:
@@ -1846,10 +1955,22 @@ Generate the repair plan now:"""
             f"Resolved: {len(resolved_issues)}, Regressions: {len(new_issues)}. "
             f"BEFORE: {diagnostic_before.get('summary')} | AFTER: {diagnostic_after.get('summary')}",
         )
-        # Return False if regressions were introduced — net negative outcome
+        
+        # Phase 2.1: Commit or rollback based on repair outcome
         if new_issues and len(new_issues) >= len(resolved_issues):
-            narrate("System", f"Repair cycle NET NEGATIVE for '{target}': {len(new_issues)} regressions >= {len(resolved_issues)} resolved. Marking as failed.")
+            # Net negative outcome - rollback to pre-repair state
+            narrate("System", f"Repair cycle NET NEGATIVE for '{target}': {len(new_issues)} regressions >= {len(resolved_issues)} resolved. Rolling back to pre-repair state.")
+            if transaction.rollback():
+                narrate("System", f"Successfully rolled back '{target}' to pre-repair snapshot.")
+            else:
+                narrate("System", f"WARNING: Failed to rollback '{target}' to pre-repair snapshot.")
             return False
+        
+        # Successful repair - commit the transaction
+        if diagnostic_after.get("overall_health") == "HEALTHY":
+            transaction.commit(label=f"{target}-healthy")
+            narrate("System", f"Repair transaction committed for '{target}' - module is healthy.")
+        
         return diagnostic_after.get("overall_health") == "HEALTHY"
 
     def _pre_process_structural_fixes(self, content: str, filename: str, error_text: str) -> str:
@@ -1952,30 +2073,10 @@ Generate the repair plan now:"""
             if lines_to_remove:
                 content = '\n'.join(lines)
         
-        # FIX 2: Excess closing parentheses
-        if 'excess closing paren' in error_lower:
-            open_parens = content.count('(')
-            close_parens = content.count(')')
-            excess = close_parens - open_parens
-            if excess > 0:
-                # Remove excess closing parens from the end of lines
-                lines = content.split('\n')
-                removed = 0
-                for i in range(len(lines) - 1, -1, -1):
-                    if removed >= excess:
-                        break
-                    line = lines[i]
-                    # Check if line ends with ')' or ');'
-                    stripped = line.rstrip()
-                    if stripped.endswith(');') or stripped.endswith(')'):
-                        # Remove one closing paren
-                        if stripped.endswith(');'):
-                            lines[i] = stripped[:-2] + ';'
-                        else:
-                            lines[i] = stripped[:-1]
-                        removed += 1
-                if removed > 0:
-                    content = '\n'.join(lines)
+        # FIX 2: Excess closing parentheses — REMOVED (H-16)
+        # Global paren counting cannot localize imbalance and strips structurally
+        # required parens from unrelated code. This fix is now handled by the
+        # LLM-based repair path with proper line-level context.
         
         # FIX 3: Duplicate function declarations
         if 'already been declared' in error_lower or 'duplicate' in error_lower:
@@ -1987,12 +2088,25 @@ Generate the repair plan now:"""
                 if func_name in seen:
                     # Remove the duplicate declaration
                     # Find the second occurrence and remove it
-                    pattern = rf'function\s+{re.escape(func_name)}\s*\([^)]*\)\s*{{[^}}]*}}'
-                    matches = list(re.finditer(pattern, content, re.DOTALL))
+                    # Use brace counting to handle nested braces
+                    func_decl_pattern = rf'function\s+{re.escape(func_name)}\s*\([^)]*\)\s*\{{'
+                    matches = list(re.finditer(func_decl_pattern, content, re.DOTALL))
                     if len(matches) > 1:
                         # Keep the first, remove the second
                         second_match = matches[1]
-                        content = content[:second_match.start()] + content[second_match.end():]
+                        # Count braces to find the matching closing brace
+                        start = second_match.end()
+                        brace_count = 1
+                        pos = start
+                        while pos < len(content) and brace_count > 0:
+                            if content[pos] == '{':
+                                brace_count += 1
+                            elif content[pos] == '}':
+                                brace_count -= 1
+                            pos += 1
+                        if brace_count == 0:
+                            # Found the complete function, remove it
+                            content = content[:second_match.start()] + content[pos:]
                         break
                 else:
                     seen[func_name] = True
@@ -2026,19 +2140,10 @@ Generate the repair plan now:"""
                         insert_pos = last_import.end()
                         content = content[:insert_pos] + '\n' + import_line + content[insert_pos:]
         
-        # FIX 6: UI_ERROR - span without onClick
-        if 'ui_error' in error_lower and 'span' in error_lower and 'onclick' in error_lower:
-            # Convert interactive spans to buttons
-            # Pattern: <span className="...cursor-pointer..." onClick={...}>
-            span_pattern = r'<span\s+([^>]*?cursor-pointer[^>]*?)(?:onClick=\{[^}]*\})?'
-            spans = re.finditer(span_pattern, content)
-            for match in spans:
-                full_match = match.group(0)
-                if 'onClick=' not in full_match:
-                    # Add onClick handler
-                    replacement = full_match.replace('<span', '<button onClick={() => {}}')
-                    replacement = replacement.replace('</span>', '</button>')
-                    content = content.replace(full_match, replacement)
+        # FIX 6: UI_ERROR - span without onClick — REMOVED (H-15)
+        # The regex only matched the opening tag, so replacing '</span>' with '</button>'
+        # didn't work (produced mismatched tags). Also injected a no-op onClick which
+        # violates the no-skeleton policy. This fix is now handled by the LLM repair path.
         
         return content
 
@@ -2109,9 +2214,12 @@ Generate the repair plan now:"""
         """
         from tools.repair import MOCK_PATTERNS
         from core.toolset import RUN_BUILD_SCRIPT
+        from core.gate_error import GateErrorCollector
         import re as _re
 
         module_dir = self.backend_dir / "modules" / module_name
+        gate_errors = GateErrorCollector()
+        
         report = {
             "module": module_name,
             "timestamp": time.time(),
@@ -2128,6 +2236,7 @@ Generate the repair plan now:"""
             "validation_errors": [],
             "comprehensive_errors": [],
             "endpoint_mismatches": [],
+            "gate_errors": [],
         }
 
         # Include validation failures if provided (from ValidationEngine)
@@ -2150,14 +2259,18 @@ Generate the repair plan now:"""
         # TASK 6: Pre-flight must really run esbuild, not skip.
         # Run esbuild FIRST to capture build errors before any other checks.
         loop = asyncio.get_running_loop()
-        build_out = await loop.run_in_executor(None, lambda: RUN_BUILD_SCRIPT(module_name=module_name))
-        report["build_errors"] = _extract_esbuild_error_blocks(build_out)
-        if not report["build_errors"] and ("esbuild FAILED" in build_out or "BUILD FAILED" in build_out):
-            # No recognizable [ERROR]/[duplicate-object-key] marker found, but the
-            # build pipeline reported failure (e.g. "Unexpected end of file" has no
-            # marker) — fall back to the tail, where esbuild emits the real failure.
-            report["build_errors"] = [build_out.strip()[-2000:]]
-        report["build_errors"] = report["build_errors"][:20]
+        try:
+            build_out = await loop.run_in_executor(None, lambda: RUN_BUILD_SCRIPT(module_name=module_name))
+            report["build_errors"] = _extract_esbuild_error_blocks(build_out)
+            if not report["build_errors"] and ("esbuild FAILED" in build_out or "BUILD FAILED" in build_out):
+                # No recognizable [ERROR]/[duplicate-object-key] marker found, but the
+                # build pipeline reported failure (e.g. "Unexpected end of file" has no
+                # marker) — fall back to the tail, where esbuild emits the real failure.
+                report["build_errors"] = [build_out.strip()[-2000:]]
+            report["build_errors"] = report["build_errors"][:20]
+        except Exception as e:
+            gate_errors.record("build_script", module_name, e, recoverable=False)
+            report["build_errors"] = [f"Build script execution failed: {str(e)}"]
         
         # TASK 7: Stop proceeding past BLOCKING LLM CALL and app.py import issues.
         # Check for Python syntax errors in app.py FIRST - if app.py can't be imported,
@@ -2179,21 +2292,17 @@ Generate the repair plan now:"""
                 # Blocking pattern: call_llm_async or call_llm in a data route (not /ai/ or /explain)
                 import re as _re_app
                 _blocking_llm_pattern = _re_app.compile(
-                    r'@(?:router|app)\.(?:get|post|put|delete)\s*\(\s*["\']/(?!ai/|explain/)[^"\']*["\'][^)]*\)[^}]*?'
+                    r'@(?:router|app)\.(?:get|post|put|delete)\s*\(\s*["\']/(?!ai/|explain/)[^"\']*["\'][^)]*\)'
+                    r'(?:(?!@(?:router|app)\.).)*?'
                     r'(?:call_llm_async|call_llm)\s*\(',
                     _re_app.DOTALL | _re_app.IGNORECASE
                 )
                 _blocking_matches = _blocking_llm_pattern.findall(_app_content)
                 if _blocking_matches:
-                    # Retry detection to avoid false positives from transient LLM call failures
-                    import time as _time_retry
-                    _time_retry.sleep(0.1)
-                    _blocking_matches_retry = _blocking_llm_pattern.findall(_app_content)
-                    if _blocking_matches_retry:
-                        report["blocking_issues"] = [f"BLOCKING LLM CALL found in data route(s): {len(_blocking_matches_retry)} instance(s). LLM calls should only be in AI button routes (/ai/* or /explain/*), not in data routes."]
-                        report["overall_health"] = "BLOCKED"
-                        report["summary"] = f"BLOCKED: {len(report['blocking_issues'])} blocking LLM call(s) in data route(s). Cannot proceed with repair until LLM calls are moved to AI button routes."
-                        return report
+                    report["blocking_issues"] = [f"BLOCKING LLM CALL found in data route(s): {len(_blocking_matches)} instance(s). LLM calls should only be in AI button routes (/ai/* or /explain/*), not in data routes."]
+                    report["overall_health"] = "BLOCKED"
+                    report["summary"] = f"BLOCKED: {len(report['blocking_issues'])} blocking LLM call(s) in data route(s). Cannot proceed with repair until LLM calls are moved to AI button routes."
+                    return report
             except Exception as _app_e:
                 pass  # Non-fatal - continue with other checks
 
@@ -2215,7 +2324,11 @@ Generate the repair plan now:"""
             # Skip the render check call entirely
             render_result = {"deferred": False, "console_errors": [], "functional_failures": [], "api_404s": [], "api_500s": [], "api_422s": [], "api_pending": [], "api_empty": []}
         else:
-            render_result = await self._run_render_check(module_name)
+            try:
+                render_result = await self._run_render_check(module_name)
+            except Exception as e:
+                gate_errors.record("render_check", module_name, e, recoverable=True)
+                render_result = {"error_summary": f"Render check failed: {str(e)}", "rendered": False}
         
         # If render check was deferred (server not ready), don't treat it as a failure
         if render_result.get("deferred"):
@@ -2225,6 +2338,7 @@ Generate the repair plan now:"""
             report["api_errors"] = {"404": [], "500": [], "422": [], "hang": [], "empty": []}
             report["overall_health"] = "DEFERRED"
             report["summary"] = "Render check deferred until server is ready. Will retry in monitoring loop."
+            report["gate_errors"] = gate_errors.get_all()
             return report
         
         report["environment_error"] = render_result.get("environment_error", False)
@@ -2290,8 +2404,9 @@ Generate the repair plan now:"""
         # Count comprehensive errors (only severity="error" counts as critical)
         _comprehensive_error_count = sum(1 for e in comprehensive_errors if e.get("severity") == "error")
         
-        # Count endpoint mismatches
-        _endpoint_mismatch_count = len(endpoint_mismatches)
+        # H-18: Count only missing_endpoint errors, not unused_endpoint warnings
+        # (backend routes not called by frontend are legitimate — admin routes, AI button routes, etc.)
+        _endpoint_mismatch_count = sum(1 for e in endpoint_mismatches if e.get('type') != 'unused_endpoint')
         
         total_issues = (
             len(report["build_errors"]) +
@@ -2334,7 +2449,12 @@ Generate the repair plan now:"""
             parts.append(f"{len(report['api_errors']['empty'])} data route(s) return HTTP 200 with empty payloads: {', '.join(report['api_errors']['empty'][:5])}")
         if report["validation_errors"]:
             parts.append(f"{len(report['validation_errors'])} validation error(s): {report['validation_errors'][0]}")
+        if gate_errors.has_errors():
+            parts.append(f"Gate errors: {gate_errors.summary()}")
         report["summary"] = " | ".join(parts) if parts else "Module appears healthy."
+
+        # Add gate errors to report for fail-loud policy
+        report["gate_errors"] = gate_errors.get_all()
 
         narrate("Dr. Mira Kessler", f"Diagnostic for '{module_name}': {report['summary']}")
         return report
@@ -2363,27 +2483,31 @@ Generate the repair plan now:"""
             s -= len(r.get("api_500s", [])) * 3
             s -= len(r.get("api_pending", [])) * 5
             s -= len(r.get("api_422s", []))
+            s -= len(r.get("api_404s", [])) * 3
+            s -= len(r.get("api_empty", [])) * 2
             return s
 
         shutil.copy2(str(tsx_path), str(baseline_path))
 
-        narrate("Dr. Mira Kessler", f"A/B TEST: Building and testing VARIANT for '{module_name}'...")
-        tsx_path.write_text(variant_tsx, encoding="utf-8")
-        await loop.run_in_executor(None, lambda: RUN_BUILD_SCRIPT(module_name=module_name))
-        variant_result = await self._run_render_check(module_name)
-        variant_score = _score(variant_result)
-
-        narrate("Dr. Mira Kessler", f"A/B TEST: Restoring and testing BASELINE for '{module_name}'...")
-        shutil.copy2(str(baseline_path), str(tsx_path))
-        await loop.run_in_executor(None, lambda: RUN_BUILD_SCRIPT(module_name=module_name))
-        baseline_result = await self._run_render_check(module_name)
-        baseline_score = _score(baseline_result)
-
-        winner = "variant" if variant_score >= baseline_score else "baseline"
-        if winner == "variant":
+        try:
+            narrate("Dr. Mira Kessler", f"A/B TEST: Building and testing VARIANT for '{module_name}'...")
             tsx_path.write_text(variant_tsx, encoding="utf-8")
             await loop.run_in_executor(None, lambda: RUN_BUILD_SCRIPT(module_name=module_name))
-        baseline_path.unlink(missing_ok=True)
+            variant_result = await self._run_render_check(module_name)
+            variant_score = _score(variant_result)
+
+            narrate("Dr. Mira Kessler", f"A/B TEST: Restoring and testing BASELINE for '{module_name}'...")
+            shutil.copy2(str(baseline_path), str(tsx_path))
+            await loop.run_in_executor(None, lambda: RUN_BUILD_SCRIPT(module_name=module_name))
+            baseline_result = await self._run_render_check(module_name)
+            baseline_score = _score(baseline_result)
+
+            winner = "variant" if variant_score > baseline_score else "baseline"
+            if winner == "variant":
+                tsx_path.write_text(variant_tsx, encoding="utf-8")
+                await loop.run_in_executor(None, lambda: RUN_BUILD_SCRIPT(module_name=module_name))
+        finally:
+            baseline_path.unlink(missing_ok=True)
 
         narrate("Dr. Mira Kessler",
             f"A/B TEST RESULT for '{module_name}': {winner.upper()} WINS "

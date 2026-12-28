@@ -2939,13 +2939,70 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
             except Exception:
                 pass
 
-            # Multi-phase planning: identify structure first, then get detailed patterns per view
+            # Multi-phase planning: Rowan maps wiring FIRST, then Marcus designs structure
             import json as _json
             
-            # Phase 1: Identify views and env_vars
+            # Phase 0: ROWAN HALE WIRING PLAN — System Architect maps wiring before anyone designs
+            _rowan_wiring_plan = ""
+            narrate("Rowan Hale", f"Initiating system architecture wiring plan for '{module_name}'...")
+            _rowan_prompt = (
+                f"TASK: {prompt}\n\n"
+                f"You are Rowan Hale, System Architect. Map the complete wiring for module '{module_name}' BEFORE anyone designs or builds.\n\n"
+                f"OUTPUT FORMAT (JSON):\n"
+                f"{{\n"
+                f'  "file_manifest": ["app.py", "index.tsx", "index.html", ".env", "module.json", ...],\n'
+                f'  "route_manifest": [\n'
+                f'    {{"method": "GET", "path": "/api/module/view/data", "request_params": {{"lat": "float", "lon": "float"}}, "response_shape": {{"field": "type"}}, "data_source": "https://api.example.com"}}\n'
+                f'  ],\n'
+                f'  "import_manifest": [\n'
+                f'    {{"icon": "Map", "alias": "MapIcon", "used_in": ["index.tsx", "components/Map.tsx"]}}\n'
+                f'  ],\n'
+                f'  "data_contract_manifest": [\n'
+                f'    {{"field": "temperature", "frontend_reads": "View.tsx:42", "source_api": "OpenWeatherMap", "backend_returns": "routes/weather.py:15"}}\n'
+                f'  ],\n'
+                f'  "cross_file_invariants": [\n'
+                f'    "backend returns nowcast_frames AND frontend reads radar.nowcast AND frontend merges with isForecast:true"\n'
+                f'  ],\n'
+                f'  "pitfall_manifest": [\n'
+                f'    "lucide-react Map icon MUST be aliased to MapIcon — native JS constructor conflict"\n'
+                f'  ]\n'
+                f"}}\n\n"
+                f"RULES:\n"
+                f"1. FILE MANIFEST: List EVERY file to create (app.py, index.tsx, each component/*.tsx, each router/*.py, .env, module.json, index.html, styles.css)\n"
+                f"2. ROUTE MANIFEST: List EVERY backend endpoint with method, path, request params, response shape, data sources called\n"
+                f"3. IMPORT MANIFEST: List EVERY lucide-react icon used across ALL files with alias rules (Map -> MapIcon, Navigation -> NavigationIcon, etc.)\n"
+                f"4. DATA CONTRACT MANIFEST: List EVERY field the frontend reads from backend responses, with source API\n"
+                f"5. CROSS-FILE INVARIANTS: List EVERY invariant spanning multiple files (backend returns X AND frontend reads X)\n"
+                f"6. PITFALL MANIFEST: List EVERY known recurring failure mode to guard against\n"
+                f"7. OUTPUT ONLY VALID JSON. NO markdown, NO explanations.\n"
+                f"{_planner_rules}"
+            )
+            
+            try:
+                _rowan_res = await asyncio.wait_for(
+                    call_llm_async(config.MODEL_QWEN_MAX, _rowan_prompt, system_instruction="You are Rowan Hale, System Architect. You produce plans, not code. Output ONLY valid JSON.", max_tokens=8192, persona_name="Rowan Hale", history=None, blocked_models=BUILD_BLOCKED_MODELS, disable_search=True),
+                    timeout=120.0
+                )
+                _rowan_text = _rowan_res.get("text", "")
+                _rowan_text = re.sub(r'^```(?:json)?\s*', '', _rowan_text.strip())
+                _rowan_text = re.sub(r'\s*```$', '', _rowan_text.strip())
+                _rowan_plan = _json.loads(_rowan_text)
+                _file_count = len(_rowan_plan.get('file_manifest', []))
+                _route_count = len(_rowan_plan.get('route_manifest', []))
+                _contract_count = len(_rowan_plan.get('data_contract_manifest', []))
+                _invariant_count = len(_rowan_plan.get('cross_file_invariants', []))
+                narrate("Rowan Hale", f"WiringPlan complete: {_file_count} files, {_route_count} routes, {_contract_count} data contracts, {_invariant_count} cross-file invariants. Handoff to Marcus Hale for design refinement and delegation.")
+                _rowan_wiring_plan = _rowan_text
+            except asyncio.TimeoutError:
+                narrate("Rowan Hale", "WiringPlan TIMEOUT after 120s — Marcus will proceed without wiring plan")
+            except Exception as e:
+                narrate("Rowan Hale", f"WiringPlan failed ({e}) — Marcus will proceed without wiring plan")
+            
+            # Phase 1: Identify views and env_vars (Marcus receives Rowan's WiringPlan)
+            _rowan_context = f"\n\nROWAN HALE'S WIRING PLAN (System Architect):\n{_rowan_wiring_plan}\nUse this wiring plan to inform your architecture decisions.\n" if _rowan_wiring_plan else ""
             structure_prompt = (
                 f"TASK: {prompt}\n\n"
-                f"Act as Marcus Hale, Lead Engineer. Identify the VIEWS (pages) and ENV_VARS needed for module '{module_name}'.\n\n"
+                f"Act as Marcus Hale, Lead Engineer. Rowan Hale (System Architect) has mapped the wiring. Identify the VIEWS (pages) and ENV_VARS needed for module '{module_name}'.\n\n"
                 f"OUTPUT FORMAT (JSON):\n"
                 f"{{\n"
                 f'  "views": [\n'
@@ -7325,6 +7382,48 @@ FIXED LINES:"""
                             if not re.search(r'\breturn\b', c_text):
                                 _is_truncated = True
                                 narrate("Juniper Ryle", f"DOMAIN [{v_idx+1}/{len(extracted_views)}]: TRUNCATION detected in '{view_name}' — component body contains zero `return` statements (generation stopped before any JSX was emitted). Forcing regeneration.")
+                        
+                        # STRUCTURAL VALIDATION: Check for malformed async/await patterns
+                        if not _is_truncated:
+                            # ORPHANED FETCH CHECK: detect method: 'POST' without preceding fetch() call
+                            if re.search(r"^\s*method:\s*['\"]POST['\"]", c_text, re.MULTILINE):
+                                # Check if there's a fetch() call before each method: line
+                                lines = c_text.split('\n')
+                                for i, line in enumerate(lines):
+                                    if re.match(r"^\s*method:\s*['\"]POST['\"]", line):
+                                        # Look backwards for fetch( in previous lines
+                                        has_fetch = False
+                                        for j in range(max(0, i-5), i):
+                                            if 'fetch(' in lines[j]:
+                                                has_fetch = True
+                                                break
+                                        if not has_fetch:
+                                            _is_truncated = True
+                                            narrate("Juniper Ryle", f"DOMAIN [{v_idx+1}/{len(extracted_views)}]: STRUCTURAL ERROR in '{view_name}' — orphaned fetch options (method: 'POST' without fetch() call) at line {i+1}. Forcing regeneration.")
+                                            break
+                        
+                        if not _is_truncated:
+                            # AWAIT IN NON-ASYNC CHECK: detect await outside async function
+                            lines = c_text.split('\n')
+                            in_async_func = False
+                            brace_depth = 0
+                            for i, line in enumerate(lines):
+                                # Track async function boundaries
+                                if re.search(r'(?:async\s+)?function\s+\w+\s*\(|(?:const|let|var)\s+\w+\s*=\s*async\s*\(', line):
+                                    in_async_func = 'async' in line
+                                    brace_depth = 0
+                                
+                                # Count braces to track function scope
+                                brace_depth += line.count('{') - line.count('}')
+                                if brace_depth < 0:
+                                    in_async_func = False
+                                
+                                # Check for await outside async
+                                if 'await ' in line and not in_async_func:
+                                    _is_truncated = True
+                                    narrate("Juniper Ryle", f"DOMAIN [{v_idx+1}/{len(extracted_views)}]: STRUCTURAL ERROR in '{view_name}' — await used outside async function at line {i+1}. Forcing regeneration.")
+                                    break
+                        
                         if _is_truncated:
                             narrate("Juniper Ryle", f"DOMAIN [{v_idx+1}/{len(extracted_views)}]: TRUNCATED component detected for '{view_name}' — last line: '{_last_meaningful[-60:]}'. Retrying with focused page-spec prompt...")
                             _retry_comp_prompt = (

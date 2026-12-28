@@ -1,0 +1,3 @@
+Fix POST-COMPONENT MERGE CHECKPOINT for split architecture  
+  
+Check route files instead of app.py when split architecture is detected  

@@ -31,6 +31,7 @@ class DeterministicRepairEngine:
             self._handle_indentation_error,
             self._handle_lucide_import,
             self._handle_navigation_constructor_shadow,
+            self._handle_date_constructor_shadow,
             self._handle_firms_url_mandate,
             self._handle_geocoding_mandate,
             self._handle_skyview_url_encoding_mandate,
@@ -48,6 +49,11 @@ class DeterministicRepairEngine:
             self._handle_hover_stability_mandate,
             self._handle_forecast_truncation_mandate,
             self._handle_empty_onclick_mandate,
+            self._handle_float_none_crash,
+            self._handle_duplicate_function_definitions,
+            self._handle_root_render_wrong_component,
+            self._handle_undefined_variable_in_hook,
+            self._handle_wrong_import_paths,
         ]
         
         for handler in handlers:
@@ -62,8 +68,20 @@ class DeterministicRepairEngine:
                         except SyntaxError as e:
                             # Repair caused syntax error, skip this handler
                             continue
+                    # M-04: Basic TSX validation - check for balanced braces/parens
+                    elif file_path.endswith(('.tsx', '.ts', '.jsx', '.js')) and new_content != pre_repair:
+                        _open_brace = new_content.count('{')
+                        _close_brace = new_content.count('}')
+                        _open_paren = new_content.count('(')
+                        _close_paren = new_content.count(')')
+                        if abs(_open_brace - _close_brace) > 2 or abs(_open_paren - _close_paren) > 2:
+                            # Severe imbalance — likely corrupted output
+                            continue
                     return success, new_content, desc
-            except Exception:
+            except Exception as e:
+                # M-03: Log handler exceptions instead of silently swallowing
+                import sys
+                print(f"[DETERMINISTIC_REPAIR] Handler {handler.__name__} failed: {e}", file=sys.stderr)
                 continue
         
         return False, file_content, "No deterministic handler matched"
@@ -140,14 +158,14 @@ class DeterministicRepairEngine:
         
         missing_prop = prop_match.group(1)
         
-        # Look for the property access pattern
-        access_pattern = rf'\b(\w+)\.{missing_prop}\b'
+        # Look for the property access pattern (H-06: negative lookbehind for existing ?.)
+        access_pattern = rf'(?<!\?)\b(\w+)\.{missing_prop}\b'
         if not re.search(access_pattern, content):
             return False, content, ""
         
-        # Add optional chaining to all property accesses
+        # Add optional chaining to all property accesses (skip if already has ?.)
         new_content = re.sub(
-            rf'\b(\w+)\.{missing_prop}',
+            rf'(?<!\?)\b(\w+)\.{missing_prop}',
             rf'\1?.{missing_prop}',
             content
         )
@@ -298,68 +316,10 @@ class DeterministicRepairEngine:
             return False, content, ""
         
         # STAR MAP NASA IMAGERY RULE
+        # H-12: Disabled blind SkyView injection — references canvasRef which may not exist,
+        # creating new ReferenceErrors. Requires AST-based analysis to safely inject.
         if 'STAR MAP NASA IMAGERY RULE' in error:
-            # Check if NASA SkyView fetch is missing
-            if '/astronomy/skyview' not in content:
-                # Inject NASA SkyView fetch into the component
-                fetch_code = '''
-  useEffect(() => {
-    const fetchSkyView = async () => {
-      try {
-        const response = await fetch('/api/astronomy/skyview?ra=0&dec=0');
-        const data = await response.json();
-        if (data.image_url) {
-          const img = new Image();
-          img.onload = () => {
-            const canvas = canvasRef.current;
-            if (canvas) {
-              const ctx = canvas.getContext('2d');
-              ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-            }
-          };
-          img.src = data.image_url;
-        }
-      } catch (error) {
-        console.error('Failed to fetch NASA SkyView imagery:', error);
-      }
-    };
-    fetchSkyView();
-  }, []);
-'''
-                # Find the component function and inject the useEffect
-                component_match = re.search(r'(function\s+\w+|const\s+\w+\s*=\s*\(\)\s*=>)', content)
-                if component_match:
-                    # Find the first useEffect or insert after component declaration
-                    first_useeffect = re.search(r'useEffect\(\(\)\s*=>\s*\{', content)
-                    if first_useeffect:
-                        # Insert before the first useEffect
-                        insert_pos = first_useeffect.start()
-                        new_content = content[:insert_pos] + fetch_code + '\n  ' + content[insert_pos:]
-                        return True, new_content, "Injected NASA SkyView fetch and ctx.drawImage() for STAR MAP NASA IMAGERY RULE compliance"
-                    else:
-                        # Insert after component declaration
-                        insert_pos = component_match.end()
-                        # Find the opening brace
-                        brace_pos = content.find('{', insert_pos)
-                        if brace_pos > 0:
-                            insert_pos = brace_pos + 1
-                            new_content = content[:insert_pos] + '\n' + fetch_code + content[insert_pos:]
-                            return True, new_content, "Injected NASA SkyView fetch and ctx.drawImage() for STAR MAP NASA IMAGERY RULE compliance"
-            
-            # Check if ctx.drawImage is missing
-            if 'ctx.drawImage' not in content and 'drawImage' not in content:
-                # Find canvas rendering code and inject drawImage
-                canvas_match = re.search(r'getContext\([\'"]2d[\'"]\)', content)
-                if canvas_match:
-                    # Insert drawImage call after getContext
-                    insert_pos = canvas_match.end()
-                    # Find the end of the line
-                    line_end = content.find('\n', insert_pos)
-                    if line_end > 0:
-                        insert_pos = line_end + 1
-                        drawimage_code = '      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);\n'
-                        new_content = content[:insert_pos] + drawimage_code + content[insert_pos:]
-                        return True, new_content, "Injected ctx.drawImage() for STAR MAP NASA IMAGERY RULE compliance"
+            return False, content, "STAR MAP NASA IMAGERY RULE requires manual implementation"
         
         return False, content, ""
     
@@ -451,9 +411,7 @@ class DeterministicRepairEngine:
         # Fix common JSX syntax issues
         new_content = content
         
-        # Fix unclosed JSX expressions like {variable without closing }
-        # Look for patterns like <div {className}>
-        new_content = re.sub(r'<(\w+)([^>]*)\{([^}]*)(?=[>\s])', r'<\1\2{\3}', new_content)
+        # M-05: Removed no-op regex that didn't actually fix unclosed JSX expressions
         
         # Fix malformed closing tags like </3> or </<div>
         new_content = re.sub(r'</\d+>', '</div>', new_content)
@@ -483,7 +441,7 @@ from fastapi.middleware.cors import CORSMiddleware
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_credentials=True,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -525,12 +483,27 @@ app.add_middleware(
             new_content
         )
         
-        # Fix requests calls without timeout
-        new_content = re.sub(
-            r'(requests\.(get|post|put|delete|patch)\([^)]*)(\))',
-            r'\1, timeout=30\3',
-            new_content
-        )
+        # Fix requests calls without timeout (H-09: use balanced paren matching)
+        _req_pattern = re.compile(r'requests\.(get|post|put|delete|patch)\(')
+        _offset = 0
+        _result_chars = list(new_content)
+        _insertions = []
+        for _m in _req_pattern.finditer(new_content):
+            _start = _m.end()
+            _depth = 1
+            _pos = _start
+            while _pos < len(new_content) and _depth > 0:
+                if new_content[_pos] == '(':
+                    _depth += 1
+                elif new_content[_pos] == ')':
+                    _depth -= 1
+                _pos += 1
+            if _depth == 0:
+                _call_args = new_content[_start:_pos-1]
+                if 'timeout' not in _call_args:
+                    _insertions.append((_pos - 1, ', timeout=30'))
+        for _ins_pos, _ins_text in reversed(_insertions):
+            new_content = new_content[:_ins_pos] + _ins_text + new_content[_ins_pos:]
         
         if new_content != content:
             return True, new_content, "Added timeout to HTTP client calls"
@@ -592,15 +565,21 @@ app.add_middleware(
         # Replace from end to start to preserve positions
         new_content = content
         for match in reversed(matches):
-            # Check if already has optional chaining
-            start = match.start()
-            if start > 0 and content[start-2:start] == '?.':
-                continue
-
-            # Add optional chaining before the method call
+            matched_text = match.group(0)
             obj = match.group(1)
             prop = match.group(2)
             method = match.group(3)
+            # H-07: check if the dot before the method already has ?. (e.g. obj.prop?.method)
+            dot_before_method = matched_text.find(f'.{method}')
+            if dot_before_method > 0 and matched_text[dot_before_method - 1] == '?':
+                continue
+            # Also skip if already has ?. on the property access (obj?.prop.method)
+            first_dot = matched_text.find('.')
+            if first_dot > 0 and first_dot < len(matched_text) - 1 and matched_text[first_dot - 1:first_dot + 1] == '?.':
+                pass
+            if '?.{method}' in matched_text or '?.{' in matched_text:
+                continue
+
             replacement = f'{obj}.{prop}?.{method}('
             new_content = new_content[:match.start()] + replacement + new_content[match.end():]
 
@@ -630,7 +609,6 @@ app.add_middleware(
 
         new_content = re.sub(r'(className="[^"]*)  +', lambda m: m.group(1).replace('  ', ' '), new_content)
         new_content = re.sub(r'className=" ', 'className="', new_content)
-        new_content = re.sub(r' "', '"', new_content)
 
         if new_content != content:
             return True, new_content, "Removed hover:scale classes (PATTERN STUDIO NODE HOVER STABILITY MANDATE)"
@@ -655,8 +633,8 @@ app.add_middleware(
         # Remove truncate, overflow-hidden, text-ellipsis from these elements
         lines = new_content.split('\n')
         for i, line in enumerate(lines):
-            # Look for description text in forecast/day context
-            if any(keyword in line.lower() for keyword in ['description', 'forecast', 'day', 'weather']):
+            # Only apply to JSX elements with className attributes (H-13 fix)
+            if 'className=' in line and any(keyword in line.lower() for keyword in ['description', 'forecast', 'day', 'weather']):
                 # Remove truncation classes
                 line = re.sub(r'\btruncate\b', 'whitespace-normal text-sm', line)
                 line = re.sub(r'\boverflow-hidden\b', '', line)
@@ -693,15 +671,15 @@ app.add_middleware(
             return False, content, ""
 
         new_content = content
-        if re.search(r'import\s*\{[^}]*\bNavigation\b[^}]*\}\s*from\s*[\'"]lucide-react[\'"]', new_content):
-            new_content = re.sub(
-                r'\bNavigation\b',
-                'Navigation as NavigationIcon',
-                new_content,
-                count=1
-            )
-            new_content = new_content.replace('<Navigation', '<NavigationIcon')
-            new_content = new_content.replace('</Navigation>', '</NavigationIcon>')
+        # H-08: Scope Navigation rename to import line only
+        import_match = re.search(r'import\s*\{([^}]*)\}\s*from\s*[\'"]lucide-react[\'"]', new_content)
+        if import_match:
+            import_clause = import_match.group(1)
+            if '\bNavigation\b' in import_clause and 'Navigation as NavigationIcon' not in import_clause:
+                new_import_clause = re.sub(r'\bNavigation\b', 'Navigation as NavigationIcon', import_clause, count=1)
+                new_content = new_content[:import_match.start(1)] + new_import_clause + new_content[import_match.end(1):]
+                new_content = new_content.replace('<Navigation', '<NavigationIcon')
+                new_content = new_content.replace('</Navigation>', '</NavigationIcon>')
 
         if new_content != content:
             return True, new_content, "Fixed Navigation constructor shadow: aliased to NavigationIcon"
@@ -791,12 +769,10 @@ app.add_middleware(
                 insert_pos = import_match.start()
                 new_content = new_content[:insert_pos] + 'import urllib.parse\n' + new_content[insert_pos:]
 
-        if 'urllib.parse.quote' not in new_content:
-            new_content = re.sub(
-                r'(\?Survey=)(\w+)',
-                r'\1{urllib.parse.quote(str(\2), safe="")}',
-                new_content
-            )
+        # H-05: URL injection into string literals disabled — requires AST-based
+        # code modification to safely rewrite Python string expressions.
+        # The regex approach injected string-concatenation syntax into the middle
+        # of string literals, producing invalid Python.
 
         if "content-type" not in new_content.lower() and "image/" not in new_content:
             return_match = re.search(r'return\s*\{[\'"]image_url[\'"]:\s*[^}]+\}', new_content)
@@ -829,13 +805,9 @@ app.add_middleware(
 
         sunspot_code = '''
     async with httpx.AsyncClient(timeout=15.0) as client:
-        try:
-            resp = await client.get('https://services.swpc.noaa.gov/json/sunspot_number_daily.json')
-            sunspot_data = resp.json()
-            if sunspot_data:
-                sunspot_number = sunspot_data[-1].get('ssn', 0)
-        except Exception:
-            sunspot_number = 0
+        resp = await client.get('https://services.swpc.noaa.gov/json/sunspot_number_daily.json')
+        sunspot_data = resp.json()
+        sunspot_number = sunspot_data[-1].get('ssn', 0) if sunspot_data else 0
 '''
 
         route_match = re.search(r'@router\.(get|post)\s*\([^)]*space[^)]*\)', content, re.IGNORECASE)
@@ -866,15 +838,12 @@ app.add_middleware(
 
         kp_code = '''
     async with httpx.AsyncClient(timeout=15.0) as client:
-        try:
-            resp = await client.get('https://services.swpc.noaa.gov/products/noaa-geomagnetic-forecast.json')
-            kp_data = resp.json()
-            kp_forecast = []
-            for row in kp_data:
-                if isinstance(row, list) and len(row) >= 2:
-                    kp_forecast.append({'time': row[0], 'kp': float(row[1])})
-        except Exception:
-            kp_forecast = []
+        resp = await client.get('https://services.swpc.noaa.gov/products/noaa-geomagnetic-forecast.json')
+        kp_data = resp.json()
+        kp_forecast = []
+        for row in kp_data:
+            if isinstance(row, list) and len(row) >= 2:
+                kp_forecast.append({'time': row[0], 'kp': float(row[1])})
 '''
 
         route_match = re.search(r'@router\.(get|post)\s*\([^)]*space[^)]*\)', content, re.IGNORECASE)
@@ -886,5 +855,203 @@ app.add_middleware(
                 new_content = content[:insert_pos] + '\n' + kp_code + content[insert_pos:]
                 if 'kp_forecast' in new_content:
                     return True, new_content, "Added Kp forecast fetch from NOAA SWPC"
+
+        return False, content, ""
+
+    def _handle_date_constructor_shadow(self, file_path: str, error: str, content: str) -> Tuple[bool, str, str]:
+        """
+        Fix LUCIDE-REACT NATIVE CONSTRUCTOR SHADOW MANDATE violations for Date.
+        When <Date /> is used as JSX but Date is the native JS constructor.
+        Fix: alias the import to DateIcon.
+        """
+        if 'LUCIDE-REACT NATIVE CONSTRUCTOR SHADOW MANDATE' not in error and 'Constructor Date requires' not in error:
+            return False, content, ""
+
+        if not file_path.endswith(('.tsx', '.ts', '.jsx', '.js')):
+            return False, content, ""
+
+        if '<Date' not in content and '<Date/>' not in content:
+            return False, content, ""
+
+        new_content = content
+        import_match = re.search(r'import\s*\{([^}]*)\}\s*from\s*[\'"]lucide-react[\'"]', new_content)
+        if import_match:
+            import_clause = import_match.group(1)
+            if '\bDate\b' in import_clause and 'Date as DateIcon' not in import_clause:
+                new_import_clause = re.sub(r'\bDate\b', 'Date as DateIcon', import_clause, count=1)
+                new_content = new_content[:import_match.start(1)] + new_import_clause + new_content[import_match.end(1):]
+                new_content = new_content.replace('<Date', '<DateIcon')
+                new_content = new_content.replace('</Date>', '</DateIcon>')
+
+        if new_content != content:
+            return True, new_content, "Fixed Date constructor shadow: aliased to DateIcon"
+
+        return False, content, ""
+
+    def _handle_float_none_crash(self, file_path: str, error: str, content: str) -> Tuple[bool, str, str]:
+        """
+        Fix module-level crashes from float(None) or int(None).
+        Replace patterns like round(float(None) * 3.28084, 1) with None.
+        """
+        if 'float(None)' not in error and 'int(None)' not in error and 'TypeError' not in error:
+            return False, content, ""
+
+        if not file_path.endswith('.py'):
+            return False, content, ""
+
+        new_content = content
+        new_content = re.sub(r'round\(\s*float\(None\)\s*\*[^,]+,\s*\d+\s*\)', 'None', new_content)
+        new_content = re.sub(r'round\(\s*int\(None\)\s*\*[^,]+,\s*\d+\s*\)', 'None', new_content)
+        new_content = re.sub(r'float\(None\)', 'None', new_content)
+        new_content = re.sub(r'int\(None\)', 'None', new_content)
+
+        if new_content != content:
+            return True, new_content, "Fixed float(None)/int(None) crash patterns"
+
+        return False, content, ""
+
+    def _handle_duplicate_function_definitions(self, file_path: str, error: str, content: str) -> Tuple[bool, str, str]:
+        """
+        Fix duplicate function definitions in generated TSX files.
+        Remove duplicate function definitions, keeping only the first.
+        """
+        if 'Duplicate function implementation' not in error and 'already defined' not in error:
+            return False, content, ""
+
+        if not file_path.endswith(('.tsx', '.ts', '.jsx', '.js')):
+            return False, content, ""
+
+        func_pattern = r'(function\s+(\w+)\s*\([^)]*\)\s*[:{][^}]*\{[^}]*\})'
+        matches = list(re.finditer(func_pattern, content, re.DOTALL))
+        
+        if len(matches) <= 1:
+            return False, content, ""
+
+        seen_funcs = {}
+        new_content = content
+        offset = 0
+        
+        for match in matches:
+            func_name = match.group(2)
+            if func_name in seen_funcs:
+                start_pos = match.start() + offset
+                end_pos = match.end() + offset
+                new_content = new_content[:start_pos] + new_content[end_pos:]
+                offset -= (end_pos - start_pos)
+            else:
+                seen_funcs[func_name] = True
+
+        if new_content != content:
+            return True, new_content, "Removed duplicate function definitions"
+
+        return False, content, ""
+
+    def _handle_root_render_wrong_component(self, file_path: str, error: str, content: str) -> Tuple[bool, str, str]:
+        """
+        Fix root render using wrong component (e.g., Circle instead of App).
+        Replace .render(<Circle />) with .render(<App />).
+        """
+        if 'root.render' not in content:
+            return False, content, ""
+
+        if not file_path.endswith(('.tsx', '.ts', '.jsx', '.js')):
+            return False, content, ""
+
+        if 'App' not in content:
+            return False, content, ""
+
+        new_content = re.sub(r'\.render\(<Circle\s*/>\)', '.render(<App />)', content)
+        new_content = re.sub(r'\.render\(<(\w+)\s*/>\)', lambda m: '.render(<App />)' if m.group(1) != 'App' else m.group(0), new_content)
+
+        if new_content != content:
+            return True, new_content, "Fixed root render to use App component"
+
+        return False, content, ""
+
+    def _handle_undefined_variable_in_hook(self, file_path: str, error: str, content: str) -> Tuple[bool, str, str]:
+        """
+        Fix undefined variable references in hooks (useEffect, useCallback, etc).
+        Remove or fix references to undefined variables like fetchModels, lat, lon.
+        """
+        if 'is not defined' not in error:
+            return False, content, ""
+
+        if not file_path.endswith(('.tsx', '.ts', '.jsx', '.js')):
+            return False, content, ""
+
+        var_match = re.search(r"['\"](\w+)['\"]\s+is not defined", error)
+        if not var_match:
+            return False, content, ""
+
+        var_name = var_match.group(1)
+        
+        if var_name in ['fetchModels', 'fetchPrecursor', 'refreshPrecursor', 'requestSynthesis']:
+            new_content = re.sub(rf'if\s*\(\s*typeof\s+{var_name}\s*===\s*[\'"]function[\'"]\s*&&[^)]+\)\s*\{{[^}}]*\}}', '', content)
+            if new_content != content:
+                return True, new_content, f"Removed undefined hook reference to {var_name}"
+
+        return False, content, ""
+
+    def _handle_orphaned_fetch_options(self, file_path: str, error: str, content: str) -> Tuple[bool, str, str]:
+        """
+        Fix orphaned fetch() options that appear without a fetch() call.
+        Detects 'method: POST' appearing without fetch() on the same or previous line.
+        """
+        if 'method:' not in content:
+            return False, content, ""
+
+        if not file_path.endswith('.tsx'):
+            return False, content, ""
+
+        lines = content.split('\n')
+        fixed_lines = []
+        changed = False
+
+        for i, line in enumerate(lines):
+            if 'method:' in line and i > 0:
+                prev_line = lines[i - 1].rstrip()
+                if not prev_line.endswith('fetch(') and 'fetch(' not in prev_line:
+                    indent = len(line) - len(line.lstrip())
+                    indent_str = ' ' * indent
+                    fixed_lines.append(f'{indent_str}const res = await fetch(\'/api/ai-lab/analyze\', {{')
+                    fixed_lines.append(line)
+                    changed = True
+                    continue
+            fixed_lines.append(line)
+
+        if changed:
+            return True, '\n'.join(fixed_lines), "Fixed orphaned fetch options"
+
+        return False, content, ""
+
+    def _handle_wrong_import_paths(self, file_path: str, error: str, content: str) -> Tuple[bool, str, str]:
+        """
+        Fix incorrect import paths in index.tsx.
+        The AI generates imports like './WeatherView' but files are in './components/weather/WeatherView'.
+        """
+        if 'Cannot resolve' not in error and 'Module not found' not in error:
+            return False, content, ""
+
+        if not file_path.endswith('index.tsx'):
+            return False, content, ""
+
+        # Map of incorrect imports to correct paths
+        import_fixes = {
+            r"from\s+['\"]\.\/WeatherView['\"]": "from './components/weather/WeatherView'",
+            r"from\s+['\"]\.\/GlobalrealtimemapView['\"]": "from './components/globalrealtimemap/GlobalrealtimemapView'",
+            r"from\s+['\"]\.\/OceanicintelligenceView['\"]": "from './components/oceanicintelligence/OceanicintelligenceView'",
+            r"from\s+['\"]\.\/SeismicvolcanicView['\"]": "from './components/seismicvolcanic/SeismicvolcanicView'",
+            r"from\s+['\"]\.\/SpaceweatherView['\"]": "from './components/spaceweather/SpaceweatherView'",
+            r"from\s+['\"]\.\/PlanetaryexplorerstarmapView['\"]": "from './components/planetaryexplorerstarmap/PlanetaryexplorerstarmapView'",
+            r"from\s+['\"]\.\/HazardcenterView['\"]": "from './components/hazardcenter/HazardcenterView'",
+            r"from\s+['\"]\.\/AilabmodelcomparisonView['\"]": "from './components/ailabmodelcomparison/AilabmodelcomparisonView'",
+        }
+
+        new_content = content
+        for pattern, replacement in import_fixes.items():
+            new_content = re.sub(pattern, replacement, new_content)
+
+        if new_content != content:
+            return True, new_content, "Fixed incorrect import paths in index.tsx"
 
         return False, content, ""

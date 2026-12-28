@@ -66,25 +66,28 @@ class MandateComplianceChecker:
 class RuntimeSimulator:
     """Simulates user flows, API calls, and backend responses."""
     def validate(self, module_path: Path) -> Dict[str, Any]:
-        # Implementation: Check if app.py is loadable and routes are defined
         app_file = module_path / "app.py"
         if not app_file.exists():
             return {"status": "failed", "error": "app.py missing"}
         
         try:
-            # Simulate loading the module
-            spec = importlib.util.spec_from_file_location("module_app", app_file)
-            importlib.util.module_from_spec(spec)
-            # We don't actually execute it to avoid side effects, 
-            # but we verify it's syntactically correct and has the required 'router'
-            with open(app_file, "r") as f:
-                content = f.read()
-                if "APIRouter()" not in content:
-                    return {"status": "failed", "error": "APIRouter not found in app.py"}
-                if "def register()" not in content:
-                    return {"status": "failed", "error": "register() function missing in app.py"}
+            content = app_file.read_text(encoding="utf-8")
+            if "APIRouter()" not in content:
+                return {"status": "failed", "error": "APIRouter not found in app.py"}
+            if "def register()" not in content:
+                return {"status": "failed", "error": "register() function missing in app.py"}
             
-            return {"status": "passed"}
+            try:
+                import ast as _ast
+                _ast.parse(content)
+            except SyntaxError as e:
+                return {"status": "failed", "error": f"app.py has syntax error: {e}"}
+            
+            route_count = len(re.findall(r'@router\.(get|post|put|delete|patch)\s*\(', content))
+            if route_count == 0:
+                return {"status": "failed", "error": "app.py has no route handlers defined"}
+            
+            return {"status": "passed", "routes_found": route_count}
         except Exception as e:
             return {"status": "failed", "error": str(e)}
 
@@ -96,40 +99,50 @@ class EndpointDiscoverer:
         # Check app.py
         app_file = module_path / "app.py"
         if app_file.exists():
-            with open(app_file, "r") as f:
-                content = f.read()
-                matches = re.findall(r'@router\.(get|post|put|delete)\("([^"]+)"', content)
+            try:
+                content = app_file.read_text(encoding="utf-8")
+                matches = re.findall(r'@router\.(get|post|put|delete)\s*\(\s*["\']([^"\']+)["\']', content)
                 endpoints.extend([f"{m[0].upper()} {m[1]}" for m in matches])
+            except Exception:
+                pass
 
         # Check routers/ directory if it exists (modern architecture)
         routers_dir = module_path / "routers"
         if routers_dir.exists() and routers_dir.is_dir():
             for router_file in routers_dir.glob("*.py"):
-                with open(router_file, "r") as f:
-                    content = f.read()
-                    matches = re.findall(r'@router\.(get|post|put|delete)\("([^"]+)"', content)
+                try:
+                    content = router_file.read_text(encoding="utf-8")
+                    matches = re.findall(r'@router\.(get|post|put|delete)\s*\(\s*["\']([^"\']+)["\']', content)
                     endpoints.extend([f"{m[0].upper()} {m[1]}" for m in matches])
+                except Exception:
+                    pass
 
         return {"status": "passed", "endpoints": endpoints}
 
 class EndpointTester:
     """Test each endpoint for availability, correctness, and expected response shape."""
     def validate(self, module_path: Path, endpoints: List[str]) -> Dict[str, Any]:
-        # In a real system, this would make actual local requests if the server was running
-        # For this build, we verify the implementation of the handlers in app.py
         app_file = module_path / "app.py"
         if not app_file.exists():
             return {"status": "failed", "error": "app.py missing"}
             
-        with open(app_file, "r") as f:
-            content = f.read()
+        try:
+            content = app_file.read_text(encoding="utf-8")
+            
+            route_pattern = re.compile(r'@router\.(get|post|put|delete|patch)\s*\(\s*["\']([^"\']+)["\']')
+            declared_routes = {(m.group(1).upper(), m.group(2)) for m in route_pattern.finditer(content)}
+            
             for ep in endpoints:
-                # Extract path from "METHOD /path"
-                path = ep.split(" ")[1]
-                if f'"{path}"' not in content:
-                     return {"status": "failed", "error": f"Endpoint {ep} implementation not found"}
-        
-        return {"status": "passed"}
+                parts = ep.split(" ", 1)
+                if len(parts) != 2:
+                    continue
+                method, path = parts
+                if (method, path) not in declared_routes:
+                    return {"status": "failed", "error": f"Endpoint {ep} not found in route declarations"}
+            
+            return {"status": "passed", "tested": len(endpoints)}
+        except Exception as e:
+            return {"status": "failed", "error": str(e)}
 
 class UIBackendWiringValidator:
     """Validate that all UI actions are correctly wired to backend endpoints."""
@@ -138,7 +151,7 @@ class UIBackendWiringValidator:
         if not service_file.exists():
             return {"status": "passed", "info": "service.ts missing (optional)"}
             
-        with open(service_file, "r") as f:
+        with open(service_file, "r", encoding="utf-8") as f:
             content = f.read()
             # Check if endpoints discovered in backend are referenced in frontend service
             for ep in endpoints:
@@ -159,7 +172,7 @@ class JSONSchemaValidator:
             return {"status": "failed", "error": "module.json missing"}
             
         try:
-            with open(module_json, "r") as f:
+            with open(module_json, "r", encoding="utf-8") as f:
                 data = json.load(f)
                 required = ["name", "description", "version", "entrypoint", "ui_link", "language", "status"]
                 for field in required:
@@ -175,17 +188,26 @@ class IntelligenceLayerValidator:
         app_file = module_path / "app.py"
         if not app_file.exists():
             return {"status": "failed", "error": "app.py missing"}
+        
+        try:
+            content = app_file.read_text(encoding="utf-8")
             
-        with open(app_file, "r") as f:
-            content = f.read()
-            real_call_indicators = [
-                "httpx", "requests.", "aiohttp", "urllib", "os.getenv",
-                "asyncio.gather", "async def ", "await ",
-            ]
-            if not any(ind in content for ind in real_call_indicators):
-                return {"status": "failed", "error": "app.py appears to be a stub — no real HTTP calls or async logic found"}
-                
-        return {"status": "passed"}
+            if "async def " not in content:
+                return {"status": "failed", "error": "app.py has no async route handlers"}
+            
+            http_clients = ["httpx", "aiohttp", "requests"]
+            has_http_client = any(client in content for client in http_clients)
+            
+            if not has_http_client:
+                return {"status": "failed", "error": "app.py has no HTTP client imports (httpx, aiohttp, requests)"}
+            
+            fetch_calls = re.findall(r'(?:client\.get|client\.post|requests\.get|requests\.post)\s*\(', content)
+            if len(fetch_calls) == 0:
+                return {"status": "failed", "error": "app.py has no external API calls"}
+            
+            return {"status": "passed", "api_calls": len(fetch_calls)}
+        except Exception as e:
+            return {"status": "failed", "error": str(e)}
 
 class ManifestConsistencyChecker:
     """Ensure each module's manifest matches the actual implementation."""
@@ -194,7 +216,7 @@ class ManifestConsistencyChecker:
         if not module_json_path.exists():
             return {"status": "failed", "error": "module.json missing"}
             
-        with open(module_json_path, "r") as f:
+        with open(module_json_path, "r", encoding="utf-8") as f:
             manifest = json.load(f)
             
         # Check entrypoint
@@ -212,12 +234,30 @@ class ManifestConsistencyChecker:
 class DataFlowIntegrityChecker:
     """Validate that data flows between modules and systems are coherent."""
     def validate(self, module_path: Path) -> Dict[str, Any]:
-        # Check types.ts and how it's used in service/controller/ui
         types_file = module_path / "types.ts"
         if not types_file.exists():
             return {"status": "passed", "info": "types.ts missing (optional)"}
+        
+        try:
+            types_content = types_file.read_text(encoding="utf-8")
             
-        return {"status": "passed"}
+            service_file = module_path / "service.ts"
+            if not service_file.exists():
+                return {"status": "passed", "info": "service.ts missing (optional)"}
+            
+            service_content = service_file.read_text(encoding="utf-8")
+            
+            type_imports = re.findall(r'import\s+.*?from\s+[\'"]\./types[\'"]', service_content)
+            if not type_imports:
+                return {"status": "failed", "error": "service.ts does not import from types.ts"}
+            
+            interface_matches = re.findall(r'(?:interface|type)\s+(\w+)', types_content)
+            if not interface_matches:
+                return {"status": "failed", "error": "types.ts has no exported interfaces or types"}
+            
+            return {"status": "passed", "types_found": len(interface_matches)}
+        except Exception as e:
+            return {"status": "failed", "error": str(e)}
 
 class CrossModuleDependencyChecker:
     """Detect and validate dependencies between modules."""
@@ -226,7 +266,7 @@ class CrossModuleDependencyChecker:
         # Currently, modules are mostly self-contained, but we check for illegal imports
         app_file = module_path / "app.py"
         if app_file.exists():
-            with open(app_file, "r") as f:
+            with open(app_file, "r", encoding="utf-8") as f:
                 content = f.read()
                 # Modules shouldn't import from other modules directly
                 if "import modules." in content:
@@ -492,8 +532,13 @@ class ValidationEngine:
         overall_status = "passed" if not failures else "failed"
         results["overall_status"] = overall_status
         results["activation_authorized"] = self.gate.check(results)
-        results["total_checks"] = 11
-        results["passed_checks"] = 11 - len(failures)
+        
+        # H-45: Adjust total_checks for skipped checks to avoid inflated pass rates
+        skipped_count = 2 if skip_render else 0
+        actual_total = 12 - skipped_count
+        results["total_checks"] = actual_total
+        results["passed_checks"] = actual_total - len(failures)
         results["failed_checks"] = len(failures)
+        results["skipped_checks"] = skipped_count
 
         return results
