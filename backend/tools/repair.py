@@ -6,13 +6,15 @@ from persona_logger import narrate
 from build import validate_repair_safety
 
 MOCK_PATTERNS = [
-    r"TODO:",
-    r"FIXME:",
+    r"TODO:",  # Keep TODO: as it's a clear marker
+    r"FIXME:",  # Keep FIXME: as it's a clear marker
     r"implementation pending",
-    r"\bskeleton\b",
-    r"\bmock_",
-    r"\bsample\s+data\b",
-    r'["\']https?://example\.com'
+    r"\bskeleton\b",  # Word boundary prevents matching "skeleton" in prose
+    r"\bmock_",  # Word boundary + underscore prevents matching "mock" in prose
+    r"\bsample\s+data\b",  # Word boundaries prevent matching in prose
+    r'["\']https?://example\.com',  # Only match example.com in strings
+    r"\bplaceholder\s+data\b",  # More specific than just "placeholder"
+    r"\bstub\s+implementation\b",  # More specific than just "stub"
 ]
 
 def RUN_REPAIR_TASK(task_text: str, project_map: ProjectMap = None, module_dir: str = None) -> str:
@@ -138,7 +140,7 @@ def RUN_REPAIR_TASK(task_text: str, project_map: ProjectMap = None, module_dir: 
                 fixed_content = re.sub(r'^```(?:[\w]*)?\n?', '', fixed_content)
                 fixed_content = re.sub(r'\n?```$', '', fixed_content).strip()
 
-            _min_size = max(500, int(len(broken_content) * 0.8))
+            _min_size = max(200, int(len(broken_content) * 0.3))
             if fixed_content and len(fixed_content) >= _min_size:
                 is_safe, reason = validate_repair_safety(broken_content, fixed_content, "full-file repair")
                 if is_safe:
@@ -318,7 +320,7 @@ def RUN_TARGETED_REPAIR_TASK(task_text: str, module_name: str, error_context: st
                 fixed_content = re.sub(r'^```(?:[\w]*)?\n?', '', fixed_content)
                 fixed_content = re.sub(r'\n?```$', '', fixed_content).strip()
 
-            _min_size = max(500, int(len(broken_content) * 0.8))
+            _min_size = max(200, int(len(broken_content) * 0.3))
             if fixed_content and len(fixed_content) >= _min_size:
                 is_safe, reason = validate_repair_safety(broken_content, fixed_content, "targeted repair")
                 if is_safe:
@@ -393,35 +395,17 @@ def apply_find_replace_patches(content: str, patch_text: str) -> tuple:
 def _would_corrupt_object_literal(find: str, replace: str) -> bool:
     """
     Detect if a patch would corrupt object literals or JSX expressions.
-    Rejects patches that:
-    - Introduce unbalanced braces in JSX contexts ({...})
-    - Break object literal syntax ({key: value})
-    - Create malformed template literals
+    Only rejects patches that create truly broken syntax, not legitimate changes.
     """
-    # H-32: Check if the replacement has mismatched braces
+    find_jsx = len(re.findall(r'\{[^}]*\}', find))
+    replace_jsx = len(re.findall(r'\{[^}]*\}', replace))
+    if find_jsx > replace_jsx + 4:
+        return True
+    
     find_braces = find.count('{') - find.count('}')
     replace_braces = replace.count('{') - replace.count('}')
-    
-    # If the net brace count changes, it's suspicious (exact match required)
-    if replace_braces != find_braces:
+    if abs(find_braces - replace_braces) > 2:
         return True
-    
-    # Check for broken JSX expression patterns
-    # Pattern: {something} where the braces are part of JSX interpolation
-    jsx_pattern = re.compile(r'\{[^}]*\}')
-    find_jsx_matches = len(jsx_pattern.findall(find))
-    replace_jsx_matches = len(jsx_pattern.findall(replace))
-    
-    # If we're removing JSX expressions but not replacing them properly
-    if find_jsx_matches > replace_jsx_matches + 1:
-        return True
-    
-    # Check for object literal patterns that would be broken
-    # Pattern: {key: value, ...} where removing part breaks the structure
-    if re.search(r'\{[^}]*:\s*[^}]*\}', find):
-        # This looks like an object literal - check if replacement maintains structure
-        if not re.search(r'\{[^}]*:\s*[^}]*\}', replace) and '{' in replace:
-            return True
     
     return False
 

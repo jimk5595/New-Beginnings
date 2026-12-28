@@ -26,7 +26,6 @@ class DeterministicRepairEngine:
         """
         handlers = [
             self._handle_missing_import,
-            self._handle_data_shape_mismatch,
             self._handle_syntax_error,
             self._handle_indentation_error,
             self._handle_lucide_import,
@@ -53,7 +52,6 @@ class DeterministicRepairEngine:
             self._handle_duplicate_function_definitions,
             self._handle_root_render_wrong_component,
             self._handle_undefined_variable_in_hook,
-            self._handle_wrong_import_paths,
         ]
         
         for handler in handlers:
@@ -138,40 +136,6 @@ class DeterministicRepairEngine:
                     return True, content[:insert_pos] + '\n' + import_line + content[insert_pos:], f"Added import for {symbol}"
             
             return True, import_line + '\n' + content, f"Added import for {symbol}"
-        
-        return False, content, ""
-    
-    def _handle_data_shape_mismatch(self, file_path: str, error: str, content: str) -> Tuple[bool, str, str]:
-        """
-        Fix data shape mismatches by adding optional chaining.
-        Example: "Cannot read properties of undefined (reading 'temperature')" -> add ?. operator
-        """
-        if not file_path.endswith(('.tsx', '.ts', '.jsx', '.js')):
-            return False, content, ""
-        
-        # Match both formats: "Cannot read property 'x' of undefined" and "Cannot read properties of undefined (reading 'x')"
-        prop_match = re.search(r"Cannot read propert(?:y|ies)\s+['\"](\w+)['\"]\s+of\s+(?:undefined|null)", error)
-        if not prop_match:
-            prop_match = re.search(r"Cannot read properties of (?:undefined|null)\s+\(reading\s+['\"](\w+)['\"]\)", error)
-        if not prop_match:
-            return False, content, ""
-        
-        missing_prop = prop_match.group(1)
-        
-        # Look for the property access pattern (H-06: negative lookbehind for existing ?.)
-        access_pattern = rf'(?<!\?)\b(\w+)\.{missing_prop}\b'
-        if not re.search(access_pattern, content):
-            return False, content, ""
-        
-        # Add optional chaining to all property accesses (skip if already has ?.)
-        new_content = re.sub(
-            rf'(?<!\?)\b(\w+)\.{missing_prop}',
-            rf'\1?.{missing_prop}',
-            content
-        )
-        
-        if new_content != content:
-            return True, new_content, f"Added optional chaining for {missing_prop}"
         
         return False, content, ""
     
@@ -372,29 +336,37 @@ class DeterministicRepairEngine:
     def _handle_array_method_safety(self, file_path: str, error: str, content: str) -> Tuple[bool, str, str]:
         """
         Fix unsafe array method calls on potentially undefined data.
-        Example: "Cannot read properties of undefined (reading 'map')" -> add optional chaining
+        Wraps in ((obj?.prop ?? []).method()) pattern so it works even when prop exists but isn't an array.
         """
         if 'Cannot read properties of undefined' not in error and 'is not iterable' not in error:
             return False, content, ""
-        
-        # Find unsafe array method calls like data.items.map, response.list.filter
-        unsafe_pattern = r'(?<!\?\.)(\w+)\.(map|filter|reduce|forEach|some|every|find|findIndex)\('
-        matches = re.finditer(unsafe_pattern, content)
-        
-        if not matches:
+
+        line_match = re.search(r'line\s+(\d+)', error, re.IGNORECASE)
+        if not line_match:
             return False, content, ""
-        
-        new_content = content
-        # Replace unsafe calls with optional chaining
-        new_content = re.sub(
-            r'(?<!\?\.)(\w+)\.(map|filter|reduce|forEach|some|every|find|findIndex)\(',
-            r'\1?.\2(',
-            content
-        )
-        
+
+        target_line = int(line_match.group(1)) - 1
+        lines = content.split('\n')
+        if not (0 <= target_line < len(lines)):
+            return False, content, ""
+
+        line = lines[target_line]
+        unsafe_pattern = r'(?<!\?\.)(\w+)\.(map|filter|reduce|forEach|some|every|find|findIndex)\('
+        match = re.search(unsafe_pattern, line)
+        if not match:
+            return False, content, ""
+
+        if self._is_inside_string(line, match.start()):
+            return False, content, ""
+
+        obj = match.group(1)
+        method = match.group(2)
+        replacement = f'(({obj} ?? []).{method}('
+        lines[target_line] = line[:match.start()] + replacement + line[match.end():]
+        new_content = '\n'.join(lines)
         if new_content != content:
-            return True, new_content, "Added optional chaining to unsafe array method calls"
-        
+            return True, new_content, f"Wrapped array method with null-safe fallback at line {target_line + 1}"
+
         return False, content, ""
     
     def _handle_jsx_closing_tag(self, file_path: str, error: str, content: str) -> Tuple[bool, str, str]:
@@ -512,7 +484,7 @@ app.add_middleware(
     
     def _handle_missing_optional_chaining(self, file_path: str, error: str, content: str) -> Tuple[bool, str, str]:
         """
-        Add optional chaining to prevent undefined property access.
+        Add optional chaining to prevent undefined property access at the specific error line.
         Example: "Cannot read property 'X' of undefined" -> add ?. operator
         """
         if 'Cannot read propert' not in error:
@@ -521,32 +493,38 @@ app.add_middleware(
         if not file_path.endswith(('.tsx', '.jsx', '.ts', '.js')):
             return False, content, ""
 
-        # Extract the property name from error
         prop_match = re.search(r"Cannot read propert(?:y|ies)\s+['\"](\w+)['\"]\s+of", error)
         if not prop_match:
             return False, content, ""
 
         prop_name = prop_match.group(1)
 
-        # Find unsafe property accesses and add optional chaining
-        # Match patterns like data.propName or response.data.propName
-        pattern = rf'(?<!\?\.)(\w+)\.{prop_name}'
-
-        if not re.search(pattern, content):
+        line_match = re.search(r'line\s+(\d+)', error, re.IGNORECASE)
+        if not line_match:
             return False, content, ""
 
-        new_content = re.sub(pattern, r'\1?.\2', content)
+        target_line = int(line_match.group(1)) - 1
+        lines = content.split('\n')
+        if not (0 <= target_line < len(lines)):
+            return False, content, ""
+
+        line = lines[target_line]
+        pattern = rf'(?<!\?\.)(\w+)\.{prop_name}\b'
+        if not re.search(pattern, line):
+            return False, content, ""
+
+        lines[target_line] = re.sub(pattern, rf'\1?.{prop_name}', line)
+        new_content = '\n'.join(lines)
 
         if new_content != content:
-            return True, new_content, f"Added optional chaining for .{prop_name} property access"
+            return True, new_content, f"Added optional chaining for .{prop_name} at line {target_line + 1}"
 
         return False, content, ""
 
     def _handle_array_null_safety_mandate(self, file_path: str, error: str, content: str) -> Tuple[bool, str, str]:
         """
         Fix ARRAY NULL SAFETY MANDATE violations.
-        Add optional chaining to array method calls on object properties.
-        Example: hazards.volcanoes.filter -> hazards.volcanoes?.filter
+        Wraps obj.prop.method() as ((obj.prop ?? []).method()) so it works when prop exists but isn't an array.
         """
         if 'ARRAY NULL SAFETY MANDATE' not in error:
             return False, content, ""
@@ -554,39 +532,62 @@ app.add_middleware(
         if not file_path.endswith(('.tsx', '.ts', '.jsx', '.js')):
             return False, content, ""
 
-        # Find array methods called on object properties without optional chaining
-        # Pattern: object.property.method( where method is map/filter/reduce/forEach/etc
-        unsafe_pattern = r'(\w+)\.(\w+)\.(map|filter|reduce|forEach|some|every|find|findIndex)\('
-        matches = list(re.finditer(unsafe_pattern, content))
-
-        if not matches:
+        line_match = re.search(r'line\s+(\d+)', error, re.IGNORECASE)
+        if not line_match:
             return False, content, ""
 
-        # Replace from end to start to preserve positions
-        new_content = content
-        for match in reversed(matches):
-            matched_text = match.group(0)
-            obj = match.group(1)
-            prop = match.group(2)
-            method = match.group(3)
-            # H-07: check if the dot before the method already has ?. (e.g. obj.prop?.method)
-            dot_before_method = matched_text.find(f'.{method}')
-            if dot_before_method > 0 and matched_text[dot_before_method - 1] == '?':
-                continue
-            # Also skip if already has ?. on the property access (obj?.prop.method)
-            first_dot = matched_text.find('.')
-            if first_dot > 0 and first_dot < len(matched_text) - 1 and matched_text[first_dot - 1:first_dot + 1] == '?.':
-                pass
-            if '?.{method}' in matched_text or '?.{' in matched_text:
-                continue
+        target_line = int(line_match.group(1)) - 1
+        lines = content.split('\n')
+        if not (0 <= target_line < len(lines)):
+            return False, content, ""
 
-            replacement = f'{obj}.{prop}?.{method}('
-            new_content = new_content[:match.start()] + replacement + new_content[match.end():]
+        line = lines[target_line]
+        unsafe_pattern = r'(\w+)\.(\w+)\.(map|filter|reduce|forEach|some|every|find|findIndex)\('
+        match = re.search(unsafe_pattern, line)
+        if not match:
+            return False, content, ""
+
+        if self._is_inside_string(line, match.start()):
+            return False, content, ""
+
+        obj = match.group(1)
+        prop = match.group(2)
+        method = match.group(3)
+        full_expr = f'{obj}.{prop}'
+        replacement = f'(({full_expr} ?? []).{method}('
+        lines[target_line] = line[:match.start()] + replacement + line[match.end():]
+        new_content = '\n'.join(lines)
 
         if new_content != content:
-            return True, new_content, "Added optional chaining to array method calls (ARRAY NULL SAFETY MANDATE)"
+            return True, new_content, f"Wrapped array method with null-safe fallback at line {target_line + 1}"
 
         return False, content, ""
+
+    def _is_inside_string(self, line: str, pos: int) -> bool:
+        """Check if position is inside a string literal or comment."""
+        in_single = False
+        in_double = False
+        in_template = False
+        in_line_comment = False
+        i = 0
+        while i < pos and i < len(line):
+            c = line[i]
+            if in_line_comment:
+                break
+            if c == '/' and i + 1 < len(line) and line[i + 1] == '/':
+                in_line_comment = True
+                break
+            if c == '\\' and (in_single or in_double or in_template):
+                i += 2
+                continue
+            if c == "'" and not in_double and not in_template:
+                in_single = not in_single
+            elif c == '"' and not in_single and not in_template:
+                in_double = not in_double
+            elif c == '`' and not in_single and not in_double:
+                in_template = not in_template
+            i += 1
+        return in_single or in_double or in_template or in_line_comment
 
     def _handle_hover_stability_mandate(self, file_path: str, error: str, content: str) -> Tuple[bool, str, str]:
         """
@@ -675,7 +676,7 @@ app.add_middleware(
         import_match = re.search(r'import\s*\{([^}]*)\}\s*from\s*[\'"]lucide-react[\'"]', new_content)
         if import_match:
             import_clause = import_match.group(1)
-            if '\bNavigation\b' in import_clause and 'Navigation as NavigationIcon' not in import_clause:
+            if re.search(r'\bNavigation\b', import_clause) and 'Navigation as NavigationIcon' not in import_clause:
                 new_import_clause = re.sub(r'\bNavigation\b', 'Navigation as NavigationIcon', import_clause, count=1)
                 new_content = new_content[:import_match.start(1)] + new_import_clause + new_content[import_match.end(1):]
                 new_content = new_content.replace('<Navigation', '<NavigationIcon')
@@ -877,7 +878,7 @@ app.add_middleware(
         import_match = re.search(r'import\s*\{([^}]*)\}\s*from\s*[\'"]lucide-react[\'"]', new_content)
         if import_match:
             import_clause = import_match.group(1)
-            if '\bDate\b' in import_clause and 'Date as DateIcon' not in import_clause:
+            if re.search(r'\bDate\b', import_clause) and 'Date as DateIcon' not in import_clause:
                 new_import_clause = re.sub(r'\bDate\b', 'Date as DateIcon', import_clause, count=1)
                 new_content = new_content[:import_match.start(1)] + new_import_clause + new_content[import_match.end(1):]
                 new_content = new_content.replace('<Date', '<DateIcon')
@@ -912,60 +913,14 @@ app.add_middleware(
 
     def _handle_duplicate_function_definitions(self, file_path: str, error: str, content: str) -> Tuple[bool, str, str]:
         """
-        Fix duplicate function definitions in generated TSX files.
-        Remove duplicate function definitions, keeping only the first.
+        Disabled: naive brace matching corrupts nested functions.
         """
-        if 'Duplicate function implementation' not in error and 'already defined' not in error:
-            return False, content, ""
-
-        if not file_path.endswith(('.tsx', '.ts', '.jsx', '.js')):
-            return False, content, ""
-
-        func_pattern = r'(function\s+(\w+)\s*\([^)]*\)\s*[:{][^}]*\{[^}]*\})'
-        matches = list(re.finditer(func_pattern, content, re.DOTALL))
-        
-        if len(matches) <= 1:
-            return False, content, ""
-
-        seen_funcs = {}
-        new_content = content
-        offset = 0
-        
-        for match in matches:
-            func_name = match.group(2)
-            if func_name in seen_funcs:
-                start_pos = match.start() + offset
-                end_pos = match.end() + offset
-                new_content = new_content[:start_pos] + new_content[end_pos:]
-                offset -= (end_pos - start_pos)
-            else:
-                seen_funcs[func_name] = True
-
-        if new_content != content:
-            return True, new_content, "Removed duplicate function definitions"
-
         return False, content, ""
 
     def _handle_root_render_wrong_component(self, file_path: str, error: str, content: str) -> Tuple[bool, str, str]:
         """
-        Fix root render using wrong component (e.g., Circle instead of App).
-        Replace .render(<Circle />) with .render(<App />).
+        Disabled: was rewriting any .render(<X />) to <App /> without proper error validation.
         """
-        if 'root.render' not in content:
-            return False, content, ""
-
-        if not file_path.endswith(('.tsx', '.ts', '.jsx', '.js')):
-            return False, content, ""
-
-        if 'App' not in content:
-            return False, content, ""
-
-        new_content = re.sub(r'\.render\(<Circle\s*/>\)', '.render(<App />)', content)
-        new_content = re.sub(r'\.render\(<(\w+)\s*/>\)', lambda m: '.render(<App />)' if m.group(1) != 'App' else m.group(0), new_content)
-
-        if new_content != content:
-            return True, new_content, "Fixed root render to use App component"
-
         return False, content, ""
 
     def _handle_undefined_variable_in_hook(self, file_path: str, error: str, content: str) -> Tuple[bool, str, str]:
@@ -992,66 +947,3 @@ app.add_middleware(
 
         return False, content, ""
 
-    def _handle_orphaned_fetch_options(self, file_path: str, error: str, content: str) -> Tuple[bool, str, str]:
-        """
-        Fix orphaned fetch() options that appear without a fetch() call.
-        Detects 'method: POST' appearing without fetch() on the same or previous line.
-        """
-        if 'method:' not in content:
-            return False, content, ""
-
-        if not file_path.endswith('.tsx'):
-            return False, content, ""
-
-        lines = content.split('\n')
-        fixed_lines = []
-        changed = False
-
-        for i, line in enumerate(lines):
-            if 'method:' in line and i > 0:
-                prev_line = lines[i - 1].rstrip()
-                if not prev_line.endswith('fetch(') and 'fetch(' not in prev_line:
-                    indent = len(line) - len(line.lstrip())
-                    indent_str = ' ' * indent
-                    fixed_lines.append(f'{indent_str}const res = await fetch(\'/api/ai-lab/analyze\', {{')
-                    fixed_lines.append(line)
-                    changed = True
-                    continue
-            fixed_lines.append(line)
-
-        if changed:
-            return True, '\n'.join(fixed_lines), "Fixed orphaned fetch options"
-
-        return False, content, ""
-
-    def _handle_wrong_import_paths(self, file_path: str, error: str, content: str) -> Tuple[bool, str, str]:
-        """
-        Fix incorrect import paths in index.tsx.
-        The AI generates imports like './WeatherView' but files are in './components/weather/WeatherView'.
-        """
-        if 'Cannot resolve' not in error and 'Module not found' not in error:
-            return False, content, ""
-
-        if not file_path.endswith('index.tsx'):
-            return False, content, ""
-
-        # Map of incorrect imports to correct paths
-        import_fixes = {
-            r"from\s+['\"]\.\/WeatherView['\"]": "from './components/weather/WeatherView'",
-            r"from\s+['\"]\.\/GlobalrealtimemapView['\"]": "from './components/globalrealtimemap/GlobalrealtimemapView'",
-            r"from\s+['\"]\.\/OceanicintelligenceView['\"]": "from './components/oceanicintelligence/OceanicintelligenceView'",
-            r"from\s+['\"]\.\/SeismicvolcanicView['\"]": "from './components/seismicvolcanic/SeismicvolcanicView'",
-            r"from\s+['\"]\.\/SpaceweatherView['\"]": "from './components/spaceweather/SpaceweatherView'",
-            r"from\s+['\"]\.\/PlanetaryexplorerstarmapView['\"]": "from './components/planetaryexplorerstarmap/PlanetaryexplorerstarmapView'",
-            r"from\s+['\"]\.\/HazardcenterView['\"]": "from './components/hazardcenter/HazardcenterView'",
-            r"from\s+['\"]\.\/AilabmodelcomparisonView['\"]": "from './components/ailabmodelcomparison/AilabmodelcomparisonView'",
-        }
-
-        new_content = content
-        for pattern, replacement in import_fixes.items():
-            new_content = re.sub(pattern, replacement, new_content)
-
-        if new_content != content:
-            return True, new_content, "Fixed incorrect import paths in index.tsx"
-
-        return False, content, ""

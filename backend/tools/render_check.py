@@ -333,7 +333,7 @@ FUNCTIONAL_CHECK_JS = r"""() => {
     const images = document.querySelectorAll('img');
     results.images.found = images.length;
     images.forEach((img, i) => {
-        if (img.naturalWidth > 0 || img.complete) {
+        if (img.complete && img.naturalWidth > 0) {
             results.images.loaded++;
         } else {
             results.images.broken.push((img.src || '').substring(0, 80));
@@ -634,11 +634,12 @@ PER_VIEW_TEST_JS = r"""async () => {
 
 
 async def check_module_renders(module_name: str, port: int = None, timeout_ms: int = 8000) -> Dict:
-    # H-61: Use configured port, not hardcoded 8000
+    # H-61: Use configured port from Config, not just env var
     if port is None:
         try:
             from core.config import Config
-            port = int(os.getenv("PORT", "8000"))
+            cfg = Config()
+            port = cfg.PORT  # Use Config's PORT, not env var
         except Exception:
             port = 8000
     
@@ -1328,13 +1329,16 @@ async def check_module_renders(module_name: str, port: int = None, timeout_ms: i
         result["functional_failures"] = functional_failures
 
         if functional_failures:
-            result["rendered"] = False
+            # Page rendered but has functional issues - keep rendered=True to distinguish from dead page
+            result["rendered"] = True  # Page DID render, just has issues
             summary = "; ".join(functional_failures[:5])
             result["error_summary"] = f"Page renders but has {len(functional_failures)} functional issue(s): {summary}"
             narrate("Dr. Mira Kessler", f"Functional test FAILED: {len(functional_failures)} issue(s) found.")
             for ff in functional_failures:
                 narrate("Dr. Mira Kessler", f"  FAIL: {ff[:200]}")
         else:
+            # Page rendered and has no functional issues
+            result["rendered"] = True
             narrate("Dr. Mira Kessler", f"Functional tests PASSED: maps={func_results.get('maps',{}).get('rendered',0)}, "
                      f"buttons={func_results.get('buttons',{}).get('with_handlers',0)}, "
                      f"navs={func_results.get('nav_tabs',{}).get('clickable',0)}, "

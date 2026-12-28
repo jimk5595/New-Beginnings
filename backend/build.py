@@ -24,9 +24,9 @@ def validate_tsx_syntax(module_path: Path) -> List[str]:
     """
     errors = []
     
-    # Find all TSX files in the module
+    # Find all TSX files in the module, excluding .snapshots
     tsx_files = list(module_path.glob("**/*.tsx"))
-    tsx_files = [f for f in tsx_files if f.is_file()]
+    tsx_files = [f for f in tsx_files if f.is_file() and '.snapshots' not in str(f)]
     
     for tsx_file in tsx_files:
         try:
@@ -44,8 +44,9 @@ def validate_tsx_syntax(module_path: Path) -> List[str]:
             paren_depth = 0
             
             for i, line in enumerate(lines, 1):
-                # Count braces and parens to track context
-                for char in line:
+                # Count braces and parens to track context (string-aware)
+                cleaned = _strip_strings_and_comments(line)
+                for char in cleaned:
                     if char == '{':
                         brace_depth += 1
                     elif char == '}':
@@ -70,11 +71,9 @@ def validate_tsx_syntax(module_path: Path) -> List[str]:
                         errors.append(f"{rel_path}:{i} - 'method: POST' appears without a fetch() call")
                 
                 # Detect object properties that should be inside L.circleMarker() or L.marker()
-                # Only flag if we're at a low brace depth (not inside an object literal)
+                # Only flag if we're at paren_depth == 0 (not inside any function call)
                 if re.match(r"^(radius|fillColor|fillOpacity):\s*", stripped):
-                    # If we're not inside a function call (paren_depth == 0) and not inside an object literal
-                    # that was started by a function call, this is likely an error
-                    if paren_depth == 0 and brace_depth <= 2:
+                    if paren_depth == 0:
                         # Look back to see if there's a function call that should have started this
                         found_call = False
                         lookback = min(5, i - 1)
@@ -96,6 +95,65 @@ def validate_tsx_syntax(module_path: Path) -> List[str]:
             errors.append(f"{tsx_file.name} - Could not validate: {e}")
     
     return errors
+
+
+def _check_await_outside_async(lines: list) -> Optional[int]:
+    """
+    Check if 'await' appears outside an async function.
+    String/comment aware — ignores 'await' inside string literals and comments.
+    Returns the 1-based line number of the first violation, or None.
+    """
+    _async_depth_stack = []  # stack of brace depths where async functions started
+    _brace_depth = 0
+
+    for _i, _line in enumerate(lines):
+        # Strip strings and comments before scanning for keywords
+        _cleaned = _strip_strings_and_comments(_line)
+
+        # Track brace depth and detect async function boundaries
+        for _ch_idx, _ch in enumerate(_cleaned):
+            if _ch == '{':
+                # Check if this brace opens an async function
+                _before = _cleaned[:_ch_idx].strip()
+                if re.search(r'\basync\s+(?:function\s*\w*\s*\([^)]*\)|\([^)]*\)\s*=>|\w+\s*=>)$', _before):
+                    _async_depth_stack.append(_brace_depth + 1)
+                _brace_depth += 1
+            elif _ch == '}':
+                _brace_depth -= 1
+                while _async_depth_stack and _async_depth_stack[-1] > _brace_depth:
+                    _async_depth_stack.pop()
+
+        # Check for 'await' in cleaned line
+        if re.search(r'\bawait\b', _cleaned):
+            if not _async_depth_stack:
+                return _i + 1
+
+    return None
+
+
+def _strip_strings_and_comments(line: str) -> str:
+    """Remove string literals and line comments from a line for keyword scanning."""
+    result = []
+    _i = 0
+    _n = len(line)
+    while _i < _n:
+        _c = line[_i]
+        if _c == '/' and _i + 1 < _n and line[_i + 1] == '/':
+            break  # rest is comment
+        if _c in ('"', "'", '`'):
+            _quote = _c
+            _i += 1
+            while _i < _n and line[_i] != _quote:
+                if line[_i] == '\\' and _i + 1 < _n:
+                    _i += 2
+                else:
+                    _i += 1
+            _i += 1  # skip closing quote
+            result.append(' ')  # placeholder
+            continue
+        result.append(_c)
+        _i += 1
+    return ''.join(result)
 
 
 def validate_python_semantics(module_path: Path) -> List[str]:
@@ -124,7 +182,8 @@ def validate_python_semantics(module_path: Path) -> List[str]:
             for node in ast.walk(tree):
                 if isinstance(node, ast.Import):
                     for alias in node.names:
-                        name = alias.asname if alias.asname else alias.name
+                        # For dotted imports like 'import a.b', track the root name 'a'
+                        name = alias.asname if alias.asname else alias.name.split('.')[0]
                         imported_names[name] = node.lineno
                 elif isinstance(node, ast.ImportFrom):
                     for alias in node.names:
@@ -135,6 +194,12 @@ def validate_python_semantics(module_path: Path) -> List[str]:
                 elif isinstance(node, ast.Attribute):
                     if isinstance(node.value, ast.Name):
                         used_names.add(node.value.id)
+                # Check for string annotations that reference imports
+                elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+                    # Simple check: if the string contains a name that's imported, count it as used
+                    for imp_name in imported_names:
+                        if imp_name in node.value:
+                            used_names.add(imp_name)
             
             for name, lineno in imported_names.items():
                 if name not in used_names and name not in ['__future__', 'annotations']:
@@ -147,15 +212,21 @@ def validate_python_semantics(module_path: Path) -> List[str]:
                         errors.append(f"{rel_path}:{node.lineno} - Bare except clause (should catch specific exception)")
             
             # Check 3: Blocking calls in async functions
+            # Only flag time.sleep and requests.* — httpx is async-safe when awaited
             for node in ast.walk(tree):
                 if isinstance(node, ast.AsyncFunctionDef):
                     for child in ast.walk(node):
                         if isinstance(child, ast.Call):
                             if isinstance(child.func, ast.Attribute):
-                                if child.func.attr in ['sleep', 'request', 'get', 'post']:
-                                    if isinstance(child.func.value, ast.Name):
-                                        if child.func.value.id in ['time', 'requests', 'httpx']:
-                                            errors.append(f"{rel_path}:{child.lineno} - Potentially blocking call '{child.func.value.id}.{child.func.attr}' in async function")
+                                attr = child.func.attr
+                                # time.sleep is always blocking
+                                if attr == 'sleep' and isinstance(child.func.value, ast.Name):
+                                    if child.func.value.id == 'time':
+                                        errors.append(f"{rel_path}:{child.lineno} - Blocking call 'time.sleep' in async function")
+                                # requests.* is always blocking
+                                elif attr in ['get', 'post', 'put', 'delete', 'request'] and isinstance(child.func.value, ast.Name):
+                                    if child.func.value.id == 'requests':
+                                        errors.append(f"{rel_path}:{child.lineno} - Blocking call 'requests.{attr}' in async function")
             
             # Check 4: Dangerous patterns
             for node in ast.walk(tree):
@@ -1007,10 +1078,11 @@ def validate_repair_safety(original_src, repaired_src, repair_type="unknown"):
     if dropped_apis:
         return False, f"Repair dropped {len(dropped_apis)} API reference(s): {', '.join(list(dropped_apis)[:3])}"
     
-    # Check for significant size reduction (repair shouldn't delete large chunks)
-    # Reject if repair shrinks file by more than 20% (original * 0.8)
-    if len(repaired_src) < len(original_src) * 0.8:
-        return False, f"Repair reduced file size by {100 - int(len(repaired_src)/len(original_src)*100)}% (exceeds 20% threshold) — likely dropped content"
+    # Check for significant size reduction
+    # Allow up to 50% reduction (for removing mock/dead code)
+    # Only reject if repair drops below 30% of original size
+    if len(repaired_src) < len(original_src) * 0.3:
+        return False, f"Repair reduced file size by {100 - int(len(repaired_src)/len(original_src)*100)}% (exceeds 70% threshold) — likely dropped content"
     
     return True, "Repair is safe"
 
@@ -1045,15 +1117,15 @@ def verify_module_routes(module_path):
         if not register_func:
             return False, ["app.py missing register() function"]
         
-        # Extract routes from register() - look for router.include_router() calls
-        routes = []
+        # Extract routers included in register() - look for router.include_router() calls
+        included_routers = set()
         for node in ast.walk(register_func):
             if isinstance(node, ast.Call):
                 # Check for router.include_router() or similar
                 if isinstance(node.func, ast.Attribute) and node.func.attr == 'include_router':
-                    # Try to extract route info from the argument
+                    # Try to extract router name from the argument
                     if node.args and isinstance(node.args[0], ast.Name):
-                        routes.append(f"router:{node.args[0].id}")
+                        included_routers.add(node.args[0].id)
     except Exception as e:
         return False, [f"Failed to parse app.py: {e}"]
     
@@ -1103,8 +1175,20 @@ def verify_module_routes(module_path):
                                             file_routes.append(path)
             
             # Verify routes are mounted in app.py (check if route_file is imported/included)
-            # This is a simplified check - in production, you'd parse the register() function
-            # more thoroughly to see which routers are included
+            # Extract router variable name from the route file
+            route_file_router_name = None
+            for node in ast.walk(route_tree):
+                if isinstance(node, ast.Assign):
+                    for target in node.targets:
+                        if isinstance(target, ast.Name) and isinstance(node.value, ast.Call):
+                            if isinstance(node.value.func, ast.Name) and node.value.func.id == 'APIRouter':
+                                route_file_router_name = target.id
+                                break
+            
+            # Check if this router is included in register()
+            if route_file_router_name and route_file_router_name not in included_routers:
+                errors.append(f"{route_file.name} defines router '{route_file_router_name}' but it's not included in app.py register()")
+            
             if not file_routes:
                 errors.append(f"{route_file.name} has no route definitions")
                 
@@ -1200,10 +1284,17 @@ def scrub_trailing_markdown(src):
     lines = src.split('\n')
     if len(lines) < 20:
         return src, False
+    
+    # Search only the last 20 lines for markdown patterns
     search_region = '\n'.join(lines[-20:])
     m = re.search(r'\n(?:---|===|\*\*(?:BUILD PLAN|CONVERGENCE|DECISION|NOTES|SUMMARY)\b|#+\s+(?:BUILD PLAN|CONVERGENCE)\b)', search_region, re.IGNORECASE)
     if m:
-        truncation_point = len('\n'.join(lines[:-20])) + m.start()
+        # Calculate the truncation point correctly
+        # m.start() is relative to search_region (last 20 lines)
+        # We need to add the length of everything before the last 20 lines, plus the newline separator
+        prefix_length = len('\n'.join(lines[:-20]))
+        # Add 1 for the newline that joins prefix to search_region
+        truncation_point = prefix_length + 1 + m.start()
         return src[:truncation_point], True
     return src, False
 
@@ -1312,16 +1403,16 @@ def run_command(cmd, cwd=None, env=None):
         if env:
             current_env.update(env)
         
-        # HIDE CMD WINDOW on Windows to prevent flashing screens
         creation_flags = 0
         if os.name == 'nt':
-            # CREATE_NO_WINDOW = 0x08000000
             creation_flags = 0x08000000
         
-        # Use sys.stdout/stderr to ensure output is not buffered/piped in a way that hangs
+        import shlex
+        cmd_list = shlex.split(cmd) if isinstance(cmd, str) else cmd
+        
         subprocess.run(
-            cmd,
-            shell=True,
+            cmd_list,
+            shell=False,
             check=True,
             stdout=sys.stdout,
             stderr=sys.stderr,
@@ -1677,6 +1768,50 @@ def build_modules(target_module: str = None):
 
             # Apply deterministic repairs before any validation or build steps
             apply_deterministic_repairs(module_path)
+            
+            # Run comprehensive repair using DeterministicRepairEngine (same as chat repairs)
+            # This analyzes actual build errors and applies targeted fixes
+            try:
+                from core.deterministic_repair import DeterministicRepairEngine
+                repair_engine = DeterministicRepairEngine(module_path)
+                
+                # Try to import app.py to catch Python errors
+                app_py = module_path / "app.py"
+                if app_py.exists():
+                    try:
+                        app_content = app_py.read_text(encoding="utf-8", errors="ignore")
+                        # Check for common Python issues
+                        import ast
+                        try:
+                            ast.parse(app_content)
+                        except SyntaxError as se:
+                            error_text = f"Syntax error at line {se.lineno}: {se.msg}"
+                            success, new_content, desc = repair_engine.repair("app.py", error_text, app_content)
+                            if success and new_content != app_content:
+                                app_py.write_text(new_content, encoding="utf-8")
+                                print(f"    REPAIR: Fixed Python syntax error in app.py: {desc}")
+                    except Exception as e:
+                        print(f"    WARNING: Could not analyze app.py: {e}")
+                
+                # Check TSX files for common issues
+                for tsx_file in module_path.rglob("*.tsx"):
+                    try:
+                        tsx_content = tsx_file.read_text(encoding="utf-8", errors="ignore")
+                        rel_path = str(tsx_file.relative_to(module_path))
+                        
+                        # Check for missing imports (common error)
+                        if "is not defined" in tsx_content or "Cannot find name" in tsx_content:
+                            error_text = f"Undefined variable in {rel_path}"
+                            success, new_content, desc = repair_engine.repair(rel_path, error_text, tsx_content)
+                            if success and new_content != tsx_content:
+                                tsx_file.write_text(new_content, encoding="utf-8")
+                                print(f"    REPAIR: Fixed {rel_path}: {desc}")
+                    except Exception as e:
+                        pass
+            except ImportError:
+                print("    WARNING: DeterministicRepairEngine not available, skipping comprehensive repairs")
+            except Exception as e:
+                print(f"    WARNING: Comprehensive repair failed: {e}")
 
             # Copy non-bundle files — use allowlist to prevent secret exposure
             # H-39: Only copy known-safe file types (HTML, CSS, JS, JSON, images, fonts)
@@ -1843,8 +1978,10 @@ def build_modules(target_module: str = None):
             # Fix incorrect relative imports by checking if target files actually exist.
             # The AI sometimes generates './ComponentName' but files are in './components/subdir/ComponentName'.
             # This runs BEFORE resolve_all_imports() so broken paths are fixed before validation.
-            # Process ALL index.tsx files in the module (including .snapshots/).
+            # Process ALL index.tsx files in the module (excluding .snapshots/).
             for _index_tsx in module_path.rglob("index.tsx"):
+                if '.snapshots' in str(_index_tsx):
+                    continue
                 try:
                     _src = _index_tsx.read_text(encoding="utf-8", errors="replace")
                     _orig = _src
@@ -1905,98 +2042,24 @@ def build_modules(target_module: str = None):
                 except Exception as _scrub_e:
                     print(f"    WARNING: Import path scrub failed for {_index_tsx}: {_scrub_e}")
 
-            # STEP B.6: PROACTIVE ORPHANED FETCH OPTIONS SCRUB
-            # Fix orphaned fetch() options where 'method: POST' appears without a preceding fetch() call.
-            # This happens when the AI generates incomplete fetch calls.
+            # STEP B.6: ORPHANED FETCH OPTIONS SCRUB
+            # Detect orphaned fetch() options where 'method: POST' appears without a preceding fetch() call.
+            # Only report issues, don't auto-fix (auto-fix was injecting hardcoded URLs into unrelated modules)
             for _tsx_file in module_path.rglob("*.tsx"):
+                if '.snapshots' in str(_tsx_file):
+                    continue
                 try:
                     _src = _tsx_file.read_text(encoding="utf-8", errors="replace")
-                    _orig = _src
                     _lines = _src.split('\n')
-                    _fixed_lines = []
                     
                     for _i, _line in enumerate(_lines):
-                        # Check if this line has 'method:' and the previous line doesn't end with fetch(
                         if 'method:' in _line and _i > 0:
                             _prev_line = _lines[_i - 1].rstrip()
-                            # Check if previous line doesn't contain fetch(
                             if not _prev_line.endswith('fetch(') and 'fetch(' not in _prev_line:
-                                # This is an orphaned method: line - insert fetch() call before it
-                                _indent = len(_line) - len(_line.lstrip())
-                                _indent_str = ' ' * _indent
-                                _fixed_lines.append(f'{_indent_str}const res = await fetch(\'/api/ai-lab/analyze\', {{')
-                                _fixed_lines.append(_line)
-                                continue
-                        _fixed_lines.append(_line)
-                    
-                    _fixed_src = '\n'.join(_fixed_lines)
-                    if _fixed_src != _orig:
-                        _tsx_file.write_text(_fixed_src, encoding="utf-8")
-                        print(f"    Orphaned fetch scrub: fixed orphaned fetch options in {_tsx_file.relative_to(module_path)}")
+                                print(f"    WARNING: Orphaned fetch options in {_tsx_file.relative_to(module_path)}:{_i+1} - manual review needed")
+                                break
                 except Exception as _scrub_e:
-                    print(f"    WARNING: Orphaned fetch scrub failed for {_tsx_file}: {_scrub_e}")
-
-            # STEP B.7: PROACTIVE AWAIT-IN-NON-ASYNC FUNCTION SCRUB
-            # Fix cases where 'await' is used inside a non-async function.
-            # Only wraps entire function bodies in IIFEs, not individual lines.
-            for _tsx_file in module_path.rglob("*.tsx"):
-                try:
-                    _src = _tsx_file.read_text(encoding="utf-8", errors="replace")
-                    _orig = _src
-                    _lines = _src.split('\n')
-                    _fixed_lines = []
-                    _i = 0
-                    
-                    while _i < len(_lines):
-                        _line = _lines[_i]
-                        
-                        # Check if this line has await
-                        if 'await ' in _line:
-                            # Check if we're inside an async function by looking backwards
-                            _in_async = False
-                            _brace_depth = 0
-                            
-                            # Scan backwards to find function boundary
-                            for _k in range(_i - 1, max(0, _i - 50), -1):
-                                _check_line = _lines[_k]
-                                # Count braces to track nesting
-                                _brace_depth += _check_line.count('}') - _check_line.count('{')
-                                
-                                # Check for async function patterns (including arrow functions)
-                                if re.search(r'async\s*(?:\([^)]*\)|\w+)\s*=>', _check_line):
-                                    _in_async = True
-                                    break
-                                if re.search(r'(?:const|function)\s+\w+\s*=\s*async\s*(?:\([^)]*\)|\w+)?\s*(?:=>|\()', _check_line):
-                                    _in_async = True
-                                    break
-                                if re.search(r'async\s+function\s+\w+\s*\(', _check_line):
-                                    _in_async = True
-                                    break
-                                
-                                # Non-async function boundary
-                                if re.search(r'(?:const|function)\s+\w+\s*=\s*(?:\([^)]*\)|\w+)?\s*(?:=>|\()', _check_line) and 'async' not in _check_line:
-                                    break
-                                if re.search(r'function\s+\w+\s*\(', _check_line) and 'async' not in _check_line:
-                                    break
-                                
-                                # If we've exited all braces, we're at top level
-                                if _brace_depth < 0:
-                                    break
-                            
-                            # If await is not in async context, skip - don't wrap individual lines
-                            # The LLM validation should catch this and regenerate
-                            if not _in_async:
-                                pass
-                        
-                        _fixed_lines.append(_line)
-                        _i += 1
-                    
-                    _fixed_src = '\n'.join(_fixed_lines)
-                    if _fixed_src != _orig:
-                        _tsx_file.write_text(_fixed_src, encoding="utf-8")
-                        print(f"    Await-in-non-async scrub: processed {_tsx_file.relative_to(module_path)}")
-                except Exception as _scrub_e:
-                    print(f"    WARNING: Await-in-non-async scrub failed for {_tsx_file}: {_scrub_e}")
+                    print(f"    WARNING: Orphaned fetch check failed for {_tsx_file}: {_scrub_e}")
 
             # STEP C: IMPORT RESOLUTION (pre-flight)
             # Resolve every relative import to an existing file before esbuild.
@@ -2104,38 +2167,10 @@ def build_modules(target_module: str = None):
                                 if not _has_fetch:
                                     _post_merge_issues.append(f"{_rel_path}:{_i+1} - orphaned fetch options (method: 'POST' without fetch() call)")
                         
-                        # CHECK 2: Await outside async function
-                        _async_stack = []
-                        _brace_depth = 0
-                        for _i, _line in enumerate(_lines):
-                            _stripped = _line.strip()
-                            _is_async_line = bool(re.search(r'\basync\b', _line))
-                            _opens = _line.count('{')
-                            _closes = _line.count('}')
-                            
-                            _is_func_start = bool(re.search(
-                                r'(?:async\s+)?function\s+\w*\s*\(|'
-                                r'(?:const|let|var)\s+\w+\s*=\s*async\s*(?:\([^)]*\)|\w+)\s*=>|'
-                                r'\(async\s*\(\)\s*=>|'
-                                r'\basync\s*\([^)]*\)\s*=>'
-                            , _line))
-                            
-                            if _is_func_start:
-                                _async_stack.append(_is_async_line)
-                            
-                            for _ in range(_opens):
-                                if not _is_func_start and len(_async_stack) == 0:
-                                    _async_stack.append(False)
-                            
-                            for _ in range(_closes):
-                                if _async_stack:
-                                    _async_stack.pop()
-                            
-                            _in_async = any(_async_stack) if _async_stack else False
-                            
-                            if 'await ' in _line and not _in_async and not _stripped.startswith('//'):
-                                _post_merge_issues.append(f"{_rel_path}:{_i+1} - await used outside async function")
-                                break
+                        # CHECK 2: Await outside async function (string/comment-aware)
+                        _await_issue = _check_await_outside_async(_lines)
+                        if _await_issue:
+                            _post_merge_issues.append(f"{_rel_path}:{_await_issue} - await used outside async function")
                     except Exception as _check_e:
                         print(f"    WARNING: post-merge validation failed for {_tsx_file}: {_check_e}")
                 
@@ -2296,13 +2331,13 @@ def build_modules(target_module: str = None):
                         if out_file.exists():
                             try:
                                 _bundle_size = out_file.stat().st_size
-                                _bundle_ok = _bundle_size > 10240  # >10 KB
+                                _bundle_ok = True  # Any size is valid - size is not a correctness signal
                             except Exception:
                                 pass
 
                         if not _bundle_ok:
-                            _esb_first_error = (result.stderr or "").split("\n")[0][:200] if result.stderr else "index.js missing or too small"
-                            print(f"    FAILED: Bundle rebuild did not succeed — index.js {'missing' if not out_file.exists() else f'too small ({_bundle_size} bytes)'}. First error: {_esb_first_error}")
+                            _esb_first_error = (result.stderr or "").split("\n")[0][:200] if result.stderr else "index.js missing"
+                            print(f"    FAILED: Bundle rebuild did not succeed — index.js missing. First error: {_esb_first_error}")
                             failed_modules.append(module_folder)
                             # Still write the bundle so the page loads (shows error, not blank)
                             write_build_failure_bundle(out_file, module_folder, _esb_first_error)

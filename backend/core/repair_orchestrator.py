@@ -47,7 +47,42 @@ def _deduplicate_errors(errors: List[Dict]) -> List[Dict]:
             seen[key] = err
             deduped.append(err)
 
+    deduped.sort(key=lambda e: (e.get('category', ''), e.get('file', ''), _normalize_error(e)[1]))
     return deduped
+
+
+def _count_build_errors(build_output: str) -> int:
+    """
+    Count actual build failures from build.py output.
+    Only counts real failure markers, not warnings or persona narration.
+    """
+    if not build_output:
+        return 0
+    
+    failure_markers = [
+        "FAILED modules:",
+        "IMPORT_FAILED",
+        "esbuild FAILED",
+        "Bundle rebuild did not succeed",
+        "TYPE CHECK FAILED",
+        "VALIDATION FAILED",
+        "POST-MERGE STRUCTURAL VALIDATION FAILED",
+        "VERIFICATION GATE FAILED",
+        "PYTHON SEMANTIC FAILED",
+        "IMPORT SMOKE TEST FAILED",
+    ]
+    
+    count = 0
+    for marker in failure_markers:
+        count += build_output.count(marker)
+    return count
+
+
+def _build_succeeded(build_output: str) -> bool:
+    """
+    Check if build succeeded (no failure markers).
+    """
+    return _count_build_errors(build_output) == 0
 
 
 def _extract_esbuild_error_blocks(build_out: str, max_blocks: int = 10, block_chars: int = 2000) -> List[str]:
@@ -117,7 +152,7 @@ class RepairOrchestrator:
         if cls._instance is None:
             cls._instance = super(RepairOrchestrator, cls).__new__(cls)
             cls._instance.is_monitoring = False
-            cls._instance._repair_in_progress = False
+            cls._instance._modules_being_repaired = set()
             cls._instance.backend_dir = Path(__file__).parent.parent
             cls._instance.root_dir = cls._instance.backend_dir.parent
             cls._instance.validation_engine = ValidationEngine()
@@ -416,9 +451,9 @@ class RepairOrchestrator:
                                 ready_to_sync.append(f)
                         
                         if ready_to_sync:
-                            # Skip re-sync if repair is in progress
-                            if self._repair_in_progress:
-                                narrate("Integrity Monitor", f"Detected file changes in {len(ready_to_sync)} modules, but repair in progress — deferring re-sync.")
+                            # Skip re-sync if repair is in progress for any of these modules
+                            if self._modules_being_repaired:
+                                narrate("Integrity Monitor", f"Detected file changes in {len(ready_to_sync)} modules, but repair in progress for {len(self._modules_being_repaired)} module(s) — deferring re-sync.")
                             else:
                                 # Debounce/Delay to allow batch changes
                                 await asyncio.sleep(2)
@@ -615,46 +650,51 @@ class RepairOrchestrator:
                 "functional_failures": [], "environment_error": True,
             }
 
-    def _check_python_syntax(self, app_py_path: Path) -> str:
+    def _check_python_syntax(self, module_dir: Path) -> list:
         """
-        Returns a non-empty, actionable error string (file, line, col, message, and a
-        code-frame snippet — same shape as the esbuild diagnostics below) if app.py has
-        a Python SyntaxError, else "".
-
-        Gap this closes: RUN_BUILD_SCRIPT only runs esbuild, which compiles index.tsx —
-        it never touches app.py. A module whose app.py has a Python SyntaxError (e.g.
-        "'{' was never closed") was NEVER caught by run_diagnostic()'s build_errors
-        (esbuild-only) and never mounted into the live FastAPI app (it crashes
-        load_module_entrypoint during registry discovery, so it isn't even added to
-        REGISTRY) — so the render-check path also can't see it, since there are no
-        live routes to hit. The issue was completely invisible to the post-build
-        repair loop: no todo item was ever created for it, so it could never be
-        auto-repaired, only reported as a generic unmounted/missing-bundle symptom.
+        Returns list of dicts with file, line, col, message for Python syntax errors.
+        Checks app.py and all *_routes.py files in the module.
         """
-        if not app_py_path.exists():
-            return ""
-        try:
-            src = app_py_path.read_text(encoding="utf-8", errors="ignore")
-        except Exception:
-            return ""
-        try:
-            compile(src, str(app_py_path), "exec")
-            return ""
-        except SyntaxError as se:
-            line_no = se.lineno or 1
-            lines = src.splitlines()
-            start = max(0, line_no - 3)
-            end = min(len(lines), line_no + 2)
-            frame = "\n".join(
-                f"{'>>> ' if i + 1 == line_no else '    '}{i + 1}: {lines[i]}"
-                for i in range(start, end)
-            )
-            return (
-                f"PYTHON SYNTAX ERROR in app.py at line {line_no}, col {se.offset}: "
-                f"{se.msg}\n{frame}"
-            )
-        except Exception as e:
-            return f"PYTHON COMPILE ERROR in app.py: {e}"
+        errors = []
+        
+        py_files = [module_dir / "app.py"]
+        py_files.extend(module_dir.glob("*_routes.py"))
+        
+        for app_py_path in py_files:
+            if not app_py_path.exists():
+                continue
+            try:
+                src = app_py_path.read_text(encoding="utf-8", errors="ignore")
+            except Exception:
+                continue
+            try:
+                compile(src, str(app_py_path), "exec")
+            except SyntaxError as se:
+                line_no = se.lineno or 1
+                lines = src.splitlines()
+                start = max(0, line_no - 3)
+                end = min(len(lines), line_no + 2)
+                frame = "\n".join(
+                    f"{'>>> ' if i + 1 == line_no else '    '}{i + 1}: {lines[i]}"
+                    for i in range(start, end)
+                )
+                errors.append({
+                    "file": app_py_path.name,
+                    "line": line_no,
+                    "col": se.offset or 1,
+                    "message": se.msg,
+                    "frame": frame
+                })
+            except Exception as e:
+                errors.append({
+                    "file": app_py_path.name,
+                    "line": 1,
+                    "col": 1,
+                    "message": str(e),
+                    "frame": ""
+                })
+        
+        return errors
     
     def _detect_comprehensive_errors(self, module_dir: Path) -> list:
         """
@@ -702,7 +742,51 @@ class RepairOrchestrator:
             try:
                 content = tsx_file.read_text(encoding='utf-8', errors='ignore')
                 lines = content.splitlines()
-                
+
+                # Check for undefined variables (missing imports)
+                for i, line in enumerate(lines, 1):
+                    # Skip comments and strings
+                    stripped = line.strip()
+                    if stripped.startswith('//') or stripped.startswith('*') or stripped.startswith('/*'):
+                        continue
+
+                    # Check for common undefined patterns: "const x = someVar" where someVar isn't declared
+                    # Simple heuristic: look for identifiers used but not declared locally
+                    # This is a basic check - the deterministic repair engine handles the actual fix
+                    if re.search(r'\b(?:useState|useEffect|useRef|useCallback|useMemo)\s*\(', content):
+                        # Check if React hooks are imported
+                        if 'from \'react\'' not in content and 'from "react"' not in content:
+                            errors.append({
+                                'type': 'missing_import',
+                                'file': tsx_file.name,
+                                'line': i,
+                                'message': f"React hooks used but 'react' not imported",
+                                'severity': 'error'
+                            })
+                            break
+
+                # Check for unbalanced braces/parens (syntax errors)
+                open_braces = content.count('{')
+                close_braces = content.count('}')
+                if abs(open_braces - close_braces) > 2:
+                    errors.append({
+                        'type': 'syntax_error',
+                        'file': tsx_file.name,
+                        'line': 1,
+                        'message': f"Unbalanced braces: {open_braces} open, {close_braces} close",
+                        'severity': 'error'
+                    })
+
+                open_parens = content.count('(')
+                close_parens = content.count(')')
+                if abs(open_parens - close_parens) > 2:
+                    errors.append({
+                        'type': 'syntax_error',
+                        'file': tsx_file.name,
+                        'line': 1,
+                        'message': f"Unbalanced parentheses: {open_parens} open, {close_parens} close",
+                        'severity': 'error'
+                    })
 
             except Exception:
                 pass
@@ -922,8 +1006,8 @@ class RepairOrchestrator:
             "recharts", "leaflet", "svg", "component", "esbuild",
         )
         _be_signals = (
-            "nameerror", "attributeerror", "fastapi", "route", "app.py",
-            "python", "uvicorn", "starlette", "pydantic", "422", "500",
+            "nameerror", "attributeerror", "fastapi", "app.py",
+            "python", "uvicorn", "starlette", "pydantic",
         )
 
         def _target_file(text: str, default: str = "index.tsx") -> str:
@@ -1028,6 +1112,38 @@ class RepairOrchestrator:
         # Add validation errors from ValidationEngine
         for validation_error in diagnostic.get("validation_errors", []):
             items.append({"category": "validation", "file": _target_file(validation_error), "text": validation_error})
+
+        # Add comprehensive errors (typos, missing chars, JSON validation, TSX issues)
+        for comp_err in diagnostic.get("comprehensive_errors", []):
+            if comp_err.get("severity") == "error":
+                err_file = comp_err.get("file", "index.tsx")
+                err_msg = comp_err.get("message", "")
+                err_line = comp_err.get("line", "")
+                items.append({
+                    "category": "comprehensive",
+                    "file": err_file,
+                    "text": f"{err_msg} (line {err_line})" if err_line else err_msg,
+                })
+
+        # Add endpoint mismatches (frontend fetch calls with no matching backend route)
+        for mismatch in diagnostic.get("endpoint_mismatches", []):
+            if mismatch.get("type") != "unused_endpoint":
+                mismatch_file = mismatch.get("file", "index.tsx")
+                mismatch_msg = mismatch.get("message", "")
+                mismatch_line = mismatch.get("line", "")
+                items.append({
+                    "category": "endpoint_mismatch",
+                    "file": mismatch_file,
+                    "text": f"{mismatch_msg} (line {mismatch_line})" if mismatch_line else mismatch_msg,
+                })
+
+        # Add blocking issues (LLM calls in data routes)
+        for blocking_issue in diagnostic.get("blocking_issues", []):
+            items.append({
+                "category": "blocking",
+                "file": "app.py",
+                "text": blocking_issue,
+            })
 
         api_errors = diagnostic.get("api_errors", {})
         for status, paths in (api_errors or {}).items():
@@ -1603,22 +1719,22 @@ Generate the repair plan now:"""
                     )
                     
                     # Check if rebuild made things worse
-                    _baseline_errors = _baseline_build.count("[ERROR]") if _baseline_build else 0
-                    _rebuild_errors = _rebuild_result.count("[ERROR]") if _rebuild_result else 0
+                    _baseline_errors = _count_build_errors(_baseline_build) if _baseline_build else 0
+                    _rebuild_errors = _count_build_errors(_rebuild_result) if _rebuild_result else 0
                     
                     if _rebuild_errors > _baseline_errors:
                         # REVERT: Import normalization made things worse
-                        narrate("Dr. Mira Kessler", f"  IMPORT NORM: REVERTING — rebuild has {_rebuild_errors} errors vs baseline {_baseline_errors}")
+                        narrate("Dr. Mira Kessler", f"  IMPORT NORM: REVERTING — rebuild has {_rebuild_errors} failure(s) vs baseline {_baseline_errors}")
                         for _file_path_str, _original_content in _import_norm_snapshot.items():
                             try:
                                 Path(_file_path_str).write_text(_original_content, encoding="utf-8")
                             except Exception:
                                 pass
                         _import_norm_applied = False
-                    elif "ERROR" not in _rebuild_result:
+                    elif _build_succeeded(_rebuild_result):
                         narrate("Dr. Mira Kessler", f"  IMPORT NORM: Bundle rebuild succeeded")
                     else:
-                        narrate("Dr. Mira Kessler", f"  IMPORT NORM: Bundle rebuild reported errors — continuing with repair")
+                        narrate("Dr. Mira Kessler", f"  IMPORT NORM: Bundle rebuild has {_rebuild_errors} failure(s) — continuing with repair")
                 except Exception as _rebuild_err:
                     narrate("Dr. Mira Kessler", f"  IMPORT NORM: Bundle rebuild failed: {_rebuild_err} — continuing with repair")
         except Exception as _import_norm_err:
@@ -1656,9 +1772,6 @@ Generate the repair plan now:"""
                     item["error"] = f"Blocked: ({item['file']}, {_error_sig}) exceeded 3 repair attempts"
                     self._save_todo(todo_path, target, todo)
                     continue
-
-                # Increment retry count for this signature
-                self._repair_signature_attempts[_retry_key] = _retry_count + 1
 
                 # SELF-LEARNING CHECK: look up whether this exact module+issue has already
                 # been attempted and failed repeatedly. Previously the repair cycle had no
@@ -1807,6 +1920,7 @@ Generate the repair plan now:"""
                     item["status"] = "failed"
                     item["error"] = patch_result.get("error") or "; ".join(patch_result.get("rejected", [])) or "no patch applied"
                     narrate(persona, f"  Issue {idx} NOT patched: {item['error'][:150]}")
+                    self._repair_signature_attempts[_retry_key] = _retry_count + 1
                     self._save_todo(todo_path, target, todo)
                     self._log_repair_attempt(target, item, outcome="no_patch")
                     continue
@@ -1849,6 +1963,7 @@ Generate the repair plan now:"""
                         pass
                     item["status"] = "failed"
                     item["error"] = "patch broke the build; reverted"
+                    self._repair_signature_attempts[_retry_key] = _retry_count + 1
                     self._save_todo(todo_path, target, todo)
                     self._log_repair_attempt(target, item, outcome="reverted")
                     continue
@@ -1913,6 +2028,7 @@ Generate the repair plan now:"""
                     else:
                         narrate(persona, f"  Verify issue {idx}: STILL FAILING — no pre-patch snapshot to revert")
                     item["error"] = "patch did not fix the issue; reverted"
+                    self._repair_signature_attempts[_retry_key] = _retry_count + 1
                     self._save_todo(todo_path, target, todo)
                     self._log_repair_attempt(target, item, outcome="reverted")
 
@@ -2165,9 +2281,9 @@ Generate the repair plan now:"""
         self._repair_attempts[target] = attempts
 
         narrate("System", f"Executing targeted repair for {category} '{target}' (skip_render={skip_render})...")
-        
-        # Set repair lock to prevent Integrity Monitor from interrupting
-        self._repair_in_progress = True
+
+        # Track which module is being repaired (per-module, not global)
+        self._modules_being_repaired.add(target)
 
         try:
             if category == "module":
@@ -2199,8 +2315,8 @@ Generate the repair plan now:"""
             narrate("System", f"CRITICAL: Repair routine encountered error: {e}")
             return False
         finally:
-            # Always release repair lock
-            self._repair_in_progress = False
+            # Remove this module from the repair set
+            self._modules_being_repaired.discard(target)
 
         return False
 

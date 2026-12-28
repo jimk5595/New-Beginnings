@@ -2890,6 +2890,30 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
         _LESSON_INJECTION = _get_lesson_injection(module_name=module_name, limit=10)
         marcus_system_instruction = f"{_sys_stripped}\n\n{BUILD_INSTRUCTIONS}\n\n{REASONING_PROTOCOL}{_COMPONENT_RULES}{_COMPLETENESS_CHECKLIST}{_LESSON_INJECTION}"
 
+        # DELEGATION FIX: Load specialist system instructions for proper delegation
+        # Marcus designs/delegates, specialists build their assigned files
+        def _load_specialist_instruction(persona_name: str) -> str:
+            """Load system instruction from persona .md file for specialist delegation."""
+            persona_file_map = {
+                "Isaac Moreno": "isaac_moreno.md",
+                "Juniper Ryle": "juniper_ryle.md",
+                "Naomi Kade": "naomi_kade.md",
+                "Elliot Shea": "elliot_shea.md"
+            }
+            filename = persona_file_map.get(persona_name)
+            if not filename:
+                return marcus_system_instruction  # Fallback to Marcus
+            
+            persona_path = os.path.join(os.path.dirname(__file__), "personas", filename)
+            try:
+                if os.path.exists(persona_path):
+                    specialist_instruction = open(persona_path, encoding="utf-8").read()
+                    # Combine specialist's persona with build instructions
+                    return f"{specialist_instruction}\n\n{BUILD_INSTRUCTIONS}\n\n{_COMPONENT_RULES}{_COMPLETENESS_CHECKLIST}{_LESSON_INJECTION}"
+            except Exception as e:
+                narrate("System", f"Warning: Could not load {persona_name} instruction: {e}")
+            return marcus_system_instruction  # Fallback
+
         if not _resume_from_cache:
             # Extract domain-specific rules for planner to see BEFORE generating architecture contract
             _planner_rules = ""
@@ -2978,23 +3002,168 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                 f"{_planner_rules}"
             )
             
+            # SPLIT WIRING PLAN: Split into per-view calls to prevent truncation
+            _rowan_plan = {
+                "file_manifest": [],
+                "route_manifest": [],
+                "import_manifest": [],
+                "data_contract_manifest": [],
+                "cross_file_invariants": [],
+                "pitfall_manifest": []
+            }
+            
+            # STEP 1: Extract views first (small call)
+            _views_extract_prompt = (
+                f"TASK: {prompt}\n\n"
+                f"You are Rowan Hale, System Architect. Identify ALL PAGE sections (views) in module '{module_name}'.\n\n"
+                f"OUTPUT FORMAT (JSON):\n"
+                f"{{\n"
+                f'  "views": [\n'
+                f'    {{"name": "Weather", "page_section": "PAGE 1 — WEATHER"}},\n'
+                f'    {{"name": "GlobalMap", "page_section": "PAGE 2 — GLOBAL MAP"}}\n'
+                f'  ]\n'
+                f"}}\n\n"
+                f"RULES:\n"
+                f"1. Count ONLY top-level PAGE sections (marked with '═══════ PAGE N — NAME ═══════')\n"
+                f"2. Each PAGE header = 1 view\n"
+                f"3. OUTPUT ONLY VALID JSON. NO markdown, NO explanations.\n"
+            )
+            
             try:
-                _rowan_res = await asyncio.wait_for(
-                    call_llm_async(config.MODEL_QWEN_MAX, _rowan_prompt, system_instruction="You are Rowan Hale, System Architect. You produce plans, not code. Output ONLY valid JSON.", max_tokens=8192, persona_name="Rowan Hale", history=None, blocked_models=BUILD_BLOCKED_MODELS, disable_search=True),
+                _views_res = await asyncio.wait_for(
+                    call_llm_async(config.MODEL_QWEN_MAX, _views_extract_prompt, system_instruction="You are Rowan Hale, System Architect. You produce plans, not code. Output ONLY valid JSON.", max_tokens=4096, persona_name="Rowan Hale", history=None, blocked_models=BUILD_BLOCKED_MODELS, disable_search=True),
                     timeout=120.0
                 )
-                _rowan_text = _rowan_res.get("text", "")
-                _rowan_text = re.sub(r'^```(?:json)?\s*', '', _rowan_text.strip())
-                _rowan_text = re.sub(r'\s*```$', '', _rowan_text.strip())
-                _rowan_plan = _json.loads(_rowan_text)
+                _views_text = _views_res.get("text", "")
+                _views_text = re.sub(r'^```(?:json)?\s*', '', _views_text.strip())
+                _views_text = re.sub(r'\s*```$', '', _views_text.strip())
+                _views_json = _json.loads(_views_text)
+                _views_list = _views_json.get("views", [])
+                narrate("Rowan Hale", f"Identified {len(_views_list)} views for per-view route splitting")
+            except Exception as e:
+                narrate("Rowan Hale", f"View extraction failed ({e}) — falling back to single route call")
+                _views_list = []
+            
+            # STEP 2: Build parallel calls
+            # Part A: File structure + imports + pitfalls + contracts + invariants (module-level)
+            _rowan_partA_prompt = (
+                f"TASK: {prompt}\n\n"
+                f"You are Rowan Hale, System Architect. Map FILE STRUCTURE, IMPORTS, CONTRACTS, and INVARIANTS for module '{module_name}'.\n\n"
+                f"OUTPUT FORMAT (JSON):\n"
+                f"{{\n"
+                f'  "file_manifest": ["app.py", "index.tsx", "index.html", ".env", "module.json", ...],\n'
+                f'  "import_manifest": [\n'
+                f'    {{"icon": "Map", "alias": "MapIcon", "used_in": ["index.tsx"]}}\n'
+                f'  ],\n'
+                f'  "pitfall_manifest": [\n'
+                f'    "lucide-react Map icon MUST be aliased to MapIcon"\n'
+                f'  ],\n'
+                f'  "data_contract_manifest": [\n'
+                f'    {{"field": "temperature", "frontend_reads": "WeatherView.tsx", "source_api": "OpenWeatherMap", "backend_returns": "weather_routes.py"}}\n'
+                f'  ],\n'
+                f'  "cross_file_invariants": [\n'
+                f'    "backend returns nowcast_frames AND frontend reads radar.nowcast"\n'
+                f'  ]\n'
+                f"}}\n\n"
+                f"RULES:\n"
+                f"1. FILE MANIFEST: List EVERY file to create\n"
+                f"2. IMPORT MANIFEST: List EVERY lucide-react icon with alias rules\n"
+                f"3. PITFALL MANIFEST: List EVERY known failure mode\n"
+                f"4. DATA CONTRACT MANIFEST: List EVERY field frontend reads from backend\n"
+                f"5. CROSS-FILE INVARIANTS: List EVERY invariant spanning multiple files\n"
+                f"6. OUTPUT ONLY VALID JSON. NO markdown, NO explanations.\n"
+            )
+            
+            # Part B: Per-view route manifests (one call per view)
+            _route_tasks = []
+            for _view_info in _views_list:
+                _view_name = _view_info.get("name", "")
+                _page_section = _view_info.get("page_section", "")
+                
+                # Extract the relevant PAGE section from the task
+                _relevant_spec = ""
+                if _page_section and prompt:
+                    _pattern = re.escape(_page_section) + r'.*?(?=(?:═══════ PAGE \d+|═══════════════════════════|$))'
+                    _match = re.search(_pattern, prompt, re.DOTALL | re.IGNORECASE)
+                    if _match:
+                        _relevant_spec = _match.group(0)[:6000]  # Limit to 6K chars per view
+                
+                _route_prompt = (
+                    f"TASK: Map ALL BACKEND ROUTES for the '{_view_name}' view in module '{module_name}'.\n\n"
+                    f"PAGE SPECIFICATION:\n{_relevant_spec}\n\n"
+                    f"OUTPUT FORMAT (JSON):\n"
+                    f"{{\n"
+                    f'  "view": "{_view_name}",\n'
+                    f'  "route_manifest": [\n'
+                    f'    {{"method": "GET", "path": "/api/{module_name}/{_view_name.lower()}/data", "request_params": {{"lat": "float"}}, "response_shape": {{"temp": "float"}}, "data_source": "https://api.example.com"}}\n'
+                    f'  ]\n'
+                    f"}}\n\n"
+                    f"RULES:\n"
+                    f"1. List EVERY backend endpoint for THIS VIEW ONLY\n"
+                    f"2. Include method, path, request params, response shape, data sources\n"
+                    f"3. OUTPUT ONLY VALID JSON. NO markdown, NO explanations.\n"
+                )
+                _route_tasks.append((_view_name, _route_prompt))
+            
+            try:
+                # Build all parallel tasks: Part A + per-view routes
+                _parallel_tasks = [
+                    asyncio.wait_for(
+                        call_llm_async(config.MODEL_QWEN_MAX, _rowan_partA_prompt, system_instruction="You are Rowan Hale, System Architect. You produce plans, not code. Output ONLY valid JSON.", max_tokens=16384, persona_name="Rowan Hale", history=None, blocked_models=BUILD_BLOCKED_MODELS, disable_search=True),
+                        timeout=240.0
+                    )
+                ]
+                
+                for _view_name, _route_prompt in _route_tasks:
+                    _parallel_tasks.append(
+                        asyncio.wait_for(
+                            call_llm_async(config.MODEL_QWEN_MAX, _route_prompt, system_instruction="You are Rowan Hale, System Architect. You produce plans, not code. Output ONLY valid JSON.", max_tokens=16384, persona_name="Rowan Hale", history=None, blocked_models=BUILD_BLOCKED_MODELS, disable_search=True),
+                            timeout=240.0
+                        )
+                    )
+                
+                # Execute all in parallel
+                _parallel_results = await asyncio.gather(*_parallel_tasks, return_exceptions=True)
+                
+                # Parse Part A (file/import/pitfall/contract/invariant manifests)
+                _partA_res = _parallel_results[0]
+                if not isinstance(_partA_res, Exception):
+                    _partA_text = _partA_res.get("text", "")
+                    _partA_text = re.sub(r'^```(?:json)?\s*', '', _partA_text.strip())
+                    _partA_text = re.sub(r'\s*```$', '', _partA_text.strip())
+                    try:
+                        _partA_json = _json.loads(_partA_text)
+                        for _key in ["file_manifest", "import_manifest", "pitfall_manifest", "data_contract_manifest", "cross_file_invariants"]:
+                            if _key in _partA_json:
+                                _rowan_plan[_key] = _partA_json[_key]
+                    except Exception as _parse_err:
+                        narrate("Rowan Hale", f"Warning: Failed to parse module manifests: {_parse_err}")
+                
+                # Parse per-view route manifests
+                for _idx, (_view_name, _) in enumerate(_route_tasks):
+                    _route_res = _parallel_results[_idx + 1]  # +1 because Part A is index 0
+                    if isinstance(_route_res, Exception):
+                        narrate("Rowan Hale", f"Warning: Route generation for '{_view_name}' failed: {_route_res}")
+                        continue
+                    _route_text = _route_res.get("text", "")
+                    _route_text = re.sub(r'^```(?:json)?\s*', '', _route_text.strip())
+                    _route_text = re.sub(r'\s*```$', '', _route_text.strip())
+                    try:
+                        _route_json = _json.loads(_route_text)
+                        _view_routes = _route_json.get("route_manifest", [])
+                        _rowan_plan["route_manifest"].extend(_view_routes)
+                        narrate("Rowan Hale", f"  {_view_name}: {len(_view_routes)} routes")
+                    except Exception as _parse_err:
+                        narrate("Rowan Hale", f"Warning: Failed to parse routes for '{_view_name}': {_parse_err}")
+                
                 _file_count = len(_rowan_plan.get('file_manifest', []))
                 _route_count = len(_rowan_plan.get('route_manifest', []))
                 _contract_count = len(_rowan_plan.get('data_contract_manifest', []))
                 _invariant_count = len(_rowan_plan.get('cross_file_invariants', []))
-                narrate("Rowan Hale", f"WiringPlan complete: {_file_count} files, {_route_count} routes, {_contract_count} data contracts, {_invariant_count} cross-file invariants. Handoff to Marcus Hale for design refinement and delegation.")
-                _rowan_wiring_plan = _rowan_text
+                narrate("Rowan Hale", f"WiringPlan complete (per-view split): {_file_count} files, {_route_count} routes across {len(_views_list)} views, {_contract_count} data contracts, {_invariant_count} cross-file invariants.")
+                _rowan_wiring_plan = _json.dumps(_rowan_plan, indent=2)
             except asyncio.TimeoutError:
-                narrate("Rowan Hale", "WiringPlan TIMEOUT after 120s — Marcus will proceed without wiring plan")
+                narrate("Rowan Hale", "WiringPlan TIMEOUT — Marcus will proceed without wiring plan")
             except Exception as e:
                 narrate("Rowan Hale", f"WiringPlan failed ({e}) — Marcus will proceed without wiring plan")
             
@@ -3070,7 +3239,7 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                             relevant_spec = match.group(0)[:8000]  # Limit to 8K chars
                     
                     patterns_prompt = (
-                        f"You are Marcus Hale planning the '{view_name}' view for module '{module_name}'.\n\n"
+                        f"You are Elliot Shea (Logic Specialist) planning the '{view_name}' view for module '{module_name}'.\n\n"
                         f"PAGE SPECIFICATION:\n{relevant_spec}\n\n"
                         f"TASK: Identify the CRITICAL implementation patterns that builders MUST follow to avoid validation failures.\n\n"
                         f"OUTPUT FORMAT (JSON):\n"
@@ -3100,7 +3269,7 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                     
                     try:
                         res = await asyncio.wait_for(
-                            call_llm_async(config.MODEL_QWEN_MAX, patterns_prompt, system_instruction=marcus_system_instruction, max_tokens=32768, persona_name="Marcus Hale", history=None, blocked_models=BUILD_BLOCKED_MODELS, disable_search=True),
+                            call_llm_async(config.MODEL_QWEN_MAX, patterns_prompt, system_instruction=marcus_system_instruction, max_tokens=32768, persona_name="Elliot Shea", history=None, blocked_models=BUILD_BLOCKED_MODELS, disable_search=True),
                             timeout=180.0
                         )
                         patterns_text = res.get("text", "")
@@ -3792,9 +3961,13 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                 # Complex code files (app.py, index.tsx) use BUILD_MODEL for full fidelity.
                 _file_model = CHEAP_MODEL if filename in _CHEAP_FILES else BUILD_MODEL
                 _file_blocked = BUILD_BLOCKED_MODELS
+                
+                # DELEGATION FIX: Use specialist's system instruction, not Marcus's
+                _specialist_instruction = _load_specialist_instruction(persona)
+                
                 try:
                     content_res = await asyncio.wait_for(
-                        call_llm_async(_file_model, file_prompt, system_instruction=marcus_system_instruction, max_tokens=max_tok, persona_name=persona, history=None, blocked_models=_file_blocked, disable_search=True),
+                        call_llm_async(_file_model, file_prompt, system_instruction=_specialist_instruction, max_tokens=max_tok, persona_name=persona, history=None, blocked_models=_file_blocked, disable_search=True),
                         timeout=180.0
                     )
                 except asyncio.TimeoutError:
@@ -4969,6 +5142,338 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                             merged_blob["index.tsx"] = _s2_tsx
                             _s2_repaired = True
                             narrate("Juniper Lin", "POST-STAGE 2 REPAIR: Fixed runtime errors (Navigation constructor shadow)")
+                    
+                    # Repair 8: LLM-based repair for validation rule violations (RULES_COMPLIANCE, DATA_ERROR)
+                    _s2_validation_issues = [iss for iss in _s2_issues 
+                                            if ("RULES_COMPLIANCE:" in iss or "DATA_ERROR:" in iss) 
+                                            and "MANDATE" in iss.upper()]
+                    if _s2_validation_issues and not _s2_repaired:
+                        narrate("Marcus Hale", f"POST-STAGE 2 REPAIR: {len(_s2_validation_issues)} validation rule violations detected — attempting surgical LLM-based repair")
+                        
+                        # Repair app.py if it has violations — SURGICAL APPROACH: extract broken routes only
+                        if any("app.py" in iss for iss in _s2_validation_issues):
+                            _s2_app = merged_blob.get("app.py", "")
+                            _app_issues = [iss for iss in _s2_validation_issues if "app.py" in iss]
+                            
+                            # Parse errors to identify which routes need fixing
+                            _broken_routes = set()
+                            for _iss in _app_issues:
+                                # Extract route names from error messages like "[app.py] /weather/current" or "route /radar"
+                                _route_matches = re.findall(r'\/[\w\/]+|route\s+([\/\w]+)', _iss, re.IGNORECASE)
+                                for _rm in _route_matches:
+                                    _clean_route = _rm.strip().rstrip('/')
+                                    if _clean_route.startswith('/'):
+                                        _broken_routes.add(_clean_route)
+                            
+                            if _broken_routes:
+                                narrate("Isaac Moreno", f"POST-STAGE 2 REPAIR: Extracting {len(_broken_routes)} broken routes for surgical repair: {', '.join(list(_broken_routes)[:5])}")
+                                
+                                # Extract only the broken routes from app.py
+                                _extracted_routes = {}
+                                _app_lines = _s2_app.split('\n')
+                                _i = 0
+                                while _i < len(_app_lines):
+                                    _line = _app_lines[_i]
+                                    # Look for @router decorator
+                                    _decorator_match = re.match(r'\s*@router\.(get|post|put|delete)\s*\(\s*["\']([^"\']+)["\']', _line)
+                                    if _decorator_match:
+                                        _route_path = _decorator_match.group(2)
+                                        if _route_path in _broken_routes:
+                                            # Extract the entire route function
+                                            _route_start = _i
+                                            _route_end = _i + 1
+                                            _indent_level = len(_line) - len(_line.lstrip())
+                                            while _route_end < len(_app_lines):
+                                                _next_line = _app_lines[_route_end]
+                                                # Stop at next decorator or same/less indentation (end of function)
+                                                if _next_line.strip() and not _next_line.strip().startswith('#'):
+                                                    _next_indent = len(_next_line) - len(_next_line.lstrip())
+                                                    if _next_indent <= _indent_level and _next_line.strip():
+                                                        break
+                                                _route_end += 1
+                                            _extracted_routes[_route_path] = '\n'.join(_app_lines[_route_start:_route_end])
+                                    _i += 1
+                                
+                                if _extracted_routes:
+                                    # Build surgical repair prompt with only broken routes
+                                    _routes_text = "\n\n---\n\n".join([f"ROUTE: {path}\n```python\n{code}\n```" for path, code in _extracted_routes.items()])
+                                    _validation_errors = "\n\n".join(_app_issues[:5])
+                                    
+                                    _repair_prompt = (
+                                        f"Fix the following validation rule violations in these specific route handlers.\n\n"
+                                        f"VALIDATION ERRORS TO FIX:\n{_validation_errors}\n\n"
+                                        f"BROKEN ROUTES:\n{_routes_text}\n\n"
+                                        f"INSTRUCTIONS:\n"
+                                        f"1. Read each error message carefully - it describes exactly what's wrong and how to fix it\n"
+                                        f"2. Fix ONLY the routes mentioned above\n"
+                                        f"3. Output ONLY the fixed route code, one per section\n"
+                                        f"4. Use this format for each fix:\n"
+                                        f"   ROUTE: /path\n"
+                                        f"   ```python\n"
+                                        f"   [fixed code]\n"
+                                        f"   ```\n"
+                                        f"5. Do NOT add explanations or comments\n"
+                                        f"6. Preserve all existing functionality not mentioned in errors\n"
+                                        f"7. Maintain proper indentation and imports\n"
+                                    )
+                                    
+                                    try:
+                                        _repair_res = await asyncio.wait_for(
+                                            call_llm_async(
+                                                BUILD_MODEL, _repair_prompt,
+                                                system_instruction="You are Isaac Moreno, Senior Backend Engineer. Fix validation rule violations in FastAPI route handlers. Output ONLY the fixed route code.",
+                                                max_tokens=16384, persona_name="Isaac Moreno",
+                                                history=None, blocked_models=BUILD_BLOCKED_MODELS,
+                                                disable_search=True
+                                            ),
+                                            timeout=120.0
+                                        )
+                                        _repaired_text = _repair_res.get("text", "").strip()
+                                        
+                                        # Log first 500 chars of LLM response for debugging
+                                        narrate("Isaac Moreno", f"POST-STAGE 2 REPAIR: LLM returned {len(_repaired_text)} chars. Preview: {_repaired_text[:500]}...")
+                                        
+                                        # Parse the response to extract fixed routes - flexible regex
+                                        _fixed_routes = {}
+                                        # Try multiple patterns to handle LLM format variations
+                                        _patterns = [
+                                            r'ROUTE:\s*([\/\w]+)\s*```python\s*(.*?)\s*```',
+                                            r'Route:\s*([\/\w]+)\s*```python\s*(.*?)\s*```',
+                                            r'([\/\w]+)\s*```python\s*(.*?)\s*```',
+                                            r'```python\s*#?\s*([\/\w]+)\s*(.*?)\s*```',
+                                        ]
+                                        
+                                        for _pattern in _patterns:
+                                            _route_sections = re.findall(_pattern, _repaired_text, re.DOTALL | re.IGNORECASE)
+                                            if _route_sections:
+                                                for _path, _code in _route_sections:
+                                                    _clean_path = _path.strip()
+                                                    if _clean_path.startswith('/'):
+                                                        _fixed_routes[_clean_path] = _code.strip()
+                                                if _fixed_routes:
+                                                    break
+                                        
+                                        if _fixed_routes:
+                                            # Validate each fixed route individually before splicing
+                                            _valid_fixes = {}
+                                            _invalid_fixes = []
+                                            
+                                            for _route_path, _fixed_code in _fixed_routes.items():
+                                                # Extract just the function body for validation
+                                                # The LLM should return the complete route including decorator
+                                                _test_code = _fixed_code.strip()
+                                                
+                                                # Try to parse this single route
+                                                try:
+                                                    _ast_check.parse(_test_code)
+                                                    _valid_fixes[_route_path] = _fixed_code
+                                                    narrate("Isaac Moreno", f"POST-STAGE 2 REPAIR: Route {_route_path} passed syntax validation")
+                                                except SyntaxError as _se:
+                                                    _invalid_fixes.append((_route_path, _se.lineno, _se.msg))
+                                                    narrate("Dr. Mira Kessler", f"POST-STAGE 2 REPAIR: Route {_route_path} failed syntax check at line {_se.lineno}: {_se.msg}")
+                                            
+                                            if _valid_fixes:
+                                                # Splice only the valid fixes back into app.py
+                                                _new_app_lines = _app_lines.copy()
+                                                _offset = 0
+                                                _routes_fixed = 0
+                                                
+                                                for _route_path, _fixed_code in _valid_fixes.items():
+                                                    # Find the route in the original file
+                                                    for _i, _line in enumerate(_new_app_lines):
+                                                        _decorator_match = re.match(r'\s*@router\.(get|post|put|delete)\s*\(\s*["\']' + re.escape(_route_path) + r'["\']', _line)
+                                                        if _decorator_match:
+                                                            # Find the end of this route
+                                                            _route_start = _i + _offset
+                                                            _indent_level = len(_line) - len(_line.lstrip())
+                                                            _route_end = _i + _offset + 1
+                                                            while _route_end < len(_new_app_lines):
+                                                                _next_line = _new_app_lines[_route_end]
+                                                                if _next_line.strip() and not _next_line.strip().startswith('#'):
+                                                                    _next_indent = len(_next_line) - len(_next_line.lstrip())
+                                                                    if _next_indent <= _indent_level and _next_line.strip():
+                                                                        break
+                                                                _route_end += 1
+                                                            
+                                                            # Replace the route with fixed code
+                                                            _fixed_lines = _fixed_code.split('\n')
+                                                            _new_app_lines[_route_start:_route_end] = _fixed_lines
+                                                            _offset += len(_fixed_lines) - (_route_end - _route_start)
+                                                            _routes_fixed += 1
+                                                            break
+                                                
+                                                if _routes_fixed > 0:
+                                                    _new_app = '\n'.join(_new_app_lines)
+                                                    # Validate the entire file after splicing
+                                                    try:
+                                                        _ast_check.parse(_new_app)
+                                                        merged_blob["app.py"] = _new_app
+                                                        _s2_repaired = True
+                                                        narrate("Isaac Moreno", f"POST-STAGE 2 REPAIR: Surgically fixed {_routes_fixed} route(s) in app.py ({len(_invalid_fixes)} route(s) rejected)")
+                                                    except SyntaxError as _se:
+                                                        narrate("Dr. Mira Kessler", f"POST-STAGE 2 REPAIR: Splicing introduced syntax error at line {_se.lineno} — attempting retry with error context")
+                                                    
+                                                    # RETRY: Send the error back to LLM with stronger instructions
+                                                    _retry_prompt = (
+                                                        f"The previous repair attempt introduced a syntax error. Fix it correctly this time.\n\n"
+                                                        f"SYNTAX ERROR: Line {_se.lineno}: {_se.msg}\n\n"
+                                                        f"ORIGINAL ROUTES:\n{_routes_text}\n\n"
+                                                        f"VALIDATION ERRORS TO FIX:\n{_validation_errors}\n\n"
+                                                        f"CRITICAL INSTRUCTIONS:\n"
+                                                        f"1. Fix the validation errors WITHOUT introducing syntax errors\n"
+                                                        f"2. Ensure proper Python syntax: colons after function definitions, proper indentation, no unclosed brackets\n"
+                                                        f"3. Output ONLY the fixed route code using the ROUTE: /path format\n"
+                                                        f"4. Double-check your output before returning it\n"
+                                                    )
+                                                    
+                                                    try:
+                                                        _retry_res = await asyncio.wait_for(
+                                                            call_llm_async(
+                                                                BUILD_MODEL, _retry_prompt,
+                                                                system_instruction="You are Isaac Moreno. Fix validation errors while maintaining valid Python syntax. Output ONLY the fixed route code.",
+                                                                max_tokens=16384, persona_name="Isaac Moreno",
+                                                                history=None, blocked_models=BUILD_BLOCKED_MODELS,
+                                                                disable_search=True
+                                                            ),
+                                                            timeout=120.0
+                                                        )
+                                                        _retry_text = _retry_res.get("text", "").strip()
+                                                        
+                                                        # Parse retry response
+                                                        _retry_routes = {}
+                                                        for _pattern in [r'ROUTE:\s*([\/\w]+)\s*```python\s*(.*?)\s*```', r'([\/\w]+)\s*```python\s*(.*?)\s*```']:
+                                                            _retry_sections = re.findall(_pattern, _retry_text, re.DOTALL | re.IGNORECASE)
+                                                            if _retry_sections:
+                                                                for _path, _code in _retry_sections:
+                                                                    _clean_path = _path.strip()
+                                                                    if _clean_path.startswith('/'):
+                                                                        _retry_routes[_clean_path] = _code.strip()
+                                                                if _retry_routes:
+                                                                    break
+                                                        
+                                                        if _retry_routes:
+                                                            # Splice retry fixes
+                                                            _retry_app_lines = _app_lines.copy()
+                                                            _retry_offset = 0
+                                                            _retry_fixed = 0
+                                                            
+                                                            for _route_path, _fixed_code in _retry_routes.items():
+                                                                for _i, _line in enumerate(_retry_app_lines):
+                                                                    _decorator_match = re.match(r'\s*@router\.(get|post|put|delete)\s*\(\s*["\']' + re.escape(_route_path) + r'["\']', _line)
+                                                                    if _decorator_match:
+                                                                        _route_start = _i + _retry_offset
+                                                                        _indent_level = len(_line) - len(_line.lstrip())
+                                                                        _route_end = _i + _retry_offset + 1
+                                                                        while _route_end < len(_retry_app_lines):
+                                                                            _next_line = _retry_app_lines[_route_end]
+                                                                            if _next_line.strip() and not _next_line.strip().startswith('#'):
+                                                                                _next_indent = len(_next_line) - len(_next_line.lstrip())
+                                                                                if _next_indent <= _indent_level and _next_line.strip():
+                                                                                    break
+                                                                            _route_end += 1
+                                                                        _fixed_lines = _fixed_code.split('\n')
+                                                                        _retry_app_lines[_route_start:_route_end] = _fixed_lines
+                                                                        _retry_offset += len(_fixed_lines) - (_route_end - _route_start)
+                                                                        _retry_fixed += 1
+                                                                        break
+                                                            
+                                                            if _retry_fixed > 0:
+                                                                _retry_app = '\n'.join(_retry_app_lines)
+                                                                try:
+                                                                    _ast_check.parse(_retry_app)
+                                                                    merged_blob["app.py"] = _retry_app
+                                                                    _s2_repaired = True
+                                                                    narrate("Isaac Moreno", f"POST-STAGE 2 REPAIR: Retry succeeded — fixed {_retry_fixed} route(s)")
+                                                                except SyntaxError as _retry_se:
+                                                                    narrate("Dr. Mira Kessler", f"POST-STAGE 2 REPAIR: Retry also introduced syntax error at line {_retry_se.lineno} — giving up on surgical repair")
+                                                        else:
+                                                            narrate("Dr. Mira Kessler", f"POST-STAGE 2 REPAIR: Retry did not return properly formatted fixes")
+                                                    except Exception as _retry_err:
+                                                        narrate("Dr. Mira Kessler", f"POST-STAGE 2 REPAIR: Retry failed — {_retry_err}")
+                                            else:
+                                                narrate("Dr. Mira Kessler", f"POST-STAGE 2 REPAIR: Could not locate routes in app.py for splicing")
+                                        else:
+                                            narrate("Dr. Mira Kessler", f"POST-STAGE 2 REPAIR: LLM did not return properly formatted route fixes — attempting fallback injection")
+                                            
+                                            # FALLBACK: Try to extract any Python code blocks from LLM response
+                                            _code_blocks = re.findall(r'```python\s*(.*?)\s*```', _repaired_text, re.DOTALL)
+                                            if _code_blocks:
+                                                narrate("Isaac Moreno", f"POST-STAGE 2 REPAIR: Found {len(_code_blocks)} code block(s) in LLM response — attempting to use first block")
+                                                _first_block = _code_blocks[0].strip()
+                                                try:
+                                                    _ast_check.parse(_first_block)
+                                                    # Try to inject at the end before register()
+                                                    _register_idx = None
+                                                    for _i, _line in enumerate(_app_lines):
+                                                        if 'def register()' in _line:
+                                                            _register_idx = _i
+                                                            break
+                                                    if _register_idx:
+                                                        _app_lines.insert(_register_idx, _first_block)
+                                                        _new_app = '\n'.join(_app_lines)
+                                                        _ast_check.parse(_new_app)
+                                                        merged_blob["app.py"] = _new_app
+                                                        _s2_repaired = True
+                                                        narrate("Isaac Moreno", f"POST-STAGE 2 REPAIR: Injected code block before register()")
+                                                    else:
+                                                        narrate("Dr. Mira Kessler", f"POST-STAGE 2 REPAIR: Could not locate register() function for injection")
+                                                except SyntaxError as _se:
+                                                    narrate("Dr. Mira Kessler", f"POST-STAGE 2 REPAIR: Injected code block has syntax error at line {_se.lineno}")
+                                    except Exception as _repair_err:
+                                        narrate("Dr. Mira Kessler", f"POST-STAGE 2 REPAIR: Surgical repair failed — {_repair_err}")
+                                else:
+                                    narrate("Dr. Mira Kessler", f"POST-STAGE 2 REPAIR: Could not extract broken routes from app.py")
+                            else:
+                                narrate("Dr. Mira Kessler", f"POST-STAGE 2 REPAIR: No specific routes identified in validation errors")
+                        
+                        # Repair index.tsx if it has violations — SURGICAL APPROACH: extract broken sections
+                        if any("index.tsx" in iss for iss in _s2_validation_issues):
+                            _s2_tsx = merged_blob.get("index.tsx", "")
+                            _tsx_issues = [iss for iss in _s2_validation_issues if "index.tsx" in iss]
+                            _validation_errors = "\n\n".join(_tsx_issues[:5])
+                            
+                            # For TSX, send the full file but with clear instructions to fix only specific issues
+                            # TSX files are typically smaller than app.py, so truncation is less critical
+                            _repair_prompt = (
+                                f"Fix the following validation rule violations in this React TypeScript component.\n\n"
+                                f"VALIDATION ERRORS TO FIX:\n{_validation_errors}\n\n"
+                                f"CURRENT CODE:\n```tsx\n{_s2_tsx[:20000]}\n```\n\n"
+                                f"INSTRUCTIONS:\n"
+                                f"1. Read each error message carefully - it describes exactly what's wrong and how to fix it\n"
+                                f"2. Apply ONLY the fixes described in the errors\n"
+                                f"3. Output the COMPLETE fixed TypeScript/React code\n"
+                                f"4. Do NOT add explanations, comments about the fix, or markdown\n"
+                                f"5. Preserve ALL existing functionality not mentioned in the errors\n"
+                                f"6. Ensure all imports are correct\n"
+                                f"7. Maintain proper TypeScript types and React patterns\n"
+                            )
+                            try:
+                                _repair_res = await asyncio.wait_for(
+                                    call_llm_async(
+                                        BUILD_MODEL, _repair_prompt,
+                                        system_instruction="You are Juniper Ryle, Senior Frontend Engineer. Fix validation rule violations in React TypeScript code. Output ONLY the complete fixed code.",
+                                        max_tokens=32768, persona_name="Juniper Ryle",
+                                        history=None, blocked_models=BUILD_BLOCKED_MODELS,
+                                        disable_search=True
+                                    ),
+                                    timeout=180.0
+                                )
+                                _repaired_code = _repair_res.get("text", "").strip()
+                                if _repaired_code:
+                                    # Strip markdown fences
+                                    _repaired_code = re.sub(r'^```[\w]*\r?\n?', '', _repaired_code)
+                                    _repaired_code = re.sub(r'\r?\n```$', '', _repaired_code).strip()
+                                    
+                                    # Basic validation (brace balance)
+                                    if _repaired_code.count('{') == _repaired_code.count('}') and \
+                                       _repaired_code.count('(') == _repaired_code.count(')'):
+                                        merged_blob["index.tsx"] = _repaired_code
+                                        _s2_repaired = True
+                                        narrate("Juniper Ryle", f"POST-STAGE 2 REPAIR: LLM fixed {len(_tsx_issues)} validation violations in index.tsx")
+                                    else:
+                                        narrate("Dr. Mira Kessler", f"POST-STAGE 2 REPAIR: LLM repair produced unbalanced braces — rejecting fix")
+                            except Exception as _repair_err:
+                                narrate("Dr. Mira Kessler", f"POST-STAGE 2 REPAIR: LLM repair failed — {_repair_err}")
                 
                     if _s2_repaired:
                         narrate("Dr. Mira Kessler", "POST-STAGE 2 CHECKPOINT: Repairs applied — proceeding to domain assembly")
@@ -7273,6 +7778,7 @@ FIXED LINES:"""
                         f"{_rc_str}\n\n"
                         f"{_get_impl_requirements_section(view_name)}"
                         f"{_get_blueprint_section(view_name)}"
+                        f"{_get_validation_rules_for_view(view_name, 'index.tsx')}"
                         f"DOMAIN COMPONENT TASK:\n"
                         f"Generate ONLY the complete React functional component for the '{view_name}' view.\n"
                         f"Component name MUST be: {comp_name}\n"
@@ -8135,6 +8641,264 @@ router = APIRouter()
                                     narrate("Isaac Moreno", f"POST-ROUTE MERGE REPAIR: Reduced httpx timeouts to 5s in {_prm_lat_changes} route(s) with cumulative latency risk in {_domain_file}")
                                 except SyntaxError as _se:
                                     narrate("Dr. Mira Kessler", f"POST-ROUTE MERGE REPAIR: Timeout reduction caused syntax error in {_domain_file} — reverting: {_se.msg}")
+                    
+                        # Repair 5: RULES_COMPLIANCE and DATA_ERROR violations (LLM-based repair)
+                        _prm_validation_issues = [iss for iss in _prm_issues 
+                                                if ("RULES_COMPLIANCE:" in iss or "DATA_ERROR:" in iss) 
+                                                and _domain_file in iss]
+                        if _prm_validation_issues:
+                            narrate("Marcus Hale", f"POST-ROUTE MERGE REPAIR: {len(_prm_validation_issues)} validation violations detected in {_domain_file} — attempting surgical LLM-based repair")
+                            
+                            # Parse errors to identify which routes need fixing
+                            _prm_broken_routes = set()
+                            for _iss in _prm_validation_issues:
+                                # Extract route names from error messages like "[domain_routes.py] /weather/current" or "route /radar"
+                                _route_matches = re.findall(r'\/[\w\/]+|route\s+([\/\w]+)', _iss, re.IGNORECASE)
+                                for _rm in _route_matches:
+                                    _clean_route = _rm.strip().rstrip('/')
+                                    if _clean_route.startswith('/'):
+                                        _prm_broken_routes.add(_clean_route)
+                            
+                            if _prm_broken_routes:
+                                narrate("Isaac Moreno", f"POST-ROUTE MERGE REPAIR: Extracting {len(_prm_broken_routes)} broken routes for surgical repair: {', '.join(list(_prm_broken_routes)[:5])}")
+                                
+                                # Extract only the broken routes from domain file
+                                _prm_extracted_routes = {}
+                                _prm_domain_lines = _domain_code.split('\n')
+                                _prm_i = 0
+                                while _prm_i < len(_prm_domain_lines):
+                                    _prm_line = _prm_domain_lines[_prm_i]
+                                    # Look for @router decorator
+                                    _prm_decorator_match = re.match(r'\s*@router\.(get|post|put|delete)\s*\(\s*["\']([^"\']+)["\']', _prm_line)
+                                    if _prm_decorator_match:
+                                        _prm_route_path = _prm_decorator_match.group(2)
+                                        if _prm_route_path in _prm_broken_routes:
+                                            # Extract the entire route function
+                                            _prm_route_start = _prm_i
+                                            _prm_route_end = _prm_i + 1
+                                            _prm_indent_level = len(_prm_line) - len(_prm_line.lstrip())
+                                            while _prm_route_end < len(_prm_domain_lines):
+                                                _prm_next_line = _prm_domain_lines[_prm_route_end]
+                                                # Stop at next decorator or same/less indentation (end of function)
+                                                if _prm_next_line.strip() and not _prm_next_line.strip().startswith('#'):
+                                                    _prm_next_indent = len(_prm_next_line) - len(_prm_next_line.lstrip())
+                                                    if _prm_next_indent <= _prm_indent_level and _prm_next_line.strip():
+                                                        break
+                                                _prm_route_end += 1
+                                            _prm_extracted_routes[_prm_route_path] = '\n'.join(_prm_domain_lines[_prm_route_start:_prm_route_end])
+                                    _prm_i += 1
+                                
+                                if _prm_extracted_routes:
+                                    # Build surgical repair prompt with only broken routes
+                                    _prm_routes_text = "\n\n---\n\n".join([f"ROUTE: {path}\n```python\n{code}\n```" for path, code in _prm_extracted_routes.items()])
+                                    _prm_validation_errors = "\n\n".join(_prm_validation_issues[:5])
+                                    
+                                    _prm_repair_prompt = (
+                                        f"Fix the following validation rule violations in these specific route handlers.\n\n"
+                                        f"VALIDATION ERRORS TO FIX:\n{_prm_validation_errors}\n\n"
+                                        f"BROKEN ROUTES:\n{_prm_routes_text}\n\n"
+                                        f"INSTRUCTIONS:\n"
+                                        f"1. Read each error message carefully - it describes exactly what's wrong and how to fix it\n"
+                                        f"2. Fix ONLY the routes mentioned above\n"
+                                        f"3. Output ONLY the fixed route code, one per section\n"
+                                        f"4. Use this format for each fix:\n"
+                                        f"   ROUTE: /path\n"
+                                        f"   ```python\n"
+                                        f"   [fixed code]\n"
+                                        f"   ```\n"
+                                        f"5. Do NOT add explanations or comments\n"
+                                        f"6. Preserve all existing functionality not mentioned in errors\n"
+                                        f"7. Maintain proper indentation and imports\n"
+                                    )
+                                    
+                                    try:
+                                        _prm_repair_res = await asyncio.wait_for(
+                                            call_llm_async(
+                                                BUILD_MODEL, _prm_repair_prompt,
+                                                system_instruction="You are Isaac Moreno, Senior Backend Engineer. Fix validation rule violations in FastAPI route handlers. Output ONLY the fixed route code.",
+                                                max_tokens=16384, persona_name="Isaac Moreno",
+                                                history=None, blocked_models=BUILD_BLOCKED_MODELS,
+                                                disable_search=True
+                                            ),
+                                            timeout=120.0
+                                        )
+                                        _prm_repaired_text = _prm_repair_res.get("text", "").strip()
+                                        
+                                        # Log first 500 chars of LLM response for debugging
+                                        narrate("Isaac Moreno", f"POST-ROUTE MERGE REPAIR: LLM returned {len(_prm_repaired_text)} chars. Preview: {_prm_repaired_text[:500]}...")
+                                        
+                                        # Parse the response to extract fixed routes - flexible regex
+                                        _prm_fixed_routes = {}
+                                        _prm_patterns = [
+                                            r'ROUTE:\s*([\/\w]+)\s*```python\s*(.*?)\s*```',
+                                            r'Route:\s*([\/\w]+)\s*```python\s*(.*?)\s*```',
+                                            r'([\/\w]+)\s*```python\s*(.*?)\s*```',
+                                            r'```python\s*#?\s*([\/\w]+)\s*(.*?)\s*```',
+                                        ]
+                                        
+                                        for _prm_pattern in _prm_patterns:
+                                            _prm_route_sections = re.findall(_prm_pattern, _prm_repaired_text, re.DOTALL | re.IGNORECASE)
+                                            if _prm_route_sections:
+                                                for _prm_path, _prm_code in _prm_route_sections:
+                                                    _prm_clean_path = _prm_path.strip()
+                                                    if _prm_clean_path.startswith('/'):
+                                                        _prm_fixed_routes[_prm_clean_path] = _prm_code.strip()
+                                                if _prm_fixed_routes:
+                                                    break
+                                        
+                                        if _prm_fixed_routes:
+                                            # Splice fixed routes back into domain file
+                                            _prm_new_domain_lines = _prm_domain_lines.copy()
+                                            _prm_offset = 0
+                                            _prm_routes_fixed = 0
+                                            
+                                            for _prm_route_path, _prm_fixed_code in _prm_fixed_routes.items():
+                                                # Find the route in the original file
+                                                for _prm_i, _prm_line in enumerate(_prm_new_domain_lines):
+                                                    _prm_decorator_match = re.match(r'\s*@router\.(get|post|put|delete)\s*\(\s*["\']' + re.escape(_prm_route_path) + r'["\']', _prm_line)
+                                                    if _prm_decorator_match:
+                                                        # Find the end of this route
+                                                        _prm_route_start = _prm_i + _prm_offset
+                                                        _prm_indent_level = len(_prm_line) - len(_prm_line.lstrip())
+                                                        _prm_route_end = _prm_i + _prm_offset + 1
+                                                        while _prm_route_end < len(_prm_new_domain_lines):
+                                                            _prm_next_line = _prm_new_domain_lines[_prm_route_end]
+                                                            if _prm_next_line.strip() and not _prm_next_line.strip().startswith('#'):
+                                                                _prm_next_indent = len(_prm_next_line) - len(_prm_next_line.lstrip())
+                                                                if _prm_next_indent <= _prm_indent_level and _prm_next_line.strip():
+                                                                    break
+                                                            _prm_route_end += 1
+                                                        
+                                                        # Replace the route with fixed code
+                                                        _prm_fixed_lines = _prm_fixed_code.split('\n')
+                                                        _prm_new_domain_lines[_prm_route_start:_prm_route_end] = _prm_fixed_lines
+                                                        _prm_offset += len(_prm_fixed_lines) - (_prm_route_end - _prm_route_start)
+                                                        _prm_routes_fixed += 1
+                                                        break
+                                            
+                                            if _prm_routes_fixed > 0:
+                                                _prm_new_domain = '\n'.join(_prm_new_domain_lines)
+                                                # Validate syntax
+                                                try:
+                                                    _ast_check.parse(_prm_new_domain)
+                                                    _domain_code = _prm_new_domain
+                                                    _domain_repaired = True
+                                                    narrate("Isaac Moreno", f"POST-ROUTE MERGE REPAIR: Surgically fixed {_prm_routes_fixed} route(s) in {_domain_file}")
+                                                except SyntaxError as _prm_se:
+                                                    narrate("Dr. Mira Kessler", f"POST-ROUTE MERGE REPAIR: Surgical repair introduced syntax error at line {_prm_se.lineno} — attempting retry")
+                                                    
+                                                    # RETRY: Send the error back to LLM with stronger instructions
+                                                    _prm_retry_prompt = (
+                                                        f"The previous repair attempt introduced a syntax error. Fix it correctly this time.\n\n"
+                                                        f"SYNTAX ERROR: Line {_prm_se.lineno}: {_prm_se.msg}\n\n"
+                                                        f"ORIGINAL ROUTES:\n{_prm_routes_text}\n\n"
+                                                        f"VALIDATION ERRORS TO FIX:\n{_prm_validation_errors}\n\n"
+                                                        f"CRITICAL INSTRUCTIONS:\n"
+                                                        f"1. Fix the validation errors WITHOUT introducing syntax errors\n"
+                                                        f"2. Ensure proper Python syntax: colons after function definitions, proper indentation, no unclosed brackets\n"
+                                                        f"3. Output ONLY the fixed route code using the ROUTE: /path format\n"
+                                                        f"4. Double-check your output before returning it\n"
+                                                    )
+                                                    
+                                                    try:
+                                                        _prm_retry_res = await asyncio.wait_for(
+                                                            call_llm_async(
+                                                                BUILD_MODEL, _prm_retry_prompt,
+                                                                system_instruction="You are Isaac Moreno. Fix validation errors while maintaining valid Python syntax. Output ONLY the fixed route code.",
+                                                                max_tokens=16384, persona_name="Isaac Moreno",
+                                                                history=None, blocked_models=BUILD_BLOCKED_MODELS,
+                                                                disable_search=True
+                                                            ),
+                                                            timeout=120.0
+                                                        )
+                                                        _prm_retry_text = _prm_retry_res.get("text", "").strip()
+                                                        
+                                                        # Parse retry response
+                                                        _prm_retry_routes = {}
+                                                        for _prm_pattern in [r'ROUTE:\s*([\/\w]+)\s*```python\s*(.*?)\s*```', r'([\/\w]+)\s*```python\s*(.*?)\s*```']:
+                                                            _prm_retry_sections = re.findall(_prm_pattern, _prm_retry_text, re.DOTALL | re.IGNORECASE)
+                                                            if _prm_retry_sections:
+                                                                for _prm_path, _prm_code in _prm_retry_sections:
+                                                                    _prm_clean_path = _prm_path.strip()
+                                                                    if _prm_clean_path.startswith('/'):
+                                                                        _prm_retry_routes[_prm_clean_path] = _prm_code.strip()
+                                                                if _prm_retry_routes:
+                                                                    break
+                                                        
+                                                        if _prm_retry_routes:
+                                                            # Splice retry fixes
+                                                            _prm_retry_domain_lines = _prm_domain_lines.copy()
+                                                            _prm_retry_offset = 0
+                                                            _prm_retry_fixed = 0
+                                                            
+                                                            for _prm_route_path, _prm_fixed_code in _prm_retry_routes.items():
+                                                                for _prm_i, _prm_line in enumerate(_prm_retry_domain_lines):
+                                                                    _prm_decorator_match = re.match(r'\s*@router\.(get|post|put|delete)\s*\(\s*["\']' + re.escape(_prm_route_path) + r'["\']', _prm_line)
+                                                                    if _prm_decorator_match:
+                                                                        _prm_route_start = _prm_i + _prm_retry_offset
+                                                                        _prm_indent_level = len(_prm_line) - len(_prm_line.lstrip())
+                                                                        _prm_route_end = _prm_i + _prm_retry_offset + 1
+                                                                        while _prm_route_end < len(_prm_retry_domain_lines):
+                                                                            _prm_next_line = _prm_retry_domain_lines[_prm_route_end]
+                                                                            if _prm_next_line.strip() and not _prm_next_line.strip().startswith('#'):
+                                                                                _prm_next_indent = len(_prm_next_line) - len(_prm_next_line.lstrip())
+                                                                                if _prm_next_indent <= _prm_indent_level and _prm_next_line.strip():
+                                                                                    break
+                                                                            _prm_route_end += 1
+                                                                        _prm_fixed_lines = _prm_fixed_code.split('\n')
+                                                                        _prm_retry_domain_lines[_prm_route_start:_prm_route_end] = _prm_fixed_lines
+                                                                        _prm_retry_offset += len(_prm_fixed_lines) - (_prm_route_end - _prm_route_start)
+                                                                        _prm_retry_fixed += 1
+                                                                        break
+                                                            
+                                                            if _prm_retry_fixed > 0:
+                                                                _prm_retry_domain = '\n'.join(_prm_retry_domain_lines)
+                                                                try:
+                                                                    _ast_check.parse(_prm_retry_domain)
+                                                                    _domain_code = _prm_retry_domain
+                                                                    _domain_repaired = True
+                                                                    narrate("Isaac Moreno", f"POST-ROUTE MERGE REPAIR: Retry succeeded — fixed {_prm_retry_fixed} route(s) in {_domain_file}")
+                                                                except SyntaxError as _prm_retry_se:
+                                                                    narrate("Dr. Mira Kessler", f"POST-ROUTE MERGE REPAIR: Retry also introduced syntax error at line {_prm_retry_se.lineno} — giving up on surgical repair")
+                                                        else:
+                                                            narrate("Dr. Mira Kessler", f"POST-ROUTE MERGE REPAIR: Retry did not return properly formatted fixes")
+                                                    except Exception as _prm_retry_err:
+                                                        narrate("Dr. Mira Kessler", f"POST-ROUTE MERGE REPAIR: Retry failed — {_prm_retry_err}")
+                                            else:
+                                                narrate("Dr. Mira Kessler", f"POST-ROUTE MERGE REPAIR: Could not locate routes in {_domain_file} for splicing")
+                                        else:
+                                            narrate("Dr. Mira Kessler", f"POST-ROUTE MERGE REPAIR: LLM did not return properly formatted route fixes — attempting fallback injection")
+                                            
+                                            # FALLBACK: Try to extract any Python code blocks from LLM response
+                                            _prm_code_blocks = re.findall(r'```python\s*(.*?)\s*```', _prm_repaired_text, re.DOTALL)
+                                            if _prm_code_blocks:
+                                                narrate("Isaac Moreno", f"POST-ROUTE MERGE REPAIR: Found {len(_prm_code_blocks)} code block(s) in LLM response — attempting to use first block")
+                                                _prm_first_block = _prm_code_blocks[0].strip()
+                                                try:
+                                                    _ast_check.parse(_prm_first_block)
+                                                    # Try to inject at the end before register()
+                                                    _prm_register_idx = None
+                                                    for _prm_i, _prm_line in enumerate(_prm_domain_lines):
+                                                        if 'def register()' in _prm_line:
+                                                            _prm_register_idx = _prm_i
+                                                            break
+                                                    if _prm_register_idx:
+                                                        _prm_domain_lines.insert(_prm_register_idx, _prm_first_block)
+                                                        _prm_new_domain = '\n'.join(_prm_domain_lines)
+                                                        _ast_check.parse(_prm_new_domain)
+                                                        _domain_code = _prm_new_domain
+                                                        _domain_repaired = True
+                                                        narrate("Isaac Moreno", f"POST-ROUTE MERGE REPAIR: Injected code block before register() in {_domain_file}")
+                                                    else:
+                                                        narrate("Dr. Mira Kessler", f"POST-ROUTE MERGE REPAIR: Could not locate register() function for injection")
+                                                except SyntaxError as _prm_se:
+                                                    narrate("Dr. Mira Kessler", f"POST-ROUTE MERGE REPAIR: Injected code block has syntax error at line {_prm_se.lineno}")
+                                    except Exception as _prm_repair_err:
+                                        narrate("Dr. Mira Kessler", f"POST-ROUTE MERGE REPAIR: Surgical repair failed — {_prm_repair_err}")
+                                else:
+                                    narrate("Dr. Mira Kessler", f"POST-ROUTE MERGE REPAIR: Could not extract broken routes from {_domain_file}")
+                            else:
+                                narrate("Dr. Mira Kessler", f"POST-ROUTE MERGE REPAIR: No specific routes identified in validation errors")
                     
                         # Update the domain file if repairs were applied
                         if _domain_repaired:

@@ -17,8 +17,14 @@ def RUN_EXPANSION_TASK(task_text: str, project_map: ProjectMap = None, module_na
     # 1. Determine target directory
     target_base = root_dir / "backend" / "modules"
 
-    # H-48: Fixed frontend targeting - check for frontend-related keywords
-    if "frontend" in task_text.lower() or "ui" in task_text.lower() or "component" in task_text.lower():
+    # H-48: Fixed frontend targeting - use word boundaries to avoid false matches
+    # "ui" alone matches "build", "guide", etc. - require standalone word
+    import re as _re
+    _lower_task = task_text.lower()
+    _is_frontend = ("frontend" in _lower_task or 
+                    _re.search(r'\bui\b', _lower_task) or 
+                    "component" in _lower_task)
+    if _is_frontend:
         target_base = root_dir / "frontend" / "src"
     
     # 2. Extract proposed module name
@@ -120,6 +126,25 @@ def RUN_EXPANSION_TASK(task_text: str, project_map: ProjectMap = None, module_na
                         "language": "python",
                         "status": "active"
                     }, indent=2),
+                    encoding='utf-8'
+                )
+            
+            # Create index.html (C15: was missing, causing 404)
+            index_html = target_path / "index.html"
+            if not index_html.exists():
+                index_html.write_text(
+                    f"<!DOCTYPE html>\n"
+                    f"<html lang=\"en\">\n"
+                    f"<head>\n"
+                    f"    <meta charset=\"UTF-8\">\n"
+                    f"    <meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\n"
+                    f"    <title>{new_mod_name.replace('_', ' ').title()}</title>\n"
+                    f"</head>\n"
+                    f"<body>\n"
+                    f"    <div id=\"root\"></div>\n"
+                    f"    <script type=\"module\" src=\"/src/index.tsx\"></script>\n"
+                    f"</body>\n"
+                    f"</html>\n",
                     encoding='utf-8'
                 )
             

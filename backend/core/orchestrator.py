@@ -371,56 +371,11 @@ class UnifiedOrchestrator:
         # "conversational" and "system" are always non-technical regardless of what else is detected
         is_technical = category in technical_categories
 
-        # 4. ROWAN HALE PLANNING PHASE (for builds and repairs)
-        # System Architect maps wiring BEFORE Marcus designs and builders build
-        rowan_wiring_plan = ""
-        if is_technical and category in ("build", "complex_build", "web_build", "expansion", "patch", "repair"):
-            try:
-                narrate("Rowan Hale", f"Initiating system architecture planning for '{category}' task...")
-                rowan_persona = self.delegation.loader.get_persona("rowan_hale")
-                if rowan_persona:
-                    rowan_details = rowan_persona.to_dict() if hasattr(rowan_persona, "to_dict") else vars(rowan_persona)
-                    rowan_sys_instr = self._build_system_instruction(rowan_details, category, is_technical, user_name=user_name)
-                    
-                    # Rowan produces a WiringPlan (not code)
-                    planning_prompt = f"Analyze the following {category} request and produce a complete WiringPlan:\n\n{text}\n\n"
-                    planning_prompt += "Output format:\n"
-                    planning_prompt += "## WiringPlan\n"
-                    planning_prompt += "### File Manifest\n- List every file to create/modify\n"
-                    planning_prompt += "### Route Manifest\n- List every backend endpoint with method, path, request params, response shape, data sources\n"
-                    planning_prompt += "### Import Manifest\n- List every lucide-react icon used with alias rules (Navigation -> NavigationIcon, Map -> MapIcon, etc.) — applies to index.tsx AND all component files\n"
-                    planning_prompt += "### Data Contract Manifest\n- List every field the frontend reads from backend responses, with source API\n"
-                    planning_prompt += "### Cross-File Invariant Manifest\n- List every invariant spanning multiple files\n"
-                    planning_prompt += "### Pitfall Manifest\n- List every known recurring failure mode to guard against\n\n"
-                    planning_prompt += "Be exhaustive. This plan will be handed to Marcus Hale for design refinement and delegation to builders."
-                    
-                    # Call LLM as Rowan to generate the plan
-                    from llm_router import call_llm_async
-                    rowan_result = await call_llm_async(
-                        model_name=self.config.MODEL_QWEN_MAX,
-                        prompt=planning_prompt,
-                        system_instruction=rowan_sys_instr,
-                        max_tokens=16384
-                    )
-                    rowan_wiring_plan = rowan_result.get("text", "")
-                    narrate("Rowan Hale", f"WiringPlan complete ({len(rowan_wiring_plan)} chars). Handoff to Marcus Hale for design refinement and delegation.")
-            except Exception as e:
-                logger.warning(f"Rowan Hale planning phase failed: {e}")
-                narrate("Eliza", f"Rowan Hale planning skipped due to error. Proceeding with Marcus Hale directly.")
+        # Rowan Hale planning is handled inside llm_router.py build pipeline (split into parallel calls).
+        # No duplicate planning here — saves LLM cost and avoids confusing the system with two plans.
 
-        # Prepare System Instruction (now includes Rowan's WiringPlan if available)
         narrate("Marcus Hale", f"Building high-fidelity instruction set for {assigned_to}...")
         sys_instr = self._build_system_instruction(persona, category, is_technical, user_name=user_name)
-        
-        # Inject Rowan's WiringPlan into Marcus's instructions
-        if rowan_wiring_plan:
-            sys_instr += f"\n\n### ROWAN HALE'S WIRING PLAN (System Architect) ###\n{rowan_wiring_plan}\n### END WIRING PLAN ###\n"
-            sys_instr += "\nYou (Marcus Hale) are the Senior Developer & Team Manager. Rowan Hale (System Architect) has mapped the wiring. Your job:\n"
-            sys_instr += "1. Review and refine Rowan's WiringPlan — suggest improvements, catch edge cases\n"
-            sys_instr += "2. Break down the refined plan into actionable builder tasks\n"
-            sys_instr += "3. Delegate to builders (Isaac, Juniper, Elliot, Naomi) with their specific files and sections\n"
-            sys_instr += "4. Oversee progress and validate builder output against the plan\n"
-            sys_instr += "5. Do final validation before Mira Kessler's technical gate\n"
 
         if daemon:
             import uuid
