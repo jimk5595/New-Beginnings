@@ -371,11 +371,23 @@ class UnifiedOrchestrator:
         # "conversational" and "system" are always non-technical regardless of what else is detected
         is_technical = category in technical_categories
 
-        # Rowan Hale planning is handled inside llm_router.py build pipeline (split into parallel calls).
+        # ROWAN HALE PLANNING PASS: For repair/patch tasks, Rowan must plan FIRST before Alex executes.
+        # Rowan traces root cause, maps file impacts, and writes a RepairPlan that Alex follows.
+        _rowan_repair_plan = ""
+        if category in ("repair", "patch"):
+            _rowan_repair_plan = await self._rowan_repair_planning(text, category, user_name=user_name)
+            if _rowan_repair_plan:
+                narrate("Rowan Hale", f"RepairPlan complete. Handoff to {assigned_to} for execution.")
+
+        # For builds, Rowan planning is handled inside llm_router.py build pipeline (split into parallel calls).
         # No duplicate planning here — saves LLM cost and avoids confusing the system with two plans.
 
         narrate("Marcus Hale", f"Building high-fidelity instruction set for {assigned_to}...")
         sys_instr = self._build_system_instruction(persona, category, is_technical, user_name=user_name)
+
+        # Inject Rowan's repair plan into the prompt if we have one
+        if _rowan_repair_plan:
+            text = f"{text}\n\n### ROWAN HALE REPAIR PLAN ###\n{_rowan_repair_plan}\n### END REPAIR PLAN ###"
 
         if daemon:
             import uuid
@@ -868,6 +880,78 @@ class UnifiedOrchestrator:
             label = "Daemon" if info.get("status") == "RUNNING_DAEMON" else "Build"
             lines.append(f"• [{label}] {info.get('assigned_to', 'Unknown')} — {info.get('category', '?')} (id: {tid[:8]})")
         return "Currently running:\n" + "\n".join(lines)
+
+    async def _rowan_repair_planning(self, task: str, category: str, user_name: str = "default") -> str:
+        """
+        Rowan Hale planning pass for repair/patch tasks.
+        Traces root cause, maps file impacts, and produces a RepairPlan.
+        Returns the plan text to be injected into the executor's prompt.
+        """
+        from core.llm_client import call_llm_async
+
+        # Extract module name from task text
+        module_name = self._extract_module_name(task)
+        if not module_name:
+            module_name = "unknown module"
+
+        narrate("Rowan Hale", f"Initiating repair planning for '{module_name}'...")
+
+        # Build Rowan's system instruction
+        rowan_system = (
+            "You are Rowan Hale, System Architect. You produce RepairPlans, not code.\n"
+            "Your job: trace the root cause, map file impacts, and write a repair plan.\n"
+            "NEVER write code. NEVER modify files. Output ONLY the RepairPlan.\n\n"
+            "REPAIR PLAN STRUCTURE:\n"
+            "1. Root cause: what specifically failed and why (with file paths and line numbers if possible)\n"
+            "2. File impact list: every file that must change, with the specific invariant to restore\n"
+            "3. Deterministic repair match: which existing deterministic_repairs.json entry applies, or whether a new one must be added\n"
+            "4. Validation checklist: what Mira Kessler must verify after repair\n"
+            "5. Cross-file invariants: any invariants that span multiple files\n\n"
+            "Output format:\n"
+            "### REPAIR PLAN ###\n"
+            "ROOT CAUSE: ...\n"
+            "FILE IMPACTS:\n"
+            "- file1: what to fix\n"
+            "- file2: what to fix\n"
+            "DETERMINISTIC MATCH: ...\n"
+            "VALIDATION CHECKLIST:\n"
+            "- check1\n"
+            "- check2\n"
+            "CROSS-FILE INVARIANTS: ...\n"
+            "### END REPAIR PLAN ###"
+        )
+
+        # Build Rowan's prompt
+        rowan_prompt = (
+            f"REPAIR TASK for module '{module_name}':\n\n"
+            f"{task}\n\n"
+            f"Analyze this repair request and produce a RepairPlan following the structure above.\n"
+            f"Focus on root cause analysis and file impacts. Do NOT write code."
+        )
+
+        try:
+            # Call Rowan Hale using the planning model (Qwen Max for architecture/planning)
+            result = await call_llm_async(
+                model_name=self.config.MODEL_QWEN_MAX,
+                prompt=rowan_prompt,
+                system_instruction=rowan_system,
+                persona_name="Rowan Hale",
+                history=None,
+                max_tokens=4096,
+                disable_search=True
+            )
+
+            repair_plan = result.get("text", "").strip()
+            if repair_plan:
+                narrate("Rowan Hale", f"RepairPlan generated for '{module_name}' ({len(repair_plan)} chars)")
+                return repair_plan
+            else:
+                narrate("Rowan Hale", f"Warning: Empty RepairPlan for '{module_name}' — proceeding without plan")
+                return ""
+        except Exception as e:
+            narrate("Rowan Hale", f"Repair planning failed: {e} — proceeding without plan")
+            logger.error(f"Rowan repair planning failed: {e}")
+            return ""
 
     async def _handle_surgical_repair(self, task: str, attachments: List[str] = None) -> Dict[str, Any]:
         """
