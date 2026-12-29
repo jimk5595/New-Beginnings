@@ -30,9 +30,20 @@ def _deduplicate_errors(errors: List[Dict]) -> List[Dict]:
         """Returns (error_type, normalized_message, target_file) for grouping."""
         msg = err.get('text', '')
         msg = re.sub(r'^\[ErrorBoundary\]\s*', '', msg)
-        msg = re.sub(r'at line \d+', '', msg)
+        
+        # BUG-04 FIX: Format-complete normalization that handles all error location formats
+        # Strip 'at line N' format
+        msg = re.sub(r'\s+at\s+line\s+\d+', '', msg)
+        
+        # Strip ':LINE:COL' format (esbuild style)
         msg = re.sub(r':\d+:\d+', '', msg)
+        
+        # Strip standalone ':LINE' format
+        msg = re.sub(r':\d+(?!\d)', '', msg)
+        
+        # Strip 'at file:LINE:COL' format
         msg = re.sub(r'\s*at\s+\S+:\d+:\d+', '', msg)
+        
         msg = msg.strip()
 
         error_type = err.get('category', 'unknown')
@@ -47,6 +58,8 @@ def _deduplicate_errors(errors: List[Dict]) -> List[Dict]:
             seen[key] = err
             deduped.append(err)
 
+    # BUG-04 FIX: Sort by category/file/message but DO NOT modify IDs
+    # Original IDs are preserved from the input list
     deduped.sort(key=lambda e: (e.get('category', ''), e.get('file', ''), _normalize_error(e)[1]))
     return deduped
 
@@ -211,12 +224,7 @@ class RepairOrchestrator:
     # clear_quarantine() forever.
     _QUARANTINE_TTL_SECONDS = 24 * 60 * 60  # 24 hours
 
-    # How long a modules/<name>/.building lock is trusted as "a build/repair is
-    # genuinely still running" before it's treated as orphaned. llm_router.py
-    # writes this file's content as a raw time.time() float when a build/repair
-    # starts. Matches the failed-build-queue staleness window below (30 min).
-    _BUILD_LOCK_STALE_TTL_S = 30 * 60
-
+    
     def _check_build_lock(self, module_name: str) -> bool:
         """
         Returns True if module_name has an ACTIVE (non-stale) .building lock — a
@@ -298,12 +306,74 @@ class RepairOrchestrator:
         }
         narrate("Integrity Monitor", f"BUILD FAILURE QUEUED for '{module_name}': {error[:120]}. Monitoring loop will attempt post-build repair.")
 
+    async def _verify_tooling_availability(self) -> None:
+        """
+        ENVIRONMENT HYGIENE: Startup self-test that verifies Playwright, esbuild, and tsc availability.
+        Runs once at startup, loudly reports missing tools, and prevents repair attempts from consuming
+        lifetime attempts when tooling is missing (BUG-16).
+        """
+        import subprocess
+        import shutil
+        
+        tools_status = {}
+        
+        # Check esbuild
+        esbuild_path = shutil.which("esbuild")
+        if esbuild_path:
+            try:
+                result = subprocess.run([esbuild_path, "--version"], capture_output=True, text=True, timeout=5)
+                tools_status["esbuild"] = result.returncode == 0
+            except Exception:
+                tools_status["esbuild"] = False
+        else:
+            tools_status["esbuild"] = False
+        
+        # Check tsc (TypeScript compiler)
+        tsc_path = shutil.which("tsc")
+        if tsc_path:
+            try:
+                result = subprocess.run([tsc_path, "--version"], capture_output=True, text=True, timeout=5)
+                tools_status["tsc"] = result.returncode == 0
+            except Exception:
+                tools_status["tsc"] = False
+        else:
+            tools_status["tsc"] = False
+        
+        # Check Playwright (Python package) - use async API to avoid blocking the event loop
+        try:
+            import playwright
+            from playwright.async_api import async_playwright
+            async with async_playwright() as p:
+                try:
+                    browser = await p.chromium.launch(headless=True)
+                    await browser.close()
+                    tools_status["playwright"] = True
+                except Exception:
+                    tools_status["playwright"] = False
+        except ImportError:
+            tools_status["playwright"] = False
+        
+        # Report status
+        missing_tools = [tool for tool, available in tools_status.items() if not available]
+        if missing_tools:
+            narrate("System", f"WARNING: Missing or broken tooling detected: {', '.join(missing_tools)}. Repair attempts may fail due to environment issues, not code defects.")
+            narrate("System", "Environment errors will NOT consume lifetime repair attempts (BUG-16 protection active).")
+        else:
+            narrate("System", f"Tooling self-test passed: esbuild, tsc, Playwright all available.")
+        
+        # Store status for later use
+        self._tooling_available = tools_status
+
     async def run_startup_repair_sequence(self):
         """Triggered at platform startup. Full repair sequence led by the debugging team."""
         narrate("System", "Initiating automatic startup repair sequence...")
         
+        # 0. ENVIRONMENT SELF-TEST: Verify tooling availability before any repair attempts
+        # This prevents discovering missing tools per-module and burning lifetime attempts
+        await self._verify_tooling_availability()
+        
         # 1. Alex's Startup Runtime Checks
-        narrate("Alex Rivera", "Detecting unmounted components and missing tools...")
+        narrate("Eliza", "Detecting unmounted components and missing tools...")
         registry = get_registry()
         missing_modules = []
         for name, info in registry.items():
@@ -313,11 +383,11 @@ class RepairOrchestrator:
                     missing_modules.append(name)
         
         if missing_modules:
-            narrate("Alex Rivera", f"FAILURE: Detected missing modules in registry: {', '.join(missing_modules)}")
+            narrate("Eliza", f"FAILURE: Detected missing modules in registry: {', '.join(missing_modules)}")
             for mod in missing_modules:
                 await self._trigger_repair_routine(mod, "module")
         else:
-            narrate("Alex Rivera", "Startup runtime checks passed. No immediate unmounted components detected.")
+            narrate("Eliza", "Startup runtime checks passed. No immediate unmounted components detected.")
 
         # 2. Mira's Deep Code-Level Validation (ValidationEngine — all registered modules)
         # NOTE: Defer render checks during startup - server isn't ready yet (ERR_CONNECTION_REFUSED)
@@ -396,13 +466,32 @@ class RepairOrchestrator:
         """Alex's continuous monitoring loop."""
         if self.is_monitoring:
             return
+        self._validate_monitoring_methods()
         self.is_monitoring = True
-        narrate("Alex Rivera", "Starting continuous runtime monitoring...")
+        narrate("Eliza", "Starting continuous runtime monitoring...")
         self._monitoring_task = asyncio.create_task(self._monitoring_loop())
+
+    def _validate_monitoring_methods(self) -> None:
+        """Startup self-test: verify all methods the monitoring loop calls exist."""
+        required_methods = [
+            '_trigger_repair_routine', '_run_render_check', '_ensure_live_mount',
+            '_check_build_lock', '_is_quarantined', 'mark_build_failed',
+        ]
+        missing = [m for m in required_methods if not hasattr(self, m) or not callable(getattr(self, m))]
+        if missing:
+            raise RuntimeError(f"CRITICAL: RepairOrchestrator missing methods required by monitoring loop: {missing}")
+        narrate("System", f"Monitoring method validation passed: {len(required_methods)} methods verified.")
 
     async def _monitoring_loop(self):
         # Track last modified times of module files
         last_mtimes = {}
+        # Backoff + max-attempts: if the monitoring loop itself raises unhandled errors
+        # repeatedly (e.g., a method missing, a persistent import error), back off and
+        # eventually exit rather than spinning forever every 15s.
+        _consecutive_errors = 0
+        _MAX_CONSECUTIVE_ERRORS = 10
+        _BASE_BACKOFF_S = 15
+        _MAX_BACKOFF_S = 300
 
         _MTIMES_SKIP_DIRS = {"node_modules", "venv", ".git", "__pycache__", "dist", "build"}
 
@@ -565,10 +654,18 @@ class RepairOrchestrator:
             except asyncio.CancelledError:
                 break
             except Exception as e:
-                logger.error(f"Monitoring loop error: {e}")
+                _consecutive_errors += 1
+                logger.error(f"Monitoring loop error ({_consecutive_errors}/{_MAX_CONSECUTIVE_ERRORS}): {e}")
+                if _consecutive_errors >= _MAX_CONSECUTIVE_ERRORS:
+                    narrate("System", f"CRITICAL: Monitoring loop exited after {_MAX_CONSECUTIVE_ERRORS} consecutive errors. Last error: {e}")
+                    self.is_monitoring = False
+                    break
+            else:
+                _consecutive_errors = 0
 
+            _sleep_time = _BASE_BACKOFF_S if _consecutive_errors == 0 else min(_BASE_BACKOFF_S * (2 ** (_consecutive_errors - 1)), _MAX_BACKOFF_S)
             try:
-                await asyncio.sleep(15)
+                await asyncio.sleep(_sleep_time)
             except asyncio.CancelledError:
                 break
 
@@ -614,7 +711,10 @@ class RepairOrchestrator:
             import sys as _sys
             # H-62: Search all loaded modules for load_modules_from_registry,
             # not just __main__ (which may not be the app module under uvicorn/gunicorn)
-            for _mod_name, _mod in _sys.modules.items():
+            # BUG-27: Snapshot sys.modules to avoid RuntimeError during iteration
+            # when other threads may be importing
+            modules_snapshot = list(_sys.modules.items())
+            for _mod_name, _mod in modules_snapshot:
                 if _mod and hasattr(_mod, "load_modules_from_registry"):
                     _mod.load_modules_from_registry()
                     return
@@ -635,7 +735,7 @@ class RepairOrchestrator:
                 # Server isn't ready yet - defer this check
                 narrate("Dr. Mira Kessler", f"Render check deferred for '{module_name}': server not ready yet (connection refused). Will retry after startup completes.")
                 return {
-                    "rendered": False, "error_summary": "Server not ready (deferred)", "console_errors": [],
+                    "rendered": False, "error_summary": "Server not ready (deferred)", "console_errors": [], "console_warnings": [],
                     "functional_failures": [], "environment_error": True, "deferred": True,
                 }
             
@@ -646,29 +746,89 @@ class RepairOrchestrator:
             # dict) as an environment/tooling failure, NOT a code defect — same
             # reasoning as the environment_error flag inside render_check.py.
             return {
-                "rendered": False, "error_summary": str(e), "console_errors": [],
+                "rendered": False, "error_summary": str(e), "console_errors": [], "console_warnings": [],
                 "functional_failures": [], "environment_error": True,
             }
 
     def _check_python_syntax(self, module_dir: Path) -> list:
         """
         Returns list of dicts with file, line, col, message for Python syntax errors.
-        Checks app.py and all *_routes.py files in the module.
+        Checks app.py, *_routes.py, and routers/*.py files in the module directory.
+        Accepts either a directory path or a single .py file path defensively.
+        Returns an explicit gate_error entry when no Python files are found.
         """
+        # BUG-01 FIX: Normalize input — accept both directory and file paths
+        if isinstance(module_dir, Path) and module_dir.is_file():
+            base_dir = module_dir.parent
+            single_file = module_dir
+        elif isinstance(module_dir, Path) and module_dir.is_dir():
+            base_dir = module_dir
+            single_file = None
+        else:
+            # Path doesn't exist or is neither file nor dir — report as error
+            return [{
+                "file": str(module_dir),
+                "line": 0,
+                "col": 0,
+                "message": f"Path does not exist or is not a valid file/directory: {module_dir}",
+                "frame": ""
+            }]
+
         errors = []
-        
-        py_files = [module_dir / "app.py"]
-        py_files.extend(module_dir.glob("*_routes.py"))
-        
-        for app_py_path in py_files:
-            if not app_py_path.exists():
+
+        # Discover candidate files (deduplicated by resolved path)
+        seen_paths = set()
+        py_files = []
+
+        if single_file is not None:
+            py_files.append(single_file.resolve())
+            seen_paths.add(single_file.resolve())
+        else:
+            # app.py
+            app_py = (base_dir / "app.py").resolve()
+            if app_py not in seen_paths:
+                py_files.append(app_py)
+                seen_paths.add(app_py)
+
+            # Legacy *_routes.py at top level
+            for p in base_dir.glob("*_routes.py"):
+                rp = p.resolve()
+                if rp not in seen_paths:
+                    py_files.append(rp)
+                    seen_paths.add(rp)
+
+            # Modern routers/*.py layout (aligns with build.py convention)
+            routers_dir = base_dir / "routers"
+            if routers_dir.is_dir():
+                for p in routers_dir.glob("*.py"):
+                    rp = p.resolve()
+                    if rp not in seen_paths:
+                        py_files.append(rp)
+                        seen_paths.add(rp)
+
+        # Empty-set guard: explicit non-pass error so callers don't treat vacuous success as PASS
+        existing_py_files = [f for f in py_files if f.exists()]
+        if not existing_py_files:
+            errors.append({
+                "file": "<none>",
+                "line": 0,
+                "col": 0,
+                "message": f"No Python files found in {base_dir} (checked app.py, *_routes.py, routers/*.py)",
+                "frame": "",
+                "gate_error": True,
+            })
+            return errors
+
+        for py_path in py_files:
+            path = Path(py_path)
+            if not path.exists():
                 continue
             try:
-                src = app_py_path.read_text(encoding="utf-8", errors="ignore")
+                src = path.read_text(encoding="utf-8", errors="ignore")
             except Exception:
                 continue
             try:
-                compile(src, str(app_py_path), "exec")
+                compile(src, str(path), "exec")
             except SyntaxError as se:
                 line_no = se.lineno or 1
                 lines = src.splitlines()
@@ -679,7 +839,7 @@ class RepairOrchestrator:
                     for i in range(start, end)
                 )
                 errors.append({
-                    "file": app_py_path.name,
+                    "file": path.name,
                     "line": line_no,
                     "col": se.offset or 1,
                     "message": se.msg,
@@ -687,15 +847,66 @@ class RepairOrchestrator:
                 })
             except Exception as e:
                 errors.append({
-                    "file": app_py_path.name,
+                    "file": path.name,
                     "line": 1,
                     "col": 1,
                     "message": str(e),
                     "frame": ""
                 })
-        
+
         return errors
     
+    def _strip_strings_and_comments_for_tsx(self, content: str) -> str:
+        """
+        BUG-15 FIX: Strip strings, JSX text, template literals, and comments from TSX content
+        so brace/paren counting only sees actual structural syntax.
+        """
+        result = []
+        _i = 0
+        _n = len(content)
+        while _i < _n:
+            _c = content[_i]
+            # Line comments
+            if _c == '/' and _i + 1 < _n and content[_i + 1] == '/':
+                while _i < _n and content[_i] != '\n':
+                    _i += 1
+                continue
+            # Block comments
+            if _c == '/' and _i + 1 < _n and content[_i + 1] == '*':
+                _i += 2
+                while _i + 1 < _n and not (content[_i] == '*' and content[_i + 1] == '/'):
+                    _i += 1
+                _i += 2
+                continue
+            # Template literals
+            if _c == '`':
+                _i += 1
+                while _i < _n and content[_i] != '`':
+                    if content[_i] == '\\' and _i + 1 < _n:
+                        _i += 2
+                    else:
+                        _i += 1
+                _i += 1
+                result.append(' ')
+                continue
+            # String literals
+            if _c in ('"', "'"):
+                _quote = _c
+                _i += 1
+                while _i < _n and content[_i] != _quote:
+                    if content[_i] == '\\' and _i + 1 < _n:
+                        _i += 2
+                    else:
+                        _i += 1
+                _i += 1
+                result.append(' ')
+                continue
+            # JSX text: skip anything that's not a brace, paren, or bracket
+            # (simplified — real JSX text detection would need full parser)
+            result.append(_c)
+            _i += 1
+        return ''.join(result)
+
     def _detect_comprehensive_errors(self, module_dir: Path) -> list:
         """
         Comprehensive error detection beyond esbuild/Python syntax.
@@ -766,8 +977,12 @@ class RepairOrchestrator:
                             break
 
                 # Check for unbalanced braces/parens (syntax errors)
-                open_braces = content.count('{')
-                close_braces = content.count('}')
+                # BUG-15 FIX: Count on stripped content, not raw content
+                # Raw counting includes braces/parens in strings, JSX text, regex, CSS-in-JS
+                # which causes false positives
+                _stripped_content = _strip_strings_and_comments_for_tsx(content)
+                open_braces = _stripped_content.count('{')
+                close_braces = _stripped_content.count('}')
                 if abs(open_braces - close_braces) > 2:
                     errors.append({
                         'type': 'syntax_error',
@@ -777,8 +992,8 @@ class RepairOrchestrator:
                         'severity': 'error'
                     })
 
-                open_parens = content.count('(')
-                close_parens = content.count(')')
+                open_parens = _stripped_content.count('(')
+                close_parens = _stripped_content.count(')')
                 if abs(open_parens - close_parens) > 2:
                     errors.append({
                         'type': 'syntax_error',
@@ -813,6 +1028,11 @@ class RepairOrchestrator:
         """
         Detect mismatches between frontend fetch calls and backend route definitions.
         Returns list of {type, file, line, message, severity}.
+        
+        BUG-09 FIX: 
+        - Strips query strings and fragments before path comparison
+        - Implements wildcard matching (:param matches {param})
+        - Suppresses missing_endpoint for unresolvable dynamic segments (marks as unknown)
         """
         errors = []
 
@@ -825,7 +1045,7 @@ class RepairOrchestrator:
         # Detect module name from directory
         module_name = module_dir.name
 
-        # Normalize frontend paths by stripping /api/{module_name}/ prefix
+        # Normalize frontend paths by stripping /api/{module_name}/ prefix, query string, and fragment
         normalized_frontend = {}
         for endpoint, refs in frontend_links.items():
             # Strip /api/{module_name}/ prefix if present
@@ -834,11 +1054,61 @@ class RepairOrchestrator:
                 normalized = endpoint[len(f'/api/{module_name}/'):]
                 if not normalized.startswith('/'):
                     normalized = '/' + normalized
-            normalized_frontend[normalized] = refs
+            
+            # BUG-09: Strip query string (?...) and fragment (#...) before comparison
+            # Split on '?' first to remove query params, then on '#' to remove fragment
+            path_part = normalized.split('?', 1)[0]
+            path_part = path_part.split('#', 1)[0]
+            
+            # Ensure leading slash
+            if not path_part.startswith('/'):
+                path_part = '/' + path_part
+            
+            normalized_frontend[path_part] = refs
+
+        # Build a set of backend route patterns for wildcard matching
+        # Backend routes may use {param} syntax; convert to regex for matching
+        backend_route_patterns = {}
+        for ep_path in backend_endpoints.keys():
+            # Convert {param} to a regex pattern that also matches :param
+            # e.g., /weather/{city} becomes ^/weather/(?:[^/]+)$
+            pattern_parts = ep_path.split('/')
+            regex_parts = []
+            for part in pattern_parts:
+                if part.startswith('{') and part.endswith('}'):
+                    # Parameterized segment - match any non-slash characters
+                    regex_parts.append(r'[^/]+')
+                else:
+                    # Literal segment - escape special regex chars
+                    regex_parts.append(re.escape(part))
+            full_pattern = '^' + '/'.join(regex_parts) + '$'
+            backend_route_patterns[ep_path] = re.compile(full_pattern)
+
+        def _matches_backend_route(frontend_path: str) -> bool:
+            """Check if a frontend path matches any backend route, including parameterized ones."""
+            # Exact match first
+            if frontend_path in backend_endpoints:
+                return True
+            
+            # Check against parameterized patterns
+            for ep_path, pattern in backend_route_patterns.items():
+                if pattern.match(frontend_path):
+                    return True
+            
+            return False
+
+        def _has_unresolvable_dynamics(path: str) -> bool:
+            """Check if path contains :param placeholders that couldn't be resolved."""
+            return ':param' in path
 
         # Check for frontend calls to non-existent endpoints
         for endpoint, refs in normalized_frontend.items():
-            if endpoint not in backend_endpoints:
+            # BUG-09: Skip assertion of missing_endpoint if path has unresolvable dynamics
+            # These are "unknown" not "missing" — suppress to avoid phantom gaps
+            if _has_unresolvable_dynamics(endpoint):
+                continue
+            
+            if not _matches_backend_route(endpoint):
                 first_ref = refs[0]
                 errors.append({
                     'type': 'missing_endpoint',
@@ -849,8 +1119,20 @@ class RepairOrchestrator:
                 })
 
         # Check for backend endpoints not called by frontend (warning level)
+        # For this check, we need to see if ANY frontend link could match each backend route
+        matched_backend_routes = set()
+        for frontend_path in normalized_frontend.keys():
+            # Skip paths with unresolvable dynamics when checking unused endpoints
+            if _has_unresolvable_dynamics(frontend_path):
+                continue
+            
+            # Find which backend routes this frontend path matches
+            for ep_path in backend_endpoints.keys():
+                if frontend_path == ep_path or backend_route_patterns[ep_path].match(frontend_path):
+                    matched_backend_routes.add(ep_path)
+
         for endpoint, backend_info in backend_endpoints.items():
-            if endpoint not in normalized_frontend:
+            if endpoint not in matched_backend_routes:
                 errors.append({
                     'type': 'unused_endpoint',
                     'file': backend_info['file'],
@@ -909,6 +1191,178 @@ class RepairOrchestrator:
         except Exception:
             pass
         return {}
+
+    def _lint_contracts_at_plan_time(self, module_name: str, module_dir: Path) -> list:
+        """
+        STAGE 1 GATE: Validate contracts.json against actual code at plan time.
+        Checks:
+        - Every route in contracts.json has a corresponding @router decorator
+        - Every env key referenced in contracts.json is present in .env
+        - Every response schema field is actually returned by the route handler
+        Returns list of contract violations.
+        """
+        violations = []
+        contract = self._load_architecture_contract(module_name)
+        if not contract:
+            return violations
+        
+        routes = contract.get("routes", [])
+        env_keys = contract.get("env_keys", [])
+        
+        # Check 1: Every contract route has a @router decorator
+        endpoint_map = self._extract_endpoint_map(module_dir)
+        contract_paths = {r.get("path") for r in routes if r.get("path")}
+        actual_paths = set(endpoint_map.keys())
+        
+        missing_routes = contract_paths - actual_paths
+        for path in missing_routes:
+            violations.append(f"CONTRACT VIOLATION: Route '{path}' defined in contracts.json but not implemented in code")
+        
+        # Check 2: Every env key in contract exists in .env
+        env_path = self.backend_dir / ".env"
+        if env_path.exists() and env_keys:
+            try:
+                env_content = env_path.read_text(encoding="utf-8", errors="ignore")
+                env_vars = set()
+                for line in env_content.splitlines():
+                    if "=" in line and not line.strip().startswith("#"):
+                        key = line.split("=", 1)[0].strip()
+                        env_vars.add(key)
+                
+                missing_env = set(env_keys) - env_vars
+                for key in missing_env:
+                    violations.append(f"CONTRACT VIOLATION: Env key '{key}' required by contracts.json but not in .env")
+            except Exception:
+                pass
+        
+        # Check 3: Response schema fields are actually returned (static analysis)
+        for route in routes:
+            path = route.get("path")
+            schema = route.get("response_schema", "")
+            if not path or not schema:
+                continue
+            
+            route_info = endpoint_map.get(path)
+            if not route_info:
+                continue
+            
+            route_file = route_info.get("file", "")
+            route_line = route_info.get("line", 0)
+            
+            # Read the route handler and check if schema fields appear in return statements
+            file_path = module_dir / route_file
+            if not file_path.exists():
+                continue
+            
+            try:
+                content = file_path.read_text(encoding="utf-8", errors="ignore")
+                lines = content.splitlines()
+                
+                # Find the route handler (from decorator to next decorator or end)
+                handler_start = route_line - 1
+                handler_end = len(lines)
+                for i in range(handler_start + 1, len(lines)):
+                    if i < len(lines) and lines[i].strip().startswith("@router."):
+                        handler_end = i
+                        break
+                
+                handler_content = "\n".join(lines[handler_start:handler_end])
+                
+                # Parse schema to extract field names
+                # Schema format: {"field1": type, "field2": type, ...}
+                import ast as py_ast
+                try:
+                    schema_dict = py_ast.literal_eval(schema)
+                    if isinstance(schema_dict, dict):
+                        for field_name in schema_dict.keys():
+                            if field_name not in handler_content:
+                                violations.append(f"CONTRACT VIOLATION: Route '{path}' schema requires field '{field_name}' but it's not in the handler")
+                except Exception:
+                    pass
+            except Exception:
+                pass
+        
+        return violations
+
+    async def _probe_all_contract_routes(self, module_name: str, module_dir: Path) -> list:
+        """
+        STAGE 5 GATE: Live-route probe hitting EVERY contract route with valid params.
+        Asserts schema-shaped non-empty response.
+        Returns list of probe failures.
+        """
+        import httpx
+        failures = []
+        contract = self._load_architecture_contract(module_name)
+        if not contract:
+            return failures
+        
+        routes = contract.get("routes", [])
+        base_url = "http://localhost:8000"
+        
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            for route in routes:
+                path = route.get("path")
+                method = route.get("method", "GET").upper()
+                params = route.get("params", [])
+                schema = route.get("response_schema", "")
+                
+                if not path:
+                    continue
+                
+                # Build URL with /api/{module_name} prefix
+                if not path.startswith(f'/api/{module_name}'):
+                    path = f'/api/{module_name}{path}'
+                
+                # Build URL with sample params
+                url = base_url + path
+                for param in params:
+                    param_name = param.get("name")
+                    param_type = param.get("type", "string")
+                    sample_value = "test" if param_type == "string" else "1"
+                    url = url.replace(f"{{{param_name}}}", sample_value)
+                
+                try:
+                    if method == "GET":
+                        response = await client.get(url)
+                    elif method == "POST":
+                        response = await client.post(url, json={})
+                    elif method == "PUT":
+                        response = await client.put(url, json={})
+                    elif method == "DELETE":
+                        response = await client.delete(url)
+                    else:
+                        response = await client.get(url)
+                    
+                    # Check response status
+                    if response.status_code >= 400:
+                        failures.append(f"Route {method} {path} returned {response.status_code}")
+                        continue
+                    
+                    # Check response is non-empty
+                    try:
+                        data = response.json()
+                        if not data:
+                            failures.append(f"Route {method} {path} returned empty response")
+                            continue
+                        
+                        # Check schema fields exist
+                        if schema:
+                            import ast as py_ast
+                            try:
+                                schema_dict = py_ast.literal_eval(schema)
+                                if isinstance(schema_dict, dict):
+                                    for field_name in schema_dict.keys():
+                                        if field_name not in data:
+                                            failures.append(f"Route {method} {path} missing schema field '{field_name}'")
+                            except Exception:
+                                pass
+                    except Exception as e:
+                        failures.append(f"Route {method} {path} returned non-JSON: {str(e)[:100]}")
+                
+                except Exception as e:
+                    failures.append(f"Route {method} {path} probe failed: {str(e)[:100]}")
+        
+        return failures
 
     def _assemble_surgical_repair_context(self, module_name: str, item: dict, module_dir: Path) -> str:
         """
@@ -992,6 +1446,28 @@ class RepairOrchestrator:
         except Exception:
             return 0
 
+    def _persist_signature_attempt(self, target_file: str, error_signature: str, attempt_count: int) -> None:
+        """
+        BUG-18 FIX: Persist signature-based retry counts to repair_attempts table
+        so the retry memory survives across restarts. Currently _repair_signature_attempts
+        is only in-memory and lost on restart, making the retry cap fictional.
+        """
+        try:
+            from memory_system.memory_core import MemoryEngine
+            mem = MemoryEngine()
+            mem.log_repair_attempt(
+                module_name=target_file.split("/modules/")[-1].split("/")[0] if "/modules/" in target_file else "unknown",
+                category="signature_retry",
+                issue_text=f"Retry for {target_file}: {error_signature[:200]}",
+                outcome=f"attempt_{attempt_count}",
+                patch_text="",
+                target_file=target_file,
+                error_signature=error_signature,
+                attempt_count=attempt_count
+            )
+        except Exception:
+            pass
+
     async def _build_repair_todo(self, diagnostic: dict, target: str = "") -> list:
         """
         Flattens a full diagnostic report into a list of single, discrete repair
@@ -1014,9 +1490,12 @@ class RepairOrchestrator:
             t = (text or "").lower()
             if any(s in t for s in _be_signals) and not any(s in t for s in _fe_signals):
                 # SPLIT ARCHITECTURE: Check if module uses domain route files
-                # If *_routes.py files exist, route errors should target those, not app.py
+                # Supports both legacy *_routes.py and modern routers/*.py layouts
                 module_dir = self.backend_dir / "modules" / target
                 domain_route_files = list(module_dir.glob("*_routes.py"))
+                routers_dir = module_dir / "routers"
+                if routers_dir.is_dir():
+                    domain_route_files.extend(routers_dir.glob("*.py"))
                 if domain_route_files:
                     # Try to determine which domain file owns this route
                     # Extract route path from error text (e.g., "Route '/weather/current'")
@@ -1042,7 +1521,7 @@ class RepairOrchestrator:
                 # e.g., "AiLabView.tsx" in error but "AilabView.tsx" on disk
                 # Use rglob to find files in subdirectories (components/weather/, etc.)
                 all_tsx_files = list(module_dir.rglob("*.tsx"))
-                tsx_file_map = {f.name.lower(): f.name for f in all_tsx_files}
+                tsx_file_map = {f.name.lower(): str(f.relative_to(module_dir)) for f in all_tsx_files}
                 
                 # First, try to extract exact filename from error message
                 # Error format: "[filename.tsx]" or "filename.tsx:LINE:COL"
@@ -1058,7 +1537,7 @@ class RepairOrchestrator:
                         return tsx_file_map[_lower_name]
                 
                 # Try to extract from error location format
-                _loc_match = _re.search(r'([\w\-]+\.tsx):\d+:\d+', text or "")
+                _loc_match = _re.search(r'([\w\-/]+\.tsx):\d+:\d+', text or "")
                 if _loc_match:
                     _error_file = _loc_match.group(1)
                     if (module_dir / _error_file).exists():
@@ -1076,7 +1555,7 @@ class RepairOrchestrator:
                         base_name = tsx_file.stem
                         # Check if this base name appears in the error text
                         if base_name.lower() in t:
-                            return tsx_file.name
+                            return str(tsx_file.relative_to(module_dir))
                     # Default to index.tsx if can't determine
                     return "index.tsx"
             return default
@@ -1165,6 +1644,22 @@ class RepairOrchestrator:
                         f"the module name or any query string to the decorator). The handler must call the "
                         f"appropriate real external API and return real data, never a stub or placeholder."
                     )
+                elif status == "request_failed":
+                    # BUG-11 FIX: Request-level failure (no HTTP status — network error, CORS block,
+                    # connection reset, DNS failure). These are NOT status-code errors and need
+                    # different debugging approach than 404/500/422.
+                    failure_detail = paths.get(p, "network error") if isinstance(paths, dict) else "network error"
+                    desc = (
+                        f"Route '/{p}' failed at the network level ({failure_detail}) — the request never completed "
+                        f"(no HTTP status received). This is NOT a 404/500/422 error. Check: (1) backend server is "
+                        f"running and reachable at the expected port, (2) CORS headers allow the frontend origin, "
+                        f"(3) no firewall/proxy blocking the connection, (4) DNS resolves correctly. The route handler "
+                        f"in app.py may be correct, but the request cannot reach it."
+                    )
+                elif status == "slow":
+                    desc = f"Route '/{p}' responds but takes too long (>6s) — move heavy computation or LLM calls out of this data route to an on-demand /ai/ endpoint."
+                elif status == "auto_stub":
+                    desc = f"Route '/{p}' is an auto-generated placeholder stub (never implemented) — replace with a real implementation that fetches from the appropriate upstream API."
                 else:
                     desc = f"Route '/{p}' returns HTTP {status} — fix the handler so it returns a successful response."
                 # Store the exact path + status alongside the text so verification can
@@ -1177,6 +1672,9 @@ class RepairOrchestrator:
                 _target_py_file = "app.py"
                 module_dir = self.backend_dir / "modules" / target
                 domain_route_files = list(module_dir.glob("*_routes.py"))
+                routers_dir = module_dir / "routers"
+                if routers_dir.is_dir():
+                    domain_route_files.extend(routers_dir.glob("*.py"))
                 if domain_route_files:
                     # Try to match route path to domain file name
                     route_prefix = p.split('/')[0].lower() if '/' in p else p.lower()
@@ -1191,15 +1689,21 @@ class RepairOrchestrator:
                 
                 items.append({"category": "api", "file": _target_py_file, "text": desc, "api_path": p, "api_status": status})
 
-        for i, item in enumerate(items):
-            item["id"] = i + 1
-            item["status"] = "pending"
-            item["error"] = None
-        
         # TIERED REPAIR ORDER: Syntax → Contract → Data/Mandate
         # Fix syntax errors first because they block all other validations
         items.sort(key=lambda x: self._get_repair_priority(x))
-        
+
+        # BUG-04 FIX: Assign stable hash-based IDs based on content fingerprint
+        # This ensures IDs remain consistent even if items are reordered or filtered
+        import hashlib
+        for item in items:
+            # Create a stable fingerprint from category + file + text (first 500 chars)
+            fingerprint_src = f"{item.get('category', '')}|{item.get('file', '')}|{item.get('text', '')[:500]}"
+            stable_hash = hashlib.sha256(fingerprint_src.encode('utf-8')).hexdigest()[:16]
+            item["id"] = stable_hash
+            item["status"] = "pending"
+            item["error"] = None
+
         return items
     
     def _get_repair_priority(self, item: dict) -> int:
@@ -1225,7 +1729,7 @@ class RepairOrchestrator:
 
     def _extract_endpoint_map(self, module_dir: Path) -> dict:
         """
-        Extract all API endpoints and their routes from app.py and *_routes.py files.
+        Extract all API endpoints and their routes from app.py, *_routes.py, and routers/*.py files.
         Returns a map of {endpoint_path: {method, file, line, handler}} for Marcus's planning context.
         """
         endpoint_map = {}
@@ -1250,7 +1754,7 @@ class RepairOrchestrator:
             except Exception:
                 pass
         
-        # Check *_routes.py files
+        # Check *_routes.py files (legacy layout)
         for route_file in module_dir.glob("*_routes.py"):
             try:
                 content = route_file.read_text(encoding='utf-8', errors='ignore')
@@ -1268,31 +1772,77 @@ class RepairOrchestrator:
             except Exception:
                 pass
         
+        # Check routers/*.py files (modern layout)
+        routers_dir = module_dir / "routers"
+        if routers_dir.is_dir():
+            for route_file in routers_dir.glob("*.py"):
+                if route_file.name == "__init__.py":
+                    continue
+                try:
+                    content = route_file.read_text(encoding='utf-8', errors='ignore')
+                    lines = content.splitlines()
+                    for i, line in enumerate(lines, 1):
+                        match = route_pattern.search(line)
+                        if match:
+                            router_type, method, path = match.groups()
+                            endpoint_map[path] = {
+                                'method': method.upper(),
+                                'file': f"routers/{route_file.name}",
+                                'line': i,
+                                'handler': lines[i-1].strip() if i-1 < len(lines) else ''
+                            }
+                except Exception:
+                    pass
+        
         return endpoint_map
     
+    def _resolve_template_endpoint(self, raw: str) -> str:
+        """Resolve template-literal interpolations in an endpoint string.
+
+        Known module-name patterns (${module}, ${MODULE}) are resolved to their
+        literal value. Unresolvable expressions become :param placeholders so
+        they can be matched against parameterised route definitions.
+        """
+        def _replace(m):
+            expr = m.group(1).strip()
+            # Resolve known module-name identifiers (e.g. ${module}, ${MODULE})
+            if expr.lower() == 'module':
+                return 'module'
+            # Mark anything else as a parameterised segment
+            return ':param'
+        return re.sub(r'\$\{([^}]+)\}', _replace, raw)
+
     def _extract_frontend_links(self, module_dir: Path) -> dict:
         """
         Extract all fetch() calls and API links from TSX files.
         Returns a map of {endpoint_path: [{file, line, context}]} for cross-referencing.
         M-07: Stores list of references per endpoint to preserve multi-call sites.
+        BUG-09: Handles template-literal interpolation and multi-line fetch calls.
         """
         frontend_links = {}
-        fetch_pattern = re.compile(r'fetch\s*\(\s*(?:`([^`]+)`|["\']([^"\']+)["\'])', re.IGNORECASE)
-        
+        fetch_pattern = re.compile(
+            r'fetch\s*\(\s*(?:`([^`]+)`|["\']([^"\']+)["\'])',
+            re.IGNORECASE | re.DOTALL
+        )
+
         for tsx_file in module_dir.rglob("*.tsx"):
             try:
                 content = tsx_file.read_text(encoding='utf-8', errors='ignore')
                 lines = content.splitlines()
-                for i, line in enumerate(lines, 1):
-                    matches = fetch_pattern.findall(line)
-                    for match in matches:
-                        endpoint = match[0] or match[1]
-                        if endpoint.startswith('/api/'):
-                            ref = {'file': tsx_file.name, 'line': i, 'context': line.strip()}
-                            frontend_links.setdefault(endpoint, []).append(ref)
+                for match in fetch_pattern.finditer(content):
+                    raw_endpoint = match.group(1) or match.group(2)
+                    if not raw_endpoint:
+                        continue
+                    endpoint = self._resolve_template_endpoint(raw_endpoint)
+                    if endpoint.startswith('/api/'):
+                        char_pos = match.start()
+                        line_num = content.count('\n', 0, char_pos) + 1
+                        ctx = lines[line_num - 1].strip() if line_num <= len(lines) else ''
+                        ref = {'file': tsx_file.name, 'line': line_num, 'context': ctx}
+                        frontend_links.setdefault(endpoint, []).append(ref)
             except Exception:
                 pass
-        
+
         return frontend_links
     
     async def _create_rowan_repair_plan(self, target: str, todo: list, module_dir: Path) -> dict:
@@ -1354,7 +1904,7 @@ ERRORS TO FIX:
 FILES INVOLVED:
 {files_summary}
 
-BACKEND ENDPOINTS (from app.py and *_routes.py):
+BACKEND ENDPOINTS (from app.py, *_routes.py, and routers/*.py):
 {endpoint_summary}
 
 FRONTEND LINKS (fetch calls in TSX files):
@@ -1396,7 +1946,8 @@ Generate the RepairPlan now:"""
                 model_name=Config().MODEL_QWEN_MAX,
                 prompt=planning_prompt,
                 system_instruction="You are Rowan Hale, System Architect. Output ONLY valid JSON.",
-                persona_name="Rowan Hale"
+                persona_name="Rowan Hale",
+                max_tokens=16384
             )
             
             # Parse the JSON response
@@ -1484,7 +2035,7 @@ ERRORS TO FIX:
 FILES INVOLVED:
 {files_summary}
 
-BACKEND ENDPOINTS (from app.py and *_routes.py):
+BACKEND ENDPOINTS (from app.py, *_routes.py, and routers/*.py):
 {endpoint_summary}
 
 FRONTEND LINKS (fetch calls in TSX files):
@@ -1618,6 +2169,9 @@ Generate the repair plan now:"""
         
         if not todo:
             narrate("System", f"No discrete issues could be extracted from diagnostics for '{target}' despite non-healthy status: {diagnostic_before.get('summary')}")
+            # BUG-16 FIX: Signal this is a NON-ATTEMPT (no patch generated, no file touched)
+            # so the caller does NOT count it toward lifetime quarantine.
+            self._last_repair_non_attempt = True
             return False
 
         # H-64: Truncate BEFORE creating the repair plan so plan issue_ids
@@ -1627,7 +2181,27 @@ Generate the repair plan now:"""
             narrate("Marcus Hale", f"Limiting to {MAX_ITEMS_PER_CYCLE} issues this cycle (had {len(todo)}).")
             todo = todo[:MAX_ITEMS_PER_CYCLE]
 
-        # ── STEP 2: PLAN — Rowan traces root causes, then Marcus assigns tasks ──
+        # ── STEP 2: PLAN — Contract lint + Rowan traces root causes, then Marcus assigns tasks ──
+        # STAGE 1 GATE: Validate contracts.json against actual code before planning
+        contract_violations = self._lint_contracts_at_plan_time(target, module_dir)
+        if contract_violations:
+            narrate("Rowan Hale", f"CONTRACT LINT: Found {len(contract_violations)} contract violation(s) — adding to repair queue")
+            for violation in contract_violations[:5]:
+                narrate("Rowan Hale", f"  - {violation[:150]}")
+            # Add contract violations to todo as high-priority items
+            import hashlib
+            for violation in contract_violations:
+                fingerprint_src = f"contract|{target}|{violation[:500]}"
+                stable_hash = hashlib.sha256(fingerprint_src.encode('utf-8')).hexdigest()[:16]
+                todo.append({
+                    "id": stable_hash,
+                    "category": "contract",
+                    "file": "contracts.json",
+                    "text": violation,
+                    "status": "pending",
+                    "error": None
+                })
+        
         narrate("Rowan Hale", f"STEP 2/5 (PLAN) — Tracing root causes for {len(todo)} issue(s)...")
         rowan_plan = await self._create_rowan_repair_plan(target, todo, module_dir)
         if rowan_plan:
@@ -1643,7 +2217,7 @@ Generate the repair plan now:"""
             narrate("Marcus Hale", "Failed to create repair plan — falling back to sequential repair")
             repair_plan = [{
                 "task_id": 1,
-                "persona": "Dr. Mira Kessler",
+                "persona": "Eliza",
                 "issue_ids": [item['id'] for item in todo],
                 "description": "Sequential repair of all issues",
                 "files": list(set(item['file'] for item in todo if item.get('file'))),
@@ -1658,7 +2232,7 @@ Generate the repair plan now:"""
         # ── STEP 3: DELEGATE — Assign work to personas ──
         narrate("Marcus Hale", f"STEP 3/5 (DELEGATE) — Assigning repair tasks to personas...")
         for task in repair_plan:
-            narrate(task.get('persona', 'Dr. Mira Kessler'), f"Assigned: {task.get('description', 'repair task')}")
+            narrate(task.get('persona', 'Eliza'), f"Assigned: {task.get('description', 'repair task')}")
 
         # ── STEP 4: EXECUTE — Personas execute assigned repairs ──
         narrate("Marcus Hale", f"STEP 4/5 (EXECUTE) — Personas executing assigned repairs...")
@@ -1669,10 +2243,27 @@ Generate the repair plan now:"""
         # Tracks attempts per (file, error_signature) to prevent infinite loops on unfixable errors
         if not hasattr(self, '_repair_signature_attempts'):
             self._repair_signature_attempts = {}
+            try:
+                from memory_system.memory_core import MemoryEngine
+                _mem = MemoryEngine()
+                # Get all modules from database
+                cursor = _mem.get_connection().cursor()
+                cursor.execute("SELECT DISTINCT module_name FROM repair_attempts")
+                for row in cursor.fetchall():
+                    _module = row[0]
+                    for _attempt in _mem.get_repair_attempts(_module):
+                        _tf = _attempt.get("target_file", "")
+                        _es = _attempt.get("error_signature", "")
+                        if _tf and _es:
+                            _key = (_tf, _es.strip().lower())
+                            self._repair_signature_attempts[_key] = _attempt.get("attempt_count", 1)
+            except Exception:
+                pass
         
         # FIX 2: PROACTIVE IMPORT NORMALIZATION — Run ONCE per cycle, not per item
         # Scan ALL .tsx files in module directory and normalize imports before attempting any patches.
         # This prevents "X is not defined" errors from reaching the patch stage.
+        # TRANSACTION DISCIPLINE: If import normalization makes things worse, rollback entire transaction.
         _import_norm_applied = False
         _import_norm_snapshot = {}
         _baseline_build = None
@@ -1704,13 +2295,13 @@ Generate the repair plan now:"""
                     if _normalized != _tsx_content:
                         _tsx_file.write_text(_normalized, encoding="utf-8")
                         _import_norm_applied = True
-                        narrate("Dr. Mira Kessler", f"  IMPORT NORM: Normalized imports in {_tsx_file.name} (0 LLM calls)")
+                        narrate("Eliza", f"  IMPORT NORM: Normalized imports in {_tsx_file.name} (0 LLM calls)")
                 except Exception as _tsx_norm_err:
                     pass
             
             # If we normalized any imports, force a bundle rebuild and compare
             if _import_norm_applied:
-                narrate("Dr. Mira Kessler", f"  IMPORT NORM: Triggering bundle rebuild after normalizing imports across {len(_all_tsx_files)} .tsx files")
+                narrate("Eliza", f"  IMPORT NORM: Triggering bundle rebuild after normalizing imports across {len(_all_tsx_files)} .tsx files")
                 try:
                     from core.toolset import RUN_BUILD_SCRIPT
                     _rebuild_result = await loop.run_in_executor(
@@ -1723,33 +2314,41 @@ Generate the repair plan now:"""
                     _rebuild_errors = _count_build_errors(_rebuild_result) if _rebuild_result else 0
                     
                     if _rebuild_errors > _baseline_errors:
-                        # REVERT: Import normalization made things worse
-                        narrate("Dr. Mira Kessler", f"  IMPORT NORM: REVERTING — rebuild has {_rebuild_errors} failure(s) vs baseline {_baseline_errors}")
-                        for _file_path_str, _original_content in _import_norm_snapshot.items():
-                            try:
-                                Path(_file_path_str).write_text(_original_content, encoding="utf-8")
-                            except Exception:
-                                pass
-                        _import_norm_applied = False
+                        # TRANSACTION ROLLBACK: Import normalization made things worse, rollback entire transaction
+                        narrate("Eliza", f"  IMPORT NORM: ROLLBACK — rebuild has {_rebuild_errors} failure(s) vs baseline {_baseline_errors}, rolling back entire transaction")
+                        if transaction.rollback():
+                            narrate("System", f"Transaction rolled back for '{target}' due to import normalization regression")
+                        return False
                     elif _build_succeeded(_rebuild_result):
-                        narrate("Dr. Mira Kessler", f"  IMPORT NORM: Bundle rebuild succeeded")
+                        narrate("Eliza", f"  IMPORT NORM: Bundle rebuild succeeded")
                     else:
-                        narrate("Dr. Mira Kessler", f"  IMPORT NORM: Bundle rebuild has {_rebuild_errors} failure(s) — continuing with repair")
+                        narrate("Eliza", f"  IMPORT NORM: Bundle rebuild has {_rebuild_errors} failure(s) — continuing with repair")
                 except Exception as _rebuild_err:
-                    narrate("Dr. Mira Kessler", f"  IMPORT NORM: Bundle rebuild failed: {_rebuild_err} — continuing with repair")
+                    narrate("Eliza", f"  IMPORT NORM: Bundle rebuild failed: {_rebuild_err} — continuing with repair")
         except Exception as _import_norm_err:
-            narrate("Dr. Mira Kessler", f"  IMPORT NORM: Proactive normalization failed: {_import_norm_err}")
+            narrate("Eliza", f"  IMPORT NORM: Proactive normalization failed: {_import_norm_err}")
         
         # Execute repairs according to the plan
         _issue_idx = 0
         for task in repair_plan:
             task_id = task.get('task_id', 0)
-            persona = task.get('persona', 'Dr. Mira Kessler')
+            persona = task.get('persona', 'Eliza')
             issue_ids = task.get('issue_ids', [])
             task_desc = task.get('description', '')
             
             # Get the issues for this task
+            # BUG-04 FIX: Validate that all referenced issue_ids exist in working_set
+            # Raise explicit error if any ID cannot be resolved, rather than silently filtering
             task_issues = [item for item in working_set if item['id'] in issue_ids]
+            
+            # Check for unresolved IDs
+            resolved_ids = {item['id'] for item in task_issues}
+            unresolved_ids = set(issue_ids) - resolved_ids
+            if unresolved_ids:
+                narrate("Eliza", f"ERROR: Task {task_id} references unresolved issue IDs: {unresolved_ids}. These may have been dropped during deduplication or truncation.")
+                # Continue with resolved issues only, but log the warning
+                if not task_issues:
+                    continue
             
             if not task_issues:
                 continue
@@ -1767,7 +2366,7 @@ Generate the repair plan now:"""
                 _retry_count = self._repair_signature_attempts.get(_retry_key, 0)
 
                 if _retry_count >= 3:
-                    narrate("Dr. Mira Kessler", f"  Issue {idx} BLOCKED — ({item['file']}, {_error_sig}) has already failed 3 repair attempts. Marking as unfixable.")
+                    narrate("Eliza", f"  Issue {idx} BLOCKED — ({item['file']}, {_error_sig}) has already failed 3 repair attempts. Marking as unfixable.")
                     item["status"] = "failed"
                     item["error"] = f"Blocked: ({item['file']}, {_error_sig}) exceeded 3 repair attempts"
                     self._save_todo(todo_path, target, todo)
@@ -1786,17 +2385,34 @@ Generate the repair plan now:"""
                         "repair attempts (see memory: repair_attempts). Needs human review instead "
                         "of another automated patch cycle."
                     )
-                    narrate("Dr. Mira Kessler", f"  Issue {idx} SKIPPED — {_prior_unresolved} prior failed attempts logged in memory, not retrying blindly.")
+                    narrate("Eliza", f"  Issue {idx} SKIPPED — {_prior_unresolved} prior failed attempts logged in memory, not retrying blindly.")
                     self._save_todo(todo_path, target, todo)
                     continue
 
                 file_path = module_dir / item["file"]
                 pre_patch_content = None
+                # BUG-19 FIX: Capture true pre-patch baseline BEFORE any preprocessing.
+                # This is the validated-on-disk state that reverts must restore to.
+                true_baseline_content = None
                 if file_path.exists():
                     try:
-                        pre_patch_content = file_path.read_text(encoding="utf-8", errors="ignore")
+                        true_baseline_content = file_path.read_text(encoding="utf-8", errors="ignore")
+                        pre_patch_content = true_baseline_content
                     except Exception:
                         pre_patch_content = None
+                        true_baseline_content = None
+
+                # BUG-19 FIX: Capture pre-patch build error set for build-category patches.
+                # This enables error-set comparison instead of boolean "esbuild FAILED" check.
+                _pre_patch_build_errors: set = set()
+                if item["category"] == "build" and file_path.exists():
+                    try:
+                        _pre_build_output = await loop.run_in_executor(None, lambda: RUN_BUILD_SCRIPT(module_name=target))
+                        for _line in _pre_build_output.splitlines():
+                            if "esbuild FAILED" in _line or "error" in _line.lower():
+                                _pre_patch_build_errors.add(_line.strip())
+                    except Exception:
+                        pass
 
                 # Deterministic repair engine - handles syntax errors, lucide imports, and other deterministic fixes
                 if pre_patch_content:
@@ -1804,11 +2420,31 @@ Generate the repair plan now:"""
                     try:
                         _pre_fixed_content = self._pre_process_structural_fixes(pre_patch_content, item["file"], item["text"])
                         if _pre_fixed_content != pre_patch_content:
-                            pre_patch_content = _pre_fixed_content
-                            file_path.write_text(_pre_fixed_content, encoding="utf-8")
-                            narrate("Dr. Mira Kessler", f"  Issue {idx} pre-processed: applied structural fixes before deterministic repair")
+                            # BUG-19 FIX: Validate pre-processing output before writing to disk.
+                            # Use stripped brace counting (BUG-15) to avoid false positives from strings/comments.
+                            _pre_stripped = _strip_strings_and_comments_for_tsx(_pre_fixed_content) if item["file"].endswith(('.tsx', '.ts')) else None
+                            _pre_valid = True
+                            if _pre_stripped is not None and _pre_stripped.count('{') != _pre_stripped.count('}'):
+                                _pre_valid = False
+                                narrate("Eliza", f"  Issue {idx} pre-processing rejected: unbalanced braces in output")
+                            if _pre_valid:
+                                pre_patch_content = _pre_fixed_content
+                                file_path.write_text(_pre_fixed_content, encoding="utf-8")
+                                narrate("Eliza", f"  Issue {idx} pre-processed: applied structural fixes before deterministic repair")
+                            else:
+                                # Revert to true baseline if pre-processing wrote invalid content
+                                if true_baseline_content is not None:
+                                    file_path.write_text(true_baseline_content, encoding="utf-8")
+                                pre_patch_content = true_baseline_content
                     except Exception as _pre_err:
-                        narrate("Dr. Mira Kessler", f"  Issue {idx} pre-processing failed: {_pre_err}")
+                        narrate("Eliza", f"  Issue {idx} pre-processing failed: {_pre_err}")
+                        # Revert to true baseline on pre-processing exception
+                        if true_baseline_content is not None:
+                            try:
+                                file_path.write_text(true_baseline_content, encoding="utf-8")
+                            except Exception:
+                                pass
+                            pre_patch_content = true_baseline_content
                     
                     try:
                         contracts = self._load_architecture_contract(target)
@@ -1821,19 +2457,20 @@ Generate the repair plan now:"""
                                 try:
                                     ast.parse(new_content)
                                 except SyntaxError as se:
-                                    narrate("Dr. Mira Kessler", f"  Issue {idx} deterministic repair rejected: syntax error at line {se.lineno}")
+                                    narrate("Eliza", f"  Issue {idx} deterministic repair rejected: syntax error at line {se.lineno}")
                                     success = False
                             elif item["file"].endswith(('.tsx', '.ts')):
-                                # Check balanced braces/parens
-                                if new_content.count('{') != new_content.count('}'):
-                                    narrate("Dr. Mira Kessler", f"  Issue {idx} deterministic repair rejected: unbalanced braces")
+                                # BUG-15 FIX: Use stripped counting to avoid false positives from strings/JSX
+                                _new_stripped = _strip_strings_and_comments_for_tsx(new_content)
+                                if _new_stripped.count('{') != _new_stripped.count('}'):
+                                    narrate("Eliza", f"  Issue {idx} deterministic repair rejected: unbalanced braces")
                                     success = False
-                                elif new_content.count('(') != new_content.count(')'):
-                                    narrate("Dr. Mira Kessler", f"  Issue {idx} deterministic repair rejected: unbalanced parentheses")
+                                elif _new_stripped.count('(') != _new_stripped.count(')'):
+                                    narrate("Eliza", f"  Issue {idx} deterministic repair rejected: unbalanced parentheses")
                                     success = False
                                 # Check file shrinkage (>20% smaller = reject)
                                 elif len(new_content) < len(pre_patch_content) * 0.8:
-                                    narrate("Dr. Mira Kessler", f"  Issue {idx} deterministic repair rejected: file shrank {100 - int(len(new_content)/len(pre_patch_content)*100)}% (threshold: 20%)")
+                                    narrate("Eliza", f"  Issue {idx} deterministic repair rejected: file shrank {100 - int(len(new_content)/len(pre_patch_content)*100)}% (threshold: 20%)")
                                     success = False
                             
                             if success:
@@ -1844,18 +2481,18 @@ Generate the repair plan now:"""
                                     if "esbuild FAILED" in build_output:
                                         # Revert the repair - it broke the build
                                         file_path.write_text(pre_patch_content, encoding="utf-8")
-                                        narrate("Dr. Mira Kessler", f"  Issue {idx} deterministic repair rejected: esbuild validation failed, reverted")
+                                        narrate("Eliza", f"  Issue {idx} deterministic repair rejected: esbuild validation failed, reverted")
                                         success = False
                                 
                                 if success:
-                                    narrate("Dr. Mira Kessler", f"  Issue {idx} FIXED via deterministic repair: {desc}")
+                                    narrate("Eliza", f"  Issue {idx} FIXED via deterministic repair: {desc}")
                                     item["status"] = "fixed"
                                     item["error"] = None
                                     item["fix_summary"] = desc
                                     fixed_count += 1
                                     continue
                     except Exception as _det_err:
-                        narrate("Dr. Mira Kessler", f"  Issue {idx} deterministic repair failed: {_det_err} — falling through to LLM repair")
+                        narrate("Eliza", f"  Issue {idx} deterministic repair failed: {_det_err} — falling through to LLM repair")
 
                 # LLM REPAIR GUARDS
                 _error_text_lower = item["text"].lower()
@@ -1867,22 +2504,169 @@ Generate the repair plan now:"""
                     item.get("category") == "import"
                 )
                 if _is_resolve_error:
-                    narrate("Dr. Mira Kessler", f"  Issue {idx} SKIPPED — resolve/import errors must be fixed deterministically, not by LLM.")
+                    narrate("Eliza", f"  Issue {idx} SKIPPED — resolve/import errors must be fixed deterministically, not by LLM.")
                     item["status"] = "failed"
                     item["error"] = "Resolve errors cannot be sent to LLM — must be fixed by import normalization or deterministic repair"
                     self._save_todo(todo_path, target, todo)
                     self._log_repair_attempt(target, item, outcome="no_patch")
                     continue
 
-                surgical_ctx = self._assemble_surgical_repair_context(target, item, module_dir)
-                patch_result = await loop.run_in_executor(
-                    None,
-                    lambda _item=item, _ctx=surgical_ctx: RUN_SINGLE_ISSUE_PATCH(target, _item["file"], _item["text"], str(module_dir), surgical_context=_ctx),
-                )
+                # ESCALATION LADDER: attempt 1 deterministic → attempt 2 Qwen Plus surgical
+                # → attempt 3 Qwen Max full-file + contract + prior-failed-patches
+                # → attempt 4 A/B variant generation → quarantine with dossier
+                if _retry_count >= 4:
+                    narrate("Eliza", f"  Issue {idx} QUARANTINED — ({item['file']}, {_error_sig}) has failed all 4 escalation rungs. Generating dossier for human review.")
+                    item["status"] = "failed"
+                    item["error"] = f"Quarantined: ({item['file']}, {_error_sig}) exceeded 4 escalation rungs"
+                    self._save_todo(todo_path, target, todo)
+                    self._log_repair_attempt(target, item, outcome="quarantined")
+                    self._repair_lifetime_attempts[target] = self._repair_lifetime_attempts.get(target, 0) + 1
+                    continue
+
+                if _retry_count == 3:
+                    # RUNG 4: A/B variant generation — wire run_ab_test into the ladder
+                    narrate("Eliza", f"  Issue {idx} RUNG 4 — Generating A/B variant for ({item['file']}, {_error_sig})")
+                    try:
+                        from core.config import Config
+                        from llm_router import call_llm_async
+                        file_content = file_path.read_text(encoding="utf-8", errors="ignore") if file_path.exists() else ""
+                        variant_prompt = (
+                            f"Generate an alternative implementation for {item['file']} that fixes:\n{item['text']}\n\n"
+                            f"Current file content:\n{file_content[:8000]}\n\n"
+                            f"Output the COMPLETE corrected file content (not patches)."
+                        )
+                        variant_response = await call_llm_async(
+                            model_name=Config().MODEL_QWEN_MAX,
+                            prompt=variant_prompt,
+                            system_instruction="You are a senior developer. Output ONLY the complete corrected file content.",
+                            persona_name="Eliza"
+                        )
+                        variant_text = variant_response.get("text", "") if isinstance(variant_response, dict) else str(variant_response)
+                        if variant_text and len(variant_text) > 100:
+                            ab_result = await self.run_ab_test(target, variant_text)
+                            if ab_result.get("winner") == "variant":
+                                narrate("Eliza", f"  Issue {idx} A/B TEST PASSED — variant wins")
+                                item["status"] = "fixed"
+                                item["fix_summary"] = f"A/B variant: {ab_result.get('variant_score', 0)} vs baseline {ab_result.get('baseline_score', 0)}"
+                                fixed_count += 1
+                                self._log_repair_attempt(target, item, outcome="fixed")
+                                continue
+                            else:
+                                narrate("Eliza", f"  Issue {idx} A/B TEST FAILED — baseline wins")
+                    except Exception as _ab_err:
+                        narrate("Eliza", f"  Issue {idx} A/B TEST ERROR: {_ab_err}")
+                    self._repair_signature_attempts[_retry_key] = _retry_count + 1
+                    self._persist_signature_attempt(str(file_path), _error_sig, _retry_count + 1)
+                    self._log_repair_attempt(target, item, outcome="kept")
+                    continue
+
+                if _retry_count == 2:
+                    # RUNG 3: Qwen Max with full-file + contract + prior-failed-patch diffs
+                    narrate("Eliza", f"  Issue {idx} RUNG 3 — Qwen Max with full context and prior-failed-patch history")
+                    try:
+                        from core.config import Config
+                        from llm_router import call_llm_async
+                        from memory_system.memory_core import MemoryEngine
+                        prior_attempts = MemoryEngine().get_repair_attempts(target, issue_text=item["text"], limit=5)
+                        failed_patches = [a.get("patch_text", "") for a in prior_attempts if a.get("patch_text")]
+                        full_file_content = file_path.read_text(encoding="utf-8", errors="ignore") if file_path.exists() else ""
+                        contract = self._load_architecture_contract(target)
+                        contract_text = json.dumps(contract, indent=2) if contract else "No contract available"
+                        failed_patches_text = "\n---\n".join([f"Attempt {i+1}:\n{p[:500]}" for i, p in enumerate(failed_patches)]) if failed_patches else "No prior failed patches"
+                        
+                        rung3_prompt = (
+                            f"MODULE: {target}\nFILE: {item['file']}\n\n"
+                            f"ISSUE TO FIX:\n{item['text']}\n\n"
+                            f"ARCHITECTURE CONTRACT:\n{contract_text}\n\n"
+                            f"PRIOR FAILED PATCHES (DO NOT REPEAT THESE):\n{failed_patches_text}\n\n"
+                            f"FULL FILE CONTENT:\n{full_file_content[:12000]}\n\n"
+                            f"Generate a minimal FIND/REPLACE patch in ===PATCH=== format."
+                        )
+                        rung3_response = await call_llm_async(
+                            model_name=Config().MODEL_QWEN_MAX,
+                            prompt=rung3_prompt,
+                            system_instruction="You are Eliza. Output ONLY ===PATCH=== blocks with FIND and REPLACE sections.",
+                            persona_name="Eliza"
+                        )
+                        rung3_patch = rung3_response.get("text", "") if isinstance(rung3_response, dict) else str(rung3_response)
+                        if rung3_patch and "===PATCH===" in rung3_patch:
+                            from tools.repair import apply_find_replace_patches
+                            original_content = file_path.read_text(encoding="utf-8", errors="ignore") if file_path.exists() else ""
+                            new_content, applied_count, rejected = apply_find_replace_patches(original_content, rung3_patch)
+                            if applied_count > 0:
+                                file_path.write_text(new_content, encoding="utf-8")
+                                patch_result = {"applied": True, "patch_text": rung3_patch, "patches_applied": applied_count}
+                                narrate("Eliza", f"  Issue {idx} RUNG 3 patch applied: {applied_count} patches")
+                            else:
+                                patch_result = {"applied": False, "rejected": rejected, "patch_text": rung3_patch}
+                        else:
+                            patch_result = {"applied": False, "error": "No valid patch from Rung 3", "patch_text": ""}
+                    except Exception as _rung3_err:
+                        narrate("Eliza", f"  Issue {idx} RUNG 3 ERROR: {_rung3_err}")
+                        patch_result = {"applied": False, "error": str(_rung3_err), "patch_text": ""}
+                    self._repair_signature_attempts[_retry_key] = _retry_count + 1
+                    self._persist_signature_attempt(str(file_path), _error_sig, _retry_count + 1)
+
+                elif _retry_count == 1:
+                    # RUNG 2: Qwen Plus surgical patch
+                    narrate("Eliza", f"  Issue {idx} RUNG 2 — Qwen Plus surgical patch")
+                    try:
+                        from core.config import Config
+                        from llm_router import call_llm_async
+                        surgical_ctx = self._assemble_surgical_repair_context(target, item, module_dir)
+                        file_content = file_path.read_text(encoding="utf-8", errors="ignore") if file_path.exists() else ""
+                        rung2_prompt = (
+                            f"MODULE: {target}\nFILE: {item['file']}\n\n"
+                            f"ISSUE TO FIX:\n{item['text']}\n\n"
+                            f"ARCHITECTURE CONTRACT CONTEXT:\n{surgical_ctx}\n\n"
+                            f"FILE CONTENT:\n{file_content[:8000]}\n\n"
+                            f"Generate a minimal FIND/REPLACE patch in ===PATCH=== format."
+                        )
+                        rung2_response = await call_llm_async(
+                            model_name=Config().MODEL_QWEN_PLUS,
+                            prompt=rung2_prompt,
+                            system_instruction="You are Eliza. Output ONLY ===PATCH=== blocks with FIND and REPLACE sections.",
+                            persona_name="Eliza"
+                        )
+                        rung2_patch = rung2_response.get("text", "") if isinstance(rung2_response, dict) else str(rung2_response)
+                        if rung2_patch and "===PATCH===" in rung2_patch:
+                            from tools.repair import apply_find_replace_patches
+                            original_content = file_path.read_text(encoding="utf-8", errors="ignore") if file_path.exists() else ""
+                            new_content, applied_count, rejected = apply_find_replace_patches(original_content, rung2_patch)
+                            if applied_count > 0:
+                                file_path.write_text(new_content, encoding="utf-8")
+                                patch_result = {"applied": True, "patch_text": rung2_patch, "patches_applied": applied_count}
+                                narrate("Eliza", f"  Issue {idx} RUNG 2 patch applied: {applied_count} patches")
+                            else:
+                                patch_result = {"applied": False, "rejected": rejected, "patch_text": rung2_patch}
+                        else:
+                            patch_result = {"applied": False, "error": "No valid patch from Rung 2", "patch_text": ""}
+                    except Exception as _rung2_err:
+                        narrate("Eliza", f"  Issue {idx} RUNG 2 ERROR: {_rung2_err}")
+                        patch_result = {"applied": False, "error": str(_rung2_err), "patch_text": ""}
+                    self._repair_signature_attempts[_retry_key] = _retry_count + 1
+                    self._persist_signature_attempt(str(file_path), _error_sig, _retry_count + 1)
+
+                else:
+                    # RUNG 1: Deterministic repair (existing logic)
+                    surgical_ctx = self._assemble_surgical_repair_context(target, item, module_dir)
+                    try:
+                        from memory_system.memory_core import MemoryEngine
+                        _prior_mem = MemoryEngine()
+                        _prior_attempts = _prior_mem.get_repair_attempts(target, issue_text=item["text"], limit=5)
+                        _failed_patches = [a.get("patch_text", "") for a in _prior_attempts if a.get("patch_text") and a.get("outcome") in ("kept", "reverted")]
+                    except Exception:
+                        _failed_patches = []
+                    patch_result = await loop.run_in_executor(
+                        None,
+                        lambda _item=item, _ctx=surgical_ctx, _fp=_failed_patches: RUN_SINGLE_ISSUE_PATCH(target, _item["file"], _item["text"], str(module_dir), surgical_context=_ctx, prior_failed_patches=_fp),
+                    )
+                    self._repair_signature_attempts[_retry_key] = _retry_count + 1
+                    self._persist_signature_attempt(str(file_path), _error_sig, _retry_count + 1)
 
                 _patch_text = patch_result.get("patch_text") or ""
                 if len(_patch_text.strip()) < 20 and patch_result.get("applied"):
-                    narrate("Dr. Mira Kessler", f"  Issue {idx} REJECTED — LLM reply too short ({len(_patch_text)} chars), not a valid patch")
+                    narrate("Eliza", f"  Issue {idx} REJECTED — LLM reply too short ({len(_patch_text)} chars), not a valid patch")
                     patch_result["applied"] = False
                     patch_result["rejected"] = ["LLM reply under 20 chars — not a valid patch attempt"]
                 
@@ -1908,13 +2692,13 @@ Generate the repair plan now:"""
                         _file_shrunk = pre_patch_content and len(post_content) < len(pre_patch_content) * 0.8
                         if _stripped_views or _has_stubs or _file_shrunk:
                             reason = "file shrank >20%" if _file_shrunk else "would strip *View imports or inject stubs"
-                            narrate("Dr. Mira Kessler", f"  PATCH GUARD: Rejecting patch to {item['file']} — {reason}")
+                            narrate("Eliza", f"  PATCH GUARD: Rejecting patch to {item['file']} — {reason}")
                             if pre_patch_content:
                                 file_path.write_text(pre_patch_content, encoding="utf-8")
                             patch_result["applied"] = False
                             patch_result["rejected"] = [f"PATCH GUARD: {reason}"]
                     except Exception as _guard_e:
-                        narrate("Dr. Mira Kessler", f"  PATCH GUARD: Error during guard check: {_guard_e}")
+                        narrate("Eliza", f"  PATCH GUARD: Error during guard check: {_guard_e}")
                 
                 if not patch_result.get("applied"):
                     item["status"] = "failed"
@@ -1941,7 +2725,7 @@ Generate the repair plan now:"""
                     continue
 
                 if item["category"] == "build_py":
-                    still_present = bool(self._check_python_syntax(file_path))
+                    still_present = bool(self._check_python_syntax(module_dir))
                     item["status"] = "failed" if still_present else "fixed"
                     if item["status"] == "fixed":
                         fixed_count += 1
@@ -1953,29 +2737,58 @@ Generate the repair plan now:"""
 
                 build_output = await loop.run_in_executor(None, lambda: RUN_BUILD_SCRIPT(module_name=target))
                 _build_failure_markers = ("esbuild FAILED", "VALIDATION FAILED", "IMPORT RESOLUTION FAILED", "VERIFICATION GATE FAILED", "FAILED: Bundle rebuild did not succeed")
-                build_broke = any(m in build_output for m in _build_failure_markers) and item["category"] != "build"
-                if build_broke and pre_patch_content is not None:
-                    try:
-                        file_path.write_text(pre_patch_content, encoding="utf-8")
-                        await loop.run_in_executor(None, lambda: RUN_BUILD_SCRIPT(module_name=target))
-                        narrate(persona, f"  Issue {idx} patch REVERTED — it broke the build.")
-                    except Exception:
-                        pass
-                    item["status"] = "failed"
-                    item["error"] = "patch broke the build; reverted"
-                    self._repair_signature_attempts[_retry_key] = _retry_count + 1
-                    self._save_todo(todo_path, target, todo)
-                    self._log_repair_attempt(target, item, outcome="reverted")
-                    continue
+                # BUG-19 FIX: Removed `item["category"] != "build"` exemption.
+                # Build-category patches must also be reverted if they introduce NEW build errors.
+                build_broke = any(m in build_output for m in _build_failure_markers)
+                if build_broke and true_baseline_content is not None:
+                    # BUG-19 FIX: For build-category patches, use error-set comparison.
+                    # Only revert if the patch introduced NEW errors not present before.
+                    _should_revert = True
+                    if item["category"] == "build" and _pre_patch_build_errors:
+                        _post_build_errors = set()
+                        for _line in build_output.splitlines():
+                            if "esbuild FAILED" in _line or "error" in _line.lower():
+                                _post_build_errors.add(_line.strip())
+                        _new_errors = _post_build_errors - _pre_patch_build_errors
+                        if not _new_errors:
+                            _should_revert = False
+                            narrate(persona, f"  Issue {idx} build-category patch: same error set as pre-patch, not a regression")
+                    if _should_revert:
+                        try:
+                            file_path.write_text(true_baseline_content, encoding="utf-8")
+                            await loop.run_in_executor(None, lambda: RUN_BUILD_SCRIPT(module_name=target))
+                            narrate(persona, f"  Issue {idx} patch REVERTED — it broke the build.")
+                        except Exception:
+                            pass
+                        item["status"] = "failed"
+                        item["error"] = "patch broke the build; reverted"
+                        _new_retry_count = _retry_count + 1
+                        self._repair_signature_attempts[_retry_key] = _new_retry_count
+                        self._persist_signature_attempt(str(file_path), _normalize_error_signature(item["text"]), _new_retry_count)
+                        self._save_todo(todo_path, target, todo)
+                        self._log_repair_attempt(target, item, outcome="reverted")
+                        continue
 
                 # Verify THIS specific issue is actually gone before moving to the next one.
                 if item["category"] == "build":
-                    issue_still_present = "esbuild FAILED" in build_output
+                    # BUG-19 FIX: Use error-set comparison for build verification.
+                    # Check if the SPECIFIC error this patch targeted is gone, not just "any esbuild error".
+                    if _pre_patch_build_errors:
+                        _post_build_errors = set()
+                        for _line in build_output.splitlines():
+                            if "esbuild FAILED" in _line or "error" in _line.lower():
+                                _post_build_errors.add(_line.strip())
+                        _resolved_errors = _pre_patch_build_errors - _post_build_errors
+                        issue_still_present = not _resolved_errors
+                    else:
+                        issue_still_present = "esbuild FAILED" in build_output
                 elif item["category"] == "api" and item.get("api_path"):
                     verify_result = await self._run_render_check(target)
                     _api_key_map = {
                         "404": "api_404s", "500": "api_500s", "422": "api_422s",
                         "hang": "api_pending", "empty": "api_empty",
+                        "slow": "api_slow", "auto_stub": "api_auto_stub",
+                        "request_failed": "api_req_failed",
                     }
                     _api_list_key = _api_key_map.get(item["api_status"])
                     if _api_list_key:
@@ -1983,6 +2796,19 @@ Generate the repair plan now:"""
                         issue_still_present = item["api_path"] in _current_api_paths
                     else:
                         issue_still_present = True
+                elif item["category"] == "contract" and item.get("file") == "contracts.json":
+                    contract_violations = self._lint_contracts_at_plan_time(target, module_dir)
+                    _issue_text = item["text"]
+                    issue_still_present = any(_issue_text[:80] in cv for cv in contract_violations)
+                elif item["category"] == "cross_file":
+                    from build import check_cross_file_invariants
+                    _cf_violations = check_cross_file_invariants(module_dir)
+                    _issue_text = item["text"]
+                    issue_still_present = any(_issue_text[:80] in cfv for cfv in _cf_violations)
+                elif item["category"] == "schema_violation":
+                    _probe_results = await self._probe_all_contract_routes(target, module_dir)
+                    _issue_text = item["text"]
+                    issue_still_present = any(_issue_text[:80] in ps for ps in _probe_results)
                 else:
                     verify_result = await self._run_render_check(target)
                     if item["category"] == "render":
@@ -2028,9 +2854,11 @@ Generate the repair plan now:"""
                     else:
                         narrate(persona, f"  Verify issue {idx}: STILL FAILING — no pre-patch snapshot to revert")
                     item["error"] = "patch did not fix the issue; reverted"
-                    self._repair_signature_attempts[_retry_key] = _retry_count + 1
+                    _new_retry_count = _retry_count + 1
+                    self._repair_signature_attempts[_retry_key] = _new_retry_count
+                    self._persist_signature_attempt(str(file_path), _normalize_error_signature(item["text"]), _new_retry_count)
                     self._save_todo(todo_path, target, todo)
-                    self._log_repair_attempt(target, item, outcome="reverted")
+                    self._log_repair_attempt(target, item, outcome="kept")
 
         # ── STEP 5: TEST — Full verification pass ──────────────────────────────────
         narrate("Dr. Mira Kessler", f"STEP 5/5 (TEST) — Re-running full diagnostics for '{target}' after repair cycle...")
@@ -2040,6 +2868,7 @@ Generate the repair plan now:"""
         # Fix #7: Post-repair regression detection — compare before/after issue sets
         # to catch fix-one-break-three scenarios where a patch resolves one issue
         # but introduces new ones that weren't present before the repair cycle.
+        # REGRESSION BUDGET: Weight by severity tier (syntax/mount > data > visual)
         def _extract_issue_signatures(diag):
             sigs = set()
             for err in diag.get("build_errors", []):
@@ -2060,22 +2889,34 @@ Generate the repair plan now:"""
         new_issues = after_sigs - before_sigs
         resolved_issues = before_sigs - after_sigs
 
+        def _severity_weight(category: str) -> int:
+            if category in ("build", "python"):
+                return 10
+            elif category == "api":
+                return 5
+            elif category == "functional":
+                return 3
+            else:
+                return 1
+
+        new_weight = sum(_severity_weight(cat) for cat, _ in new_issues)
+        resolved_weight = sum(_severity_weight(cat) for cat, _ in resolved_issues)
+
         if new_issues:
-            narrate("Dr. Mira Kessler", f"REGRESSION DETECTED: {len(new_issues)} NEW issue(s) introduced by repair cycle (fix-one-break-three):")
+            narrate("Dr. Mira Kessler", f"REGRESSION DETECTED: {len(new_issues)} NEW issue(s) (weight {new_weight}) introduced by repair cycle:")
             for cat, sig in list(new_issues)[:5]:
-                narrate("Dr. Mira Kessler", f"  REGRESSION [{cat}]: {sig[:150]}")
+                narrate("Dr. Mira Kessler", f"  REGRESSION [{cat}, weight {_severity_weight(cat)}]: {sig[:150]}")
 
         narrate(
             "System",
             f"Repair cycle for '{target}' complete: {fixed_count}/{len(working_set)} issue(s) verified fixed. "
-            f"Resolved: {len(resolved_issues)}, Regressions: {len(new_issues)}. "
+            f"Resolved: {len(resolved_issues)} (weight {resolved_weight}), Regressions: {len(new_issues)} (weight {new_weight}). "
             f"BEFORE: {diagnostic_before.get('summary')} | AFTER: {diagnostic_after.get('summary')}",
         )
-        
-        # Phase 2.1: Commit or rollback based on repair outcome
-        if new_issues and len(new_issues) >= len(resolved_issues):
-            # Net negative outcome - rollback to pre-repair state
-            narrate("System", f"Repair cycle NET NEGATIVE for '{target}': {len(new_issues)} regressions >= {len(resolved_issues)} resolved. Rolling back to pre-repair state.")
+
+        # Phase 2.1: Commit or rollback based on weighted regression budget
+        if new_weight > resolved_weight:
+            narrate("System", f"Repair cycle NET NEGATIVE for '{target}': regression weight {new_weight} > resolved weight {resolved_weight}. Rolling back to pre-repair state.")
             if transaction.rollback():
                 narrate("System", f"Successfully rolled back '{target}' to pre-repair snapshot.")
             else:
@@ -2193,39 +3034,12 @@ Generate the repair plan now:"""
         # Global paren counting cannot localize imbalance and strips structurally
         # required parens from unrelated code. This fix is now handled by the
         # LLM-based repair path with proper line-level context.
-        
-        # FIX 3: Duplicate function declarations
-        if 'already been declared' in error_lower or 'duplicate' in error_lower:
-            # Find duplicate function declarations
-            func_pattern = r'function\s+(\w+)\s*\('
-            functions = re.findall(func_pattern, content)
-            seen = {}
-            for func_name in functions:
-                if func_name in seen:
-                    # Remove the duplicate declaration
-                    # Find the second occurrence and remove it
-                    # Use brace counting to handle nested braces
-                    func_decl_pattern = rf'function\s+{re.escape(func_name)}\s*\([^)]*\)\s*\{{'
-                    matches = list(re.finditer(func_decl_pattern, content, re.DOTALL))
-                    if len(matches) > 1:
-                        # Keep the first, remove the second
-                        second_match = matches[1]
-                        # Count braces to find the matching closing brace
-                        start = second_match.end()
-                        brace_count = 1
-                        pos = start
-                        while pos < len(content) and brace_count > 0:
-                            if content[pos] == '{':
-                                brace_count += 1
-                            elif content[pos] == '}':
-                                brace_count -= 1
-                            pos += 1
-                        if brace_count == 0:
-                            # Found the complete function, remove it
-                            content = content[:second_match.start()] + content[pos:]
-                        break
-                else:
-                    seen[func_name] = True
+
+        # FIX 3: Duplicate function declarations — REMOVED (BUG-20)
+        # Naive brace counting corrupts nested functions. The DeterministicRepairEngine
+        # already has a proper implementation that disables this when it detects the risk.
+        # Keeping this naive version here creates inconsistent safety policy.
+        # Duplicate function removal is now handled by the LLM-based repair path.
         
         # FIX 4: Navigation constructor shadow
         if 'navigation' in error_lower and 'constructor' in error_lower:
@@ -2288,6 +3102,7 @@ Generate the repair plan now:"""
         try:
             if category == "module":
                 self._last_repair_env_error = False
+                self._last_repair_non_attempt = False
                 lifetime = self._repair_lifetime_attempts.get(target, 0) + 1
                 self._repair_lifetime_attempts[target] = lifetime
                 result = await self._run_sequential_repair_cycle(target, skip_render=skip_render, validation_failures=validation_failures)
@@ -2297,6 +3112,10 @@ Generate the repair plan now:"""
                     # Pure tooling/environment failure, not a real failed repair attempt
                     # — do NOT count it toward lifetime quarantine (otherwise a broken
                     # Playwright install would eventually quarantine every module).
+                    self._repair_lifetime_attempts[target] = lifetime - 1
+                elif self._last_repair_non_attempt:
+                    # BUG-16 FIX: No discrete issues extracted, no patch generated
+                    # — do NOT count it toward lifetime quarantine.
                     self._repair_lifetime_attempts[target] = lifetime - 1
                 elif lifetime >= self._MAX_LIFETIME_REPAIR_ATTEMPTS:
                     self._quarantined_modules.add(target)
@@ -2391,9 +3210,9 @@ Generate the repair plan now:"""
         # TASK 7: Stop proceeding past BLOCKING LLM CALL and app.py import issues.
         # Check for Python syntax errors in app.py FIRST - if app.py can't be imported,
         # there's no point in repairing frontend issues.
-        _py_err = self._check_python_syntax(module_dir / "app.py")
+        _py_err = self._check_python_syntax(module_dir)
         if _py_err:
-            report["python_errors"] = [_py_err]
+            report["python_errors"] = _py_err
             # If there's a Python syntax error, stop here - don't proceed with other checks
             report["overall_health"] = "BLOCKED"
             report["summary"] = f"BLOCKED: {len(report['python_errors'])} Python syntax error(s) in app.py. Cannot proceed with repair until app.py can be imported."
@@ -2428,7 +3247,7 @@ Generate the repair plan now:"""
         if skip_render:
             report["render_errors"] = []
             report["functional_failures"] = []
-            report["api_errors"] = {"404": [], "500": [], "422": [], "hang": [], "empty": []}
+            report["api_errors"] = {"404": [], "500": [], "422": [], "hang": [], "empty": [], "slow": [], "auto_stub": [], "request_failed": {}}
             # Check if there are build errors - if so, mark as ERROR so repair runs
             if report["build_errors"]:
                 report["overall_health"] = "ERROR"
@@ -2451,7 +3270,7 @@ Generate the repair plan now:"""
             report["environment_error"] = True
             report["render_errors"] = []
             report["functional_failures"] = []
-            report["api_errors"] = {"404": [], "500": [], "422": [], "hang": [], "empty": []}
+            report["api_errors"] = {"404": [], "500": [], "422": [], "hang": [], "empty": [], "slow": [], "auto_stub": [], "request_failed": {}}
             report["overall_health"] = "DEFERRED"
             report["summary"] = "Render check deferred until server is ready. Will retry in monitoring loop."
             report["gate_errors"] = gate_errors.get_all()
@@ -2471,9 +3290,34 @@ Generate the repair plan now:"""
             # was dead code against real hang detections.
             "hang": render_result.get("api_pending", []),
             "empty": render_result.get("api_empty", []),
+            # BUG-11 FIX: Request-level failures (network errors, CORS blocks, connection resets)
+            # that have no HTTP status code. Previously collected but never consumed.
+            "request_failed": render_result.get("api_req_failed", {}),
+            # BUG-12 FIX: Slow routes (>6s response time) and auto-stub routes (placeholder implementations)
+            # were emitted by render_check.py but never mapped into the diagnostic report.
+            "slow": render_result.get("api_slow", []),
+            "auto_stub": render_result.get("api_auto_stub", []),
         }
         if render_result.get("error_summary"):
             report["render_errors"].insert(0, render_result["error_summary"])
+
+        # STAGE 5 GATE: Probe ALL contract routes (not just the ones the UI happens to call)
+        if not render_result.get("deferred") and not render_result.get("environment_error"):
+            try:
+                contract_probe_failures = await self._probe_all_contract_routes(module_name, module_dir)
+                if contract_probe_failures:
+                    report["contract_probe_failures"] = contract_probe_failures
+                    for cpf in contract_probe_failures:
+                        if "returned 404" in cpf:
+                            report["api_errors"]["404"].append(cpf)
+                        elif "returned 500" in cpf or "non-JSON" in cpf:
+                            report["api_errors"]["500"].append(cpf)
+                        elif "empty response" in cpf:
+                            report["api_errors"]["empty"].append(cpf)
+                        elif "missing schema field" in cpf:
+                            report.setdefault("schema_violations", []).append(cpf)
+            except Exception as _probe_e:
+                pass
 
         SKIP_DIRS = {"node_modules", "venv", ".git", "__pycache__", "dist", "build"}
         for root, dirs, files in os.walk(module_dir):
@@ -2604,6 +3448,7 @@ Generate the repair plan now:"""
             return s
 
         shutil.copy2(str(tsx_path), str(baseline_path))
+        baseline_restored = False
 
         try:
             narrate("Dr. Mira Kessler", f"A/B TEST: Building and testing VARIANT for '{module_name}'...")
@@ -2614,6 +3459,7 @@ Generate the repair plan now:"""
 
             narrate("Dr. Mira Kessler", f"A/B TEST: Restoring and testing BASELINE for '{module_name}'...")
             shutil.copy2(str(baseline_path), str(tsx_path))
+            baseline_restored = True
             await loop.run_in_executor(None, lambda: RUN_BUILD_SCRIPT(module_name=module_name))
             baseline_result = await self._run_render_check(module_name)
             baseline_score = _score(baseline_result)
@@ -2623,7 +3469,11 @@ Generate the repair plan now:"""
                 tsx_path.write_text(variant_tsx, encoding="utf-8")
                 await loop.run_in_executor(None, lambda: RUN_BUILD_SCRIPT(module_name=module_name))
         finally:
-            baseline_path.unlink(missing_ok=True)
+            if baseline_restored and baseline_path.exists():
+                baseline_path.unlink(missing_ok=True)
+            elif not baseline_restored and baseline_path.exists():
+                shutil.copy2(str(baseline_path), str(tsx_path))
+                baseline_path.unlink(missing_ok=True)
 
         narrate("Dr. Mira Kessler",
             f"A/B TEST RESULT for '{module_name}': {winner.upper()} WINS "

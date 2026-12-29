@@ -114,8 +114,11 @@ class HistoryManager:
         if self.history:
             context += "### ACTIVE CHAT HISTORY ###\n"
             for msg in self.history:
+                content = msg['content']
+                if "ERROR:" in content and ("timeout" in content.lower() or "exceeded" in content.lower()):
+                    continue
                 sig_info = f" [TS: {msg['thought_signature']}]" if msg.get('thought_signature') else ""
-                context += f"{msg['role'].upper()}: {msg['content']}{sig_info}\n"
+                context += f"{msg['role'].upper()}: {content}{sig_info}\n"
         
         return context
 

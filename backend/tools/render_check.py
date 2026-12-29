@@ -647,6 +647,7 @@ async def check_module_renders(module_name: str, port: int = None, timeout_ms: i
         "rendered": False,
         "root_html_length": 0,
         "console_errors": [],
+        "console_warnings": [],
         "error_summary": "",
         "page_title": "",
         "functional": {},
@@ -655,6 +656,7 @@ async def check_module_renders(module_name: str, port: int = None, timeout_ms: i
         "api_500s": [],
         "api_422s": [],
         "api_empty": [],
+        "api_req_failed": {},
         # True ONLY when the render check itself could not run (Playwright missing,
         # browser binary missing, browser launch crash) — a tooling/environment
         # problem, NOT evidence that the module's generated code is broken. Callers
@@ -712,6 +714,7 @@ async def check_module_renders(module_name: str, port: int = None, timeout_ms: i
 
     try:
         console_errors = []
+        console_warnings = []
         api_404s = []
         api_500s = []
         api_422s = []
@@ -749,11 +752,13 @@ async def check_module_renders(module_name: str, port: int = None, timeout_ms: i
             return p
 
         def _on_console(msg):
-            if msg.type in ("error", "warning"):
-                text = msg.text
-                if "cdn.tailwindcss.com should not be used in production" in text:
-                    return
-                console_errors.append(f"[{msg.type}] {text}")
+            text = msg.text
+            if "cdn.tailwindcss.com should not be used in production" in text:
+                return
+            if msg.type == "error":
+                console_errors.append(f"[error] {text}")
+            elif msg.type == "warning":
+                console_warnings.append(f"[warning] {text}")
 
         def _on_page_error(error):
             console_errors.append(f"[uncaught] {error.message if hasattr(error, 'message') else str(error)}")
@@ -807,6 +812,7 @@ async def check_module_renders(module_name: str, port: int = None, timeout_ms: i
         except Exception as nav_err:
             result["error_summary"] = f"Navigation failed: {nav_err}"
             result["console_errors"] = console_errors
+            result["console_warnings"] = console_warnings
             narrate("Dr. Mira Kessler", f"Render check FAILED: could not load page — {nav_err}")
             return result
 
@@ -840,6 +846,7 @@ async def check_module_renders(module_name: str, port: int = None, timeout_ms: i
 
         result["root_html_length"] = root_info.get("htmlLength", 0)
         result["console_errors"] = console_errors
+        result["console_warnings"] = console_warnings
         result["page_title"] = await page.title()
 
         if not root_info.get("exists"):
@@ -1280,6 +1287,28 @@ async def check_module_renders(module_name: str, port: int = None, timeout_ms: i
                 + ", ".join(f"/{p} ({api_req_done[p]:.0f}s)" for p in _slow[:8])
                 + ". A page-load data route must respond in well under a second; move any LLM/heavy "
                 "work to an on-demand /ai/... button route."
+            )
+
+        # NETWORK FAILURE DETECTION: report any /api/ requests that failed at the network level
+        # (CORS blocks, connection resets, DNS failures, timeouts before response). These are
+        # distinct from HTTP status errors (404/500/422) because no response was received at all.
+        # Common causes: backend server crashed mid-request, CORS misconfiguration, firewall
+        # blocking, or network interruption during the request lifecycle.
+        result["api_req_failed"] = api_req_failed
+        if api_req_failed:
+            failure_details = []
+            for path, failure_text in sorted(api_req_failed.items())[:8]:
+                detail = f"/{path}"
+                if failure_text:
+                    detail += f" ({failure_text})"
+                failure_details.append(detail)
+            functional_failures.append(
+                f"API NETWORK FAILURE: {len(api_req_failed)} backend route(s) failed at the network level "
+                f"— no HTTP response received (CORS block, connection reset, DNS failure, or timeout): "
+                + ", ".join(failure_details)
+                + ". These routes never reached the backend handler. Check: (1) backend server is running "
+                "and accessible, (2) CORS headers are configured correctly in main.py, (3) no firewall "
+                "or proxy is blocking the connection, (4) request timeout is not too short for slow routes."
             )
 
         # STUCK-VIEW DETECTION: after all waits + nav clicks, if the visible page text is still

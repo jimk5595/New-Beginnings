@@ -100,12 +100,16 @@ def get_files_for_rule(rule: Dict, module_dir: Path, blob: Dict[str, str]) -> Li
     
     # Backend rules
     if target == 'app.py':
-        # Check app.py and all route files
+        # Check app.py and all route files (both *_routes.py and routers/*.py)
         files = ['app.py']
         
-        # Add domain route files if they exist
+        # Add domain route files if they exist (old format)
         all_route_files = [f for f in blob.keys() if f.endswith('_routes.py')]
         files.extend(all_route_files)
+        
+        # Add routers/*.py files (new split architecture format)
+        router_files = [f for f in blob.keys() if f.startswith('routers/') and f.endswith('.py') and f != 'routers/__init__.py']
+        files.extend(router_files)
         
         return files
     
@@ -118,10 +122,16 @@ def get_files_for_rule(rule: Dict, module_dir: Path, blob: Dict[str, str]) -> Li
         for domain in page_scope:
             view_files = get_domain_view_files(module_dir, domain)
             files.extend(view_files)
+            # Also include component files for this domain
+            component_files = [f for f in blob.keys() if f.startswith(f'components/{domain}/') and f.endswith('.tsx')]
+            files.extend(component_files)
     else:
         # Check all view files from manifest
         all_view_files = get_domain_view_files(module_dir)
         files.extend(all_view_files)
+        # Also include all component files
+        component_files = [f for f in blob.keys() if f.startswith('components/') and f.endswith('.tsx')]
+        files.extend(component_files)
     
     # Filter to only files that exist in blob
     files = [f for f in files if f in blob]

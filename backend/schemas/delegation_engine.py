@@ -51,8 +51,8 @@ class DelegationEngine:
             "integration": "caleb_monroe",
             "validation": "mira_kessler",
             "debugging": "alex_rivera",
-            "repair": "alex_rivera",
-            "patch": "alex_rivera",
+            "repair": "eliza",
+            "patch": "eliza",
             "expansion": "alex_rivera"
         }
         
@@ -98,15 +98,16 @@ class DelegationEngine:
             return {
                 "task_type": "repair",
                 "rules": {
-                    "must_use_modules_root": True,
-                    "strict_prefix": "backend/modules/",
+                    "must_use_modules_root": False,  # Platform repairs can modify core files
+                    "strict_prefix": "",  # No prefix restriction for platform repairs
                     "mandatory_contract": True
                 },
                 "instructions": (
-                    "Perform a targeted repair on the specified module. Analyze the failure (e.g., Build Guard failure) and fix the root cause. "
-                    "Do NOT overwrite unrelated logic. Maintain high-fidelity standards."
+                    "Perform a targeted repair. For platform-level repairs (files in backend/core/, backend/tools/, backend/build.py, etc.), "
+                    "you have FULL ACCESS to modify core infrastructure files. For module-level repairs, restrict changes to backend/modules/<module_name>/. "
+                    "Analyze the failure and fix the root cause. Do NOT overwrite unrelated logic. Maintain high-fidelity standards."
                 ),
-                "delegate_to": "alex_rivera"
+                "delegate_to": "eliza"
             }
 
         # BUILD & EXPANSION TASK HANDLER (Delegated to specialized Sequential Build Engine in llm_router.py)

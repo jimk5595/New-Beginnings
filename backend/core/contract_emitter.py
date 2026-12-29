@@ -19,7 +19,8 @@ class ContractEmitter:
             "routes": [],
             "views": [],
             "fetch_sites": [],
-            "field_mappings": {}
+            "field_mappings": {},
+            "env_keys": []
         }
     
     def emit_from_plan(self, plan: Dict[str, Any]) -> Dict[str, Any]:
@@ -43,6 +44,10 @@ class ContractEmitter:
         if "fetch_sites" in plan:
             for fetch_spec in plan["fetch_sites"]:
                 self._add_fetch_site(fetch_spec)
+        
+        # Extract env keys from plan
+        if "env_keys" in plan:
+            self.contract["env_keys"] = plan["env_keys"]
         
         # Build field mappings
         self._build_field_mappings()

@@ -91,7 +91,7 @@ class QwenProvider(BaseProvider):
             "Content-Type": "application/json",
         }
 
-        timeout = httpx.Timeout(connect=30.0, read=180.0, write=30.0, pool=30.0)
+        timeout = httpx.Timeout(connect=30.0, read=1200.0, write=30.0, pool=30.0)
         max_retries = 4
         backoff = 5
 
@@ -170,7 +170,9 @@ class QwenProvider(BaseProvider):
                         except Exception as e:
                             if attempt < max_retries - 1:
                                 wait = backoff * (2 ** attempt)
-                                logger.warning(f"Qwen tool-call error on attempt {attempt + 1}: {e}. Retrying in {wait}s...")
+                                error_type = type(e).__name__
+                                error_msg = str(e) if str(e) else repr(e)
+                                logger.warning(f"Qwen tool-call error on attempt {attempt + 1}: {error_type}: {error_msg}. Retrying in {wait}s...")
                                 await asyncio.sleep(wait)
                             else:
                                 raise

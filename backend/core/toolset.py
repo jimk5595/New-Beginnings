@@ -7,12 +7,20 @@ from tools.repair import RUN_REPAIR_TASK
 from tools.integration import RUN_INTEGRATION_TASK
 from tools.system_health import run_system_health_check
 from tools.project_map import ProjectMap
+from persona_logger import narrate
 
 logger = logging.getLogger("Toolset")
 config = Config()
 
 def tool_run_expansion(task_text: str, module_name: str = None) -> str:
     """Creates a new module directory structure based on the task description."""
+    from core.task_scope import get_current_task_category
+    category = get_current_task_category()
+    if category in ("repair", "patch"):
+        return (
+            f"BLOCKED: RUN_EXPANSION_TASK is disabled during {category} operations. "
+            f"Use FS_WRITE_FILE to edit core files directly. Do NOT create modules for platform repairs."
+        )
     return RUN_EXPANSION_TASK(task_text, module_name=module_name)
 
 def tool_run_repair(repair_text: str) -> str:
@@ -68,6 +76,12 @@ def FS_WRITE_FILE(path: str, content: str) -> str:
     try:
         from eliza_file_guard import audit_file_operation
         audit_file_operation(path)
+        from core.task_scope import get_current_task_category
+        category = get_current_task_category()
+        _norm_path = path.replace('\\', '/').lower()
+        if category in ("repair", "patch") and "backend/modules/" in _norm_path:
+            narrate("Eliza", f"REPAIR GUARD: Blocked FS_WRITE_FILE to module path '{path}' during {category} task. Use RUN_REPAIR_TASK or RUN_SINGLE_ISSUE_PATCH instead.")
+            return f"BLOCKED: Cannot write to module paths during {category} operations. Use RUN_REPAIR_TASK for module repairs or RUN_SINGLE_ISSUE_PATCH for surgical fixes."
         project_root = str(ProjectMap().root_dir).replace('\\', '/')
         full_path = os.path.join(project_root, path).replace('\\', '/')
         os.makedirs(os.path.dirname(full_path), exist_ok=True)
@@ -82,6 +96,12 @@ def FS_APPEND_FILE(path: str, content: str) -> str:
     try:
         from eliza_file_guard import audit_file_operation
         audit_file_operation(path)
+        from core.task_scope import get_current_task_category
+        category = get_current_task_category()
+        _norm_path = path.replace('\\', '/').lower()
+        if category in ("repair", "patch") and "backend/modules/" in _norm_path:
+            narrate("Eliza", f"REPAIR GUARD: Blocked FS_APPEND_FILE to module path '{path}' during {category} task.")
+            return f"BLOCKED: Cannot append to module paths during {category} operations."
         project_root = str(ProjectMap().root_dir).replace('\\', '/')
         full_path = os.path.join(project_root, path).replace('\\', '/')
         with open(full_path, "a", encoding="utf-8") as f:

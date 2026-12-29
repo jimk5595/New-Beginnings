@@ -46,6 +46,11 @@
             "path": "backend/modules/weather_and_planetary_intelligence",
             "entrypoint": "app.py",
             "ui_link": "index.html"
+        },
+        "platform_core": {
+            "name": "platform_core",
+            "status": "active",
+            "personas": []
         }
     },
     "active_personas": {

@@ -264,7 +264,7 @@ async def call_llm_async(model_name: str, prompt: str, system_instruction: str =
             # generation that keeps trickling chunks can run unbounded (observed in
             # production logs: single calls hanging 15-35+ minutes), burning wall
             # clock time and LLM cost with no cap. Enforce an absolute ceiling here.
-            _QW_MAX_CALL_SECONDS = 600
+            _QW_MAX_CALL_SECONDS = 1200
             try:
                 _qw_text = await asyncio.wait_for(
                     _qw.generate(
@@ -321,7 +321,7 @@ async def call_llm_async(model_name: str, prompt: str, system_instruction: str =
             # call (the cache wrapper is ~400 chars repeated per file gen).
             _ds_system = f"Date: {current_date}\n\n{system_instruction}".strip()
             _ds_hb_task = asyncio.create_task(_ds_heartbeat())
-            _DS_MAX_CALL_SECONDS = 600
+            _DS_MAX_CALL_SECONDS = 1200
             try:
                 _ds_text = await asyncio.wait_for(
                     _ds.generate(

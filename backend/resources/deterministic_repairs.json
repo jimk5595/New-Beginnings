@@ -1873,6 +1873,30 @@
       "flags": ["DOTALL", "MULTILINE"],
       "narrate_persona": "Juniper Ryle",
       "narrate_template": "RULES REPAIR (deterministic): Injected {count} useEffect mount hook(s) to auto-fetch route on component load — satisfies AUTO-LOAD MANDATE."
+    },
+    {
+      "id": "SUNSPOT_FETCH_INJECT",
+      "error_signature": "SPACE WEATHER SUNSPOT MANDATE",
+      "target_file": "app.py",
+      "type": "regex_replace_first",
+      "pattern": "(@router\\.(?:get|post)\\([^)]*space[^)]*\\)[\\s\\S]{0,500}?)(async\\s+def\\s+\\w+\\s*\\([^)]*\\)\\s*:[\\s\\S]{0,200}?)(return\\s+\\{)",
+      "replacement": "\\1\\2    # SUNSPOT_FETCH_MARKER\\n    async with httpx.AsyncClient(timeout=15.0) as client:\\n        resp = await client.get(\"https://services.swpc.noaa.gov/json/sunspot_number_daily.json\")\\n        sunspot_data = resp.json()\\n        sunspot_number = sunspot_data[-1].get(\"ssn\", 0) if sunspot_data else 0\\n    \\3",
+      "guard_pattern": "SUNSPOT_FETCH_MARKER",
+      "flags": ["DOTALL", "IGNORECASE"],
+      "narrate_persona": "Isaac Moreno",
+      "narrate_template": "RULES REPAIR (deterministic): Injected {count} sunspot number fetch(es) from NOAA SWPC — satisfies SPACE WEATHER SUNSPOT MANDATE."
+    },
+    {
+      "id": "KP_FORECAST_FETCH_INJECT",
+      "error_signature": "SPACE WEATHER KP FORECAST MANDATE",
+      "target_file": "app.py",
+      "type": "regex_replace_first",
+      "pattern": "(@router\\.(?:get|post)\\([^)]*space[^)]*\\)[\\s\\S]{0,500}?)(async\\s+def\\s+\\w+\\s*\\([^)]*\\)\\s*:[\\s\\S]{0,200}?)(return\\s+\\{)",
+      "replacement": "\\1\\2    # KP_FORECAST_FETCH_MARKER\\n    async with httpx.AsyncClient(timeout=15.0) as client:\\n        resp = await client.get(\"https://services.swpc.noaa.gov/products/noaa-geomagnetic-forecast.json\")\\n        kp_data = resp.json()\\n        kp_forecast = []\\n        for row in kp_data:\\n            if isinstance(row, list) and len(row) >= 2:\\n                kp_forecast.append({\"time\": row[0], \"kp\": float(row[1])})\\n    \\3",
+      "guard_pattern": "KP_FORECAST_FETCH_MARKER",
+      "flags": ["DOTALL", "IGNORECASE"],
+      "narrate_persona": "Isaac Moreno",
+      "narrate_template": "RULES REPAIR (deterministic): Injected {count} Kp forecast fetch(es) from NOAA SWPC — satisfies SPACE WEATHER KP FORECAST MANDATE."
     }
   ]
 }

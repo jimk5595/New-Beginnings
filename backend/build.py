@@ -7,6 +7,7 @@ import re
 import argparse
 from pathlib import Path
 from typing import Tuple, List, Optional, Dict
+from core.build_report import BuildReport, create_build_report, parse_esbuild_output, parse_tsc_output, parse_eslint_output
 
 # Configuration
 BACKEND_DIR = Path(__file__).parent
@@ -101,21 +102,85 @@ def _check_await_outside_async(lines: list) -> Optional[int]:
     """
     Check if 'await' appears outside an async function.
     String/comment aware — ignores 'await' inside string literals and comments.
+    Handles multi-line template literals and block comments.
     Returns the 1-based line number of the first violation, or None.
     """
     _async_depth_stack = []  # stack of brace depths where async functions started
     _brace_depth = 0
+    _in_template_literal = False  # track multi-line template literals
+    _in_block_comment = False  # track multi-line block comments
 
     for _i, _line in enumerate(lines):
-        # Strip strings and comments before scanning for keywords
-        _cleaned = _strip_strings_and_comments(_line)
+        # Process line character by character to handle multi-line constructs
+        _cleaned_chars = []
+        _j = 0
+        _line_len = len(_line)
+
+        while _j < _line_len:
+            _c = _line[_j]
+
+            # Handle multi-line template literals
+            if _c == '`':
+                if not _in_block_comment:
+                    _in_template_literal = not _in_template_literal
+                _j += 1
+                continue
+
+            # Handle multi-line block comments
+            if _c == '/' and _j + 1 < _line_len and _line[_j + 1] == '*':
+                if not _in_template_literal:
+                    _in_block_comment = True
+                _j += 2
+                continue
+            if _c == '*' and _j + 1 < _line_len and _line[_j + 1] == '/':
+                if not _in_template_literal:
+                    _in_block_comment = False
+                _j += 2
+                continue
+
+            # Skip content inside template literals or block comments
+            if _in_template_literal or _in_block_comment:
+                _j += 1
+                continue
+
+            # Handle line comments
+            if _c == '/' and _j + 1 < _line_len and _line[_j + 1] == '/':
+                break  # rest is comment
+
+            # Handle string literals
+            if _c in ('"', "'"):
+                _quote = _c
+                _j += 1
+                while _j < _line_len and _line[_j] != _quote:
+                    if _line[_j] == '\\' and _j + 1 < _line_len:
+                        _j += 2
+                    else:
+                        _j += 1
+                _j += 1  # skip closing quote
+                _cleaned_chars.append(' ')
+                continue
+
+            _cleaned_chars.append(_c)
+            _j += 1
+
+        _cleaned = ''.join(_cleaned_chars)
 
         # Track brace depth and detect async function boundaries
         for _ch_idx, _ch in enumerate(_cleaned):
             if _ch == '{':
                 # Check if this brace opens an async function
                 _before = _cleaned[:_ch_idx].strip()
-                if re.search(r'\basync\s+(?:function\s*\w*\s*\([^)]*\)|\([^)]*\)\s*=>|\w+\s*=>)$', _before):
+                # BUG-14 FIX: Expanded async detection to cover all patterns
+                if re.search(
+                    r'\basync\s+(?:'
+                    r'function\s*\w*\s*\([^)]*\)|'  # async function foo() or async function()
+                    r'\([^)]*\)\s*=>|'  # async (...) =>
+                    r'\w+\s*=>|'  # async x =>
+                    r'\w+\s*\([^)]*\)|'  # async fetchData() { shorthand method
+                    r'\w+\s*$'  # async fetchData { shorthand without parens
+                    r')$',
+                    _before
+                ):
                     _async_depth_stack.append(_brace_depth + 1)
                 _brace_depth += 1
             elif _ch == '}':
@@ -178,7 +243,9 @@ def validate_python_semantics(module_path: Path) -> List[str]:
             # Check 1: Unused imports
             imported_names = {}
             used_names = set()
+            all_exports = set()
             
+            # First pass: collect all imports
             for node in ast.walk(tree):
                 if isinstance(node, ast.Import):
                     for alias in node.names:
@@ -189,20 +256,31 @@ def validate_python_semantics(module_path: Path) -> List[str]:
                     for alias in node.names:
                         name = alias.asname if alias.asname else alias.name
                         imported_names[name] = node.lineno
-                elif isinstance(node, ast.Name):
+            
+            # Second pass: collect all uses (including string annotations)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Name):
                     used_names.add(node.id)
                 elif isinstance(node, ast.Attribute):
                     if isinstance(node.value, ast.Name):
                         used_names.add(node.value.id)
-                # Check for string annotations that reference imports
                 elif isinstance(node, ast.Constant) and isinstance(node.value, str):
-                    # Simple check: if the string contains a name that's imported, count it as used
+                    # Check if string contains imported names (for type hints)
                     for imp_name in imported_names:
                         if imp_name in node.value:
                             used_names.add(imp_name)
+                # Check for __all__ declarations
+                elif isinstance(node, ast.Assign):
+                    for target in node.targets:
+                        if isinstance(target, ast.Name) and target.id == '__all__':
+                            if isinstance(node.value, (ast.List, ast.Tuple)):
+                                for elt in node.value.elts:
+                                    if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                                        all_exports.add(elt.value)
             
+            # Check for unused imports, excluding __all__ exports
             for name, lineno in imported_names.items():
-                if name not in used_names and name not in ['__future__', 'annotations']:
+                if name not in used_names and name not in all_exports and name not in ['__future__', 'annotations']:
                     errors.append(f"{rel_path}:{lineno} - Unused import: '{name}'")
             
             # Check 2: Bare except clauses
@@ -245,6 +323,185 @@ def validate_python_semantics(module_path: Path) -> List[str]:
     return errors
 
 
+def validate_contract_compliance(module_path: Path) -> List[str]:
+    """
+    STAGE 2 GATE: Contract diff check at generate time.
+    Validates that generated code matches the architecture contract.
+    Returns list of violations.
+    """
+    violations = []
+    contracts_path = module_path / "contracts.json"
+    
+    if not contracts_path.exists():
+        return violations
+    
+    try:
+        with open(contracts_path, 'r', encoding='utf-8') as f:
+            contract = json.load(f)
+    except Exception as e:
+        violations.append(f"Could not load contracts.json: {e}")
+        return violations
+    
+    routes = contract.get("routes", [])
+    env_keys = contract.get("env_keys", [])
+    
+    # Check 1: Every route in contract has a @router decorator
+    app_py = module_path / "app.py"
+    if app_py.exists():
+        try:
+            content = app_py.read_text(encoding='utf-8', errors='ignore')
+            route_pattern = re.compile(r'@(?:router|app)\.(?:get|post|put|delete|patch)\s*\(\s*["\']([^"\']+)["\']', re.IGNORECASE)
+            actual_routes = set()
+            for match in route_pattern.finditer(content):
+                actual_routes.add(match.group(1))
+            
+            for route in routes:
+                path = route.get("path")
+                if path and path not in actual_routes:
+                    violations.append(f"Route '{path}' in contracts.json but not in app.py")
+        except Exception as e:
+            violations.append(f"Could not parse app.py: {e}")
+    
+    # Check 2: Check routers/ directory
+    routers_dir = module_path / "routers"
+    if routers_dir.exists() and routers_dir.is_dir():
+        for router_file in routers_dir.glob("*.py"):
+            if router_file.name == "__init__.py":
+                continue
+            try:
+                content = router_file.read_text(encoding='utf-8', errors='ignore')
+                route_pattern = re.compile(r'@(?:router|app)\.(?:get|post|put|delete|patch)\s*\(\s*["\']([^"\']+)["\']', re.IGNORECASE)
+                for match in route_pattern.finditer(content):
+                    actual_routes.add(match.group(1))
+            except Exception:
+                pass
+    
+    # Check 3: Every env key in contract exists in .env
+    env_path = module_path.parent.parent / ".env"
+    if env_path.exists() and env_keys:
+        try:
+            env_content = env_path.read_text(encoding="utf-8", errors="ignore")
+            env_vars = set()
+            for line in env_content.splitlines():
+                if "=" in line and not line.strip().startswith("#"):
+                    key = line.split("=", 1)[0].strip()
+                    env_vars.add(key)
+            
+            for key in env_keys:
+                if key not in env_vars:
+                    violations.append(f"Env key '{key}' required by contracts.json but not in .env")
+        except Exception:
+            pass
+    
+    return violations
+
+
+def check_cross_file_invariants(module_path: Path) -> List[str]:
+    """
+    STAGE 3 GATE: Cross-file invariant check at assembly time.
+    Validates:
+      - Every fetch() call in TSX files has a corresponding route in app.py/routers/
+      - Every route parameter in the contract is supplied by the frontend
+      - Every response field consumed by the frontend exists in the contract schema
+    Returns list of violations.
+    """
+    violations = []
+    contracts_path = module_path / "contracts.json"
+    
+    if not contracts_path.exists():
+        return violations
+    
+    try:
+        with open(contracts_path, 'r', encoding='utf-8') as f:
+            contract = json.load(f)
+    except Exception as e:
+        violations.append(f"Could not load contracts.json: {e}")
+        return violations
+    
+    routes = contract.get("routes", [])
+    route_paths = {r.get("path") for r in routes if r.get("path")}
+    
+    # Check 1: Every fetch() call in TSX files has a corresponding route
+    fetch_pattern = re.compile(r'fetch\s*\(\s*["\']([^"\']+)["\']', re.IGNORECASE)
+    fetch_calls = set()
+    
+    for tsx_file in module_path.rglob("*.tsx"):
+        if '.snapshots' in str(tsx_file):
+            continue
+        try:
+            content = tsx_file.read_text(encoding='utf-8', errors='ignore')
+            for match in fetch_pattern.finditer(content):
+                url = match.group(1)
+                # Extract path from URL (remove query params, base URL)
+                if url.startswith('http'):
+                    from urllib.parse import urlparse
+                    parsed = urlparse(url)
+                    url = parsed.path
+                elif url.startswith('/'):
+                    pass  # Already a path
+                else:
+                    continue  # Relative URL or variable, skip
+                fetch_calls.add(url)
+        except Exception:
+            pass
+    
+    # Check for fetch calls without matching routes
+    for fetch_url in fetch_calls:
+        # Normalize URL (remove trailing slash, query params)
+        normalized_url = fetch_url.rstrip('/')
+        matched = False
+        for route_path in route_paths:
+            normalized_route = route_path.rstrip('/')
+            if normalized_url == normalized_route or normalized_url.startswith(normalized_route + '/'):
+                matched = True
+                break
+        if not matched:
+            violations.append(f"Frontend fetch('{fetch_url}') has no matching route in contracts.json")
+    
+    # Check 2: Every route parameter in contract is supplied by frontend
+    param_pattern = re.compile(r'\{(\w+)\}')
+    for route in routes:
+        path = route.get("path", "")
+        params = param_pattern.findall(path)
+        if params:
+            # Check if frontend supplies these params
+            for tsx_file in module_path.rglob("*.tsx"):
+                if '.snapshots' in str(tsx_file):
+                    continue
+                try:
+                    content = tsx_file.read_text(encoding='utf-8', errors='ignore')
+                    # Look for fetch calls to this route
+                    if path in content:
+                        # Check if params are in the URL construction
+                        for param in params:
+                            if f'${{{param}}}' not in content and f'{{{param}}}' not in content:
+                                violations.append(f"Route '{path}' requires parameter '{param}' but frontend doesn't supply it")
+                except Exception:
+                    pass
+    
+    # Check 3: Every response field consumed by frontend exists in contract schema
+    response_schema = contract.get("response_schema", {})
+    if response_schema:
+        for tsx_file in module_path.rglob("*.tsx"):
+            if '.snapshots' in str(tsx_file):
+                continue
+            try:
+                content = tsx_file.read_text(encoding='utf-8', errors='ignore')
+                # Look for property access patterns like data.fieldName or response.fieldName
+                prop_pattern = re.compile(r'(?:data|response|result)\.(\w+)')
+                consumed_fields = set(prop_pattern.findall(content))
+                
+                # Check if consumed fields exist in response schema
+                schema_fields = set(response_schema.keys())
+                for field in consumed_fields:
+                    if field not in schema_fields and field not in ['json', 'ok', 'status', 'text', 'then', 'catch']:
+                        violations.append(f"Frontend consumes response field '{field}' but it's not in contracts.json response_schema")
+            except Exception:
+                pass
+    
+    return violations
+
+
 def apply_deterministic_repairs(module_path: Path) -> None:
     """
     Apply deterministic repairs from resources/deterministic_repairs.json before validation.
@@ -281,8 +538,19 @@ def apply_deterministic_repairs(module_path: Path) -> None:
         # Build file path(s) - support wildcards for multi-file repairs
         if target_file == 'app.py':
             file_paths = [module_path / 'app.py']
+            # Split architecture: also scan routers/*.py
+            routers_dir = module_path / 'routers'
+            if routers_dir.exists() and routers_dir.is_dir():
+                for rf in routers_dir.glob('*.py'):
+                    if rf.name != '__init__.py':
+                        file_paths.append(rf)
         elif target_file == 'index.tsx':
             file_paths = [module_path / 'index.tsx']
+            # Split architecture: also scan components/**/*.tsx
+            components_dir = module_path / 'components'
+            if components_dir.exists() and components_dir.is_dir():
+                for cf in components_dir.rglob('*.tsx'):
+                    file_paths.append(cf)
         elif '*' in target_file:
             # Wildcard pattern - find all matching frontend files
             import fnmatch
@@ -362,20 +630,20 @@ def smoke_test_import(module_path: Path) -> Tuple[bool, str]:
     test_script = f"""
 import sys
 import traceback
-sys.path.insert(0, r'{module_path}')
-sys.path.insert(0, r'{BACKEND_DIR}')
+sys.path.insert(0, {repr(str(module_path))})
+sys.path.insert(0, {repr(str(BACKEND_DIR))})
 
 try:
     # Try importing app.py
     import importlib.util
-    spec = importlib.util.spec_from_file_location("app", r'{app_py}')
+    spec = importlib.util.spec_from_file_location("app", {repr(str(app_py))})
     if spec and spec.loader:
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
     
     # Try importing routers/*.py if routers/ exists
     import os
-    routers_dir = r'{module_path / "routers"}'
+    routers_dir = {repr(str(module_path / "routers"))}
     if os.path.exists(routers_dir):
         for filename in os.listdir(routers_dir):
             if filename.endswith('.py') and filename != '__init__.py':
@@ -837,10 +1105,13 @@ def _repair_missing_imports_in_memory(src: str) -> str:
     
     lucide_pattern = r'<([A-Z][a-z]+(?:[A-Z][a-z]+)+)\b'
     lucide_icons = list(set(re.findall(lucide_pattern, src)))
+    # BUG-23: Also check for default imports (import X from ...) and namespace imports
     lucide_icons = [
         icon for icon in lucide_icons 
         if icon not in existing_imports 
         and not re.search(rf'(?:const|let|var|function|class)\s+{re.escape(icon)}\b', src)
+        and not re.search(rf'import\s+{re.escape(icon)}\s+from\b', src)
+        and not re.search(rf'import\s+\*\s+as\s+{re.escape(icon)}\b', src)
     ]
     
     if lucide_icons:
@@ -912,10 +1183,13 @@ def repair_missing_imports(entry_path):
     lucide_pattern = r'<([A-Z][a-z]+(?:[A-Z][a-z]+)+)\b'
     lucide_icons = list(set(re.findall(lucide_pattern, src)))
     # Filter out already imported icons and locally-defined components
+    # BUG-23: Also check for default imports (import X from ...) and namespace imports
     lucide_icons = [
         icon for icon in lucide_icons 
         if icon not in existing_imports 
         and not re.search(rf'(?:const|let|var|function|class)\s+{re.escape(icon)}\b', src)
+        and not re.search(rf'import\s+{re.escape(icon)}\s+from\b', src)
+        and not re.search(rf'import\s+\*\s+as\s+{re.escape(icon)}\b', src)
     ]
     
     if lucide_icons:
@@ -1042,45 +1316,56 @@ def file_belongs_to_page(filename: str, page_patterns: List[str]) -> bool:
     return False
 
 
-def validate_repair_safety(original_src, repaired_src, repair_type="unknown"):
+def validate_repair_safety(original_src, repaired_src, repair_type="unknown", allowed_removals=None):
     """Validate that a repair doesn't drop critical content.
+    BUG-25: Added allowed_removals parameter to permit intentional removals
+    tied to the diagnosed issue (e.g. consolidating useEffects, removing dead fetch).
     Returns (is_safe: bool, reason: str) - if not safe, repair should be rejected."""
+    if allowed_removals is None:
+        allowed_removals = set()
 
     # Check for dropped components (PascalCase JSX tags)
-    original_components = set(re.findall(r'<([A-Z][a-zA-Z0-9]*)\b', original_src))
-    repaired_components = set(re.findall(r'<([A-Z][a-zA-Z0-9]*)\b', repaired_src))
-    dropped_components = original_components - repaired_components
-    if dropped_components:
-        return False, f"Repair dropped {len(dropped_components)} component(s): {', '.join(list(dropped_components)[:3])}"
+    if 'components' not in allowed_removals:
+        original_components = set(re.findall(r'<([A-Z][a-zA-Z0-9]*)\b', original_src))
+        repaired_components = set(re.findall(r'<([A-Z][a-zA-Z0-9]*)\b', repaired_src))
+        dropped_components = original_components - repaired_components
+        if dropped_components:
+            return False, f"Repair dropped {len(dropped_components)} component(s): {', '.join(list(dropped_components)[:3])}"
     
     # Check for dropped fetch calls
-    original_fetches = len(re.findall(r'\bfetch\s*\(', original_src))
-    repaired_fetches = len(re.findall(r'\bfetch\s*\(', repaired_src))
-    if repaired_fetches < original_fetches:
-        return False, f"Repair dropped {original_fetches - repaired_fetches} fetch() call(s)"
+    if 'fetch' not in allowed_removals:
+        original_fetches = len(re.findall(r'\bfetch\s*\(', original_src))
+        repaired_fetches = len(re.findall(r'\bfetch\s*\(', repaired_src))
+        if repaired_fetches < original_fetches:
+            return False, f"Repair dropped {original_fetches - repaired_fetches} fetch() call(s)"
     
-    # Check for dropped useEffect hooks
-    original_effects = len(re.findall(r'\buseEffect\s*\(', original_src))
-    repaired_effects = len(re.findall(r'\buseEffect\s*\(', repaired_src))
-    if repaired_effects < original_effects:
-        return False, f"Repair dropped {original_effects - repaired_effects} useEffect() hook(s)"
+    # Check for dropped useEffect hooks — allow consolidation (N→1 is OK if N>1)
+    if 'useEffect' not in allowed_removals:
+        original_effects = len(re.findall(r'\buseEffect\s*\(', original_src))
+        repaired_effects = len(re.findall(r'\buseEffect\s*\(', repaired_src))
+        if repaired_effects < original_effects and repaired_effects == 0 and original_effects > 1:
+            return False, f"Repair dropped ALL {original_effects} useEffect() hook(s)"
+        elif repaired_effects < original_effects and (original_effects - repaired_effects) > max(2, original_effects // 2):
+            return False, f"Repair dropped {original_effects - repaired_effects} of {original_effects} useEffect() hook(s)"
     
-    # Check for dropped useState hooks
-    original_states = len(re.findall(r'\buseState\s*\(', original_src))
-    repaired_states = len(re.findall(r'\buseState\s*\(', repaired_src))
-    if repaired_states < original_states:
-        return False, f"Repair dropped {original_states - repaired_states} useState() hook(s)"
+    # Check for dropped useState hooks — allow consolidation
+    if 'useState' not in allowed_removals:
+        original_states = len(re.findall(r'\buseState\s*\(', original_src))
+        repaired_states = len(re.findall(r'\buseState\s*\(', repaired_src))
+        if repaired_states < original_states and repaired_states == 0 and original_states > 1:
+            return False, f"Repair dropped ALL {original_states} useState() hook(s)"
+        elif repaired_states < original_states and (original_states - repaired_states) > max(2, original_states // 2):
+            return False, f"Repair dropped {original_states - repaired_states} of {original_states} useState() hook(s)"
     
     # Check for dropped API endpoint references
-    original_api_refs = set(re.findall(r'/api/[a-zA-Z0-9_/]+', original_src))
-    repaired_api_refs = set(re.findall(r'/api/[a-zA-Z0-9_/]+', repaired_src))
-    dropped_apis = original_api_refs - repaired_api_refs
-    if dropped_apis:
-        return False, f"Repair dropped {len(dropped_apis)} API reference(s): {', '.join(list(dropped_apis)[:3])}"
+    if 'api' not in allowed_removals:
+        original_api_refs = set(re.findall(r'/api/[a-zA-Z0-9_/]+', original_src))
+        repaired_api_refs = set(re.findall(r'/api/[a-zA-Z0-9_/]+', repaired_src))
+        dropped_apis = original_api_refs - repaired_api_refs
+        if dropped_apis:
+            return False, f"Repair dropped {len(dropped_apis)} API reference(s): {', '.join(list(dropped_apis)[:3])}"
     
     # Check for significant size reduction
-    # Allow up to 50% reduction (for removing mock/dead code)
-    # Only reject if repair drops below 30% of original size
     if len(repaired_src) < len(original_src) * 0.3:
         return False, f"Repair reduced file size by {100 - int(len(repaired_src)/len(original_src)*100)}% (exceeds 70% threshold) — likely dropped content"
     
@@ -1114,18 +1399,28 @@ def verify_module_routes(module_path):
                 register_func = node
                 break
         
-        if not register_func:
-            return False, ["app.py missing register() function"]
-        
-        # Extract routers included in register() - look for router.include_router() calls
         included_routers = set()
-        for node in ast.walk(register_func):
+        if register_func:
+            for node in ast.walk(register_func):
+                if isinstance(node, ast.Call):
+                    if isinstance(node.func, ast.Attribute) and node.func.attr == 'include_router':
+                        if node.args:
+                            arg = node.args[0]
+                            if isinstance(arg, ast.Name):
+                                included_routers.add(arg.id)
+                            elif isinstance(arg, ast.Attribute):
+                                included_routers.add(arg.attr)
+        for node in ast.walk(tree):
             if isinstance(node, ast.Call):
-                # Check for router.include_router() or similar
                 if isinstance(node.func, ast.Attribute) and node.func.attr == 'include_router':
-                    # Try to extract router name from the argument
-                    if node.args and isinstance(node.args[0], ast.Name):
-                        included_routers.add(node.args[0].id)
+                    if node.args:
+                        arg = node.args[0]
+                        if isinstance(arg, ast.Name):
+                            included_routers.add(arg.id)
+                        elif isinstance(arg, ast.Attribute):
+                            included_routers.add(arg.attr)
+        if not included_routers:
+            return False, ["No include_router calls found anywhere in app.py (no routers mounted)"]
     except Exception as e:
         return False, [f"Failed to parse app.py: {e}"]
     
@@ -1295,6 +1590,29 @@ def scrub_trailing_markdown(src):
         prefix_length = len('\n'.join(lines[:-20]))
         # Add 1 for the newline that joins prefix to search_region
         truncation_point = prefix_length + 1 + m.start()
+        
+        # Extract the line containing the match to verify it's actually markdown
+        match_line_start = search_region.rfind('\n', 0, m.start()) + 1
+        match_line_end = search_region.find('\n', m.end())
+        if match_line_end == -1:
+            match_line_end = len(search_region)
+        match_line = search_region[match_line_start:match_line_end].strip()
+        
+        # Only truncate if the line looks like actual markdown, not code
+        # Check if line contains code-like characters that suggest it's inside a string/template
+        code_indicators = ['"', "'", '`', ';', '{', '}', '(', ')', '=>', 'const ', 'let ', 'var ', 'return ', 'import ']
+        if any(indicator in match_line for indicator in code_indicators):
+            return src, False
+        
+        # Additional safety: require that the markdown pattern is followed by more markdown
+        # OR is on its own line (not part of a longer code line)
+        after_match = search_region[m.end():m.end()+50]
+        has_following_markdown = bool(re.search(r'\n(?:[-*]|\d+\.|#+\s|[A-Z])', after_match))
+        is_standalone_line = len(match_line) < 80  # Markdown lines are typically short
+        
+        if not (has_following_markdown or is_standalone_line):
+            return src, False
+        
         return src[:truncation_point], True
     return src, False
 
@@ -1512,17 +1830,30 @@ def build_chat_bubble_html(personas: list) -> str:
     renderStaging();
   }});
 
+  function escapeHtml(str) {{
+    var div = document.createElement('div');
+    div.textContent = str;
+    return div.innerHTML;
+  }}
+
   function renderStaging() {{
     staging.style.display = stagedFiles.length ? 'flex' : 'none';
     staging.innerHTML = '';
     stagedFiles.forEach(function(f, i) {{
       var chip = document.createElement('div');
       chip.style.cssText = 'background:#1e293b;border:1px solid #334155;border-radius:4px;padding:2px 7px;font-size:10px;color:#94a3b8;display:flex;align-items:center;gap:4px;max-width:160px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap';
-      chip.innerHTML = '\uD83D\uDCC4 ' + f.name + ' <span style="cursor:pointer;color:#64748b;margin-left:2px" data-idx="' + i + '">\u2715</span>';
-      chip.querySelector('span').addEventListener('click', function() {{
+      var nameSpan = document.createElement('span');
+      nameSpan.textContent = '\uD83D\uDCC4 ' + f.name;
+      var closeBtn = document.createElement('span');
+      closeBtn.style.cssText = 'cursor:pointer;color:#64748b;margin-left:2px';
+      closeBtn.textContent = '\u2715';
+      closeBtn.dataset.idx = i;
+      closeBtn.addEventListener('click', function() {{
         stagedFiles.splice(parseInt(this.dataset.idx), 1);
         renderStaging();
       }});
+      chip.appendChild(nameSpan);
+      chip.appendChild(closeBtn);
       staging.appendChild(chip);
     }});
   }}
@@ -1675,11 +2006,21 @@ def inject_leaflet(html_path: Path):
         print(f"    WARNING: Could not inject Leaflet CSS into {html_path}: {e}")
 
 def inject_tailwind(html_path: Path):
-    """Ensures every module HTML has the Tailwind CDN script for proper class resolution."""
+    """Ensures every module HTML has the Tailwind CDN script for proper class resolution.
+    BUG-30: Only inject in development mode. In production, Tailwind should be bundled."""
     try:
+        from core.config import Config
+        config = Config()
+        is_production = config.ENV == "production"
+        
         content = html_path.read_text(encoding="utf-8", errors="replace")
         if "cdn.tailwindcss.com" in content:
             return
+        
+        # Skip CDN injection in production
+        if is_production:
+            return
+        
         content = re.sub(r'</head>', f"  {TAILWIND_CDN}\n</head>", content, count=1, flags=re.IGNORECASE)
         html_path.write_text(content, encoding="utf-8", errors="replace")
         print(f"    Injected Tailwind CDN into {html_path.name}")
@@ -1765,6 +2106,9 @@ def build_modules(target_module: str = None):
             target_dir = BUILD_DIR / "modules" / module_folder
             target_dir.mkdir(parents=True, exist_ok=True)
             module_path = MODULES_DIR / module_folder
+
+            # Create structured build report for telemetry
+            build_report = create_build_report(module_folder)
 
             # Apply deterministic repairs before any validation or build steps
             apply_deterministic_repairs(module_path)
@@ -1868,6 +2212,28 @@ def build_modules(target_module: str = None):
                 except Exception as _app_e:
                     print(f"    WARNING: app.py LLM scrub skipped for {module_folder}: {_app_e}")
 
+            # STAGE 2 GATE: Contract compliance check at generate/build time
+            _contract_violations = validate_contract_compliance(module_path)
+            if _contract_violations:
+                print(f"    CONTRACT VIOLATIONS ({len(_contract_violations)}):")
+                for _cv in _contract_violations:
+                    print(f"      - {_cv}")
+                build_report.add_stage("contract_check", False, {"violations": _contract_violations})
+            else:
+                build_report.add_stage("contract_check", True, {"message": "All contract routes and env keys validated"})
+
+            # STAGE 3 GATE: Cross-file invariant check at assembly time
+            _cross_file_violations = check_cross_file_invariants(module_path)
+            if _cross_file_violations:
+                print(f"    CROSS-FILE INVARIANT VIOLATIONS ({len(_cross_file_violations)}):")
+                for _cfv in _cross_file_violations[:10]:
+                    print(f"      - {_cfv}")
+                if len(_cross_file_violations) > 10:
+                    print(f"      ... and {len(_cross_file_violations) - 10} more")
+                build_report.add_stage("cross_file_check", False, {"violations": _cross_file_violations})
+            else:
+                build_report.add_stage("cross_file_check", True, {"message": "All cross-file invariants validated"})
+
             # IMPORT SMOKE TEST: Catch module-level crashes (float(None), NameError, etc.)
             # This runs in a subprocess to isolate the import attempt.
             # If it fails, trigger DeterministicRepairEngine and retry (max 3 attempts).
@@ -1882,9 +2248,9 @@ def build_modules(target_module: str = None):
                 # Trigger DeterministicRepairEngine
                 try:
                     from core.deterministic_repair import DeterministicRepairEngine
-                    repair_engine = DeterministicRepairEngine()
+                    repair_engine = DeterministicRepairEngine(module_path)
                     repair_result = repair_engine.repair(
-                        file_path=str(_app_py_path),
+                        file_path=str(module_path / "app.py"),
                         error=_smoke_err,
                         content=_app_py_path.read_text(encoding="utf-8", errors="replace")
                     )
@@ -1952,6 +2318,7 @@ def build_modules(target_module: str = None):
                     continue
 
             # Phase 1: ESLint integration for TSX/JS files
+            # PROMOTED TO BLOCKING: hook-rule and no-undef violations now gate the build
             _eslint_bin = FRONTEND_DIR / "node_modules" / ".bin" / "eslint.cmd"
             if not _eslint_bin.exists():
                 _eslint_bin = FRONTEND_DIR / "node_modules" / ".bin" / "eslint"
@@ -1969,10 +2336,40 @@ def build_modules(target_module: str = None):
                 if _eslint_result.returncode != 0:
                     _eslint_out = (_eslint_result.stdout or "") + (_eslint_result.stderr or "")
                     _eslint_lines = [l for l in _eslint_out.strip().split('\n') if l.strip() and 'error' in l.lower()][:10]
+                    
+                    # Check for blocking violations: hook-rule and no-undef
+                    _blocking_violations = []
+                    for line in _eslint_out.split('\n'):
+                        if 'react-hooks/rules-of-hooks' in line or 'no-undef' in line:
+                            _blocking_violations.append(line)
+                    
+                    if _blocking_violations:
+                        print(f"    ESLINT BLOCKING VIOLATIONS in {module_folder}:")
+                        for violation in _blocking_violations[:5]:
+                            print(f"      {violation}")
+                            # Add to structured report
+                            build_report.add_diagnostic(
+                                stage="eslint",
+                                severity="error",
+                                file=module_folder,
+                                line=0,
+                                col=0,
+                                code="ESLINT_BLOCKING",
+                                message=violation.strip()
+                            )
+                        print("    Build blocked: hook-rule and no-undef violations must be fixed.")
+                        failed_modules.append(module_folder)
+                        build_report.success = False
+                        build_report.save(module_path)
+                        continue
+                    
                     if _eslint_lines:
                         print(f"    ESLINT: {len(_eslint_lines)} error(s) in {module_folder}")
                         for line in _eslint_lines:
                             print(f"      {line}")
+                        parse_eslint_output(_eslint_out, build_report)
+                    
+                    build_report.mark_stage_complete("eslint")
 
             # STEP B.5: PROACTIVE IMPORT PATH SCRUB (before resolve_all_imports)
             # Fix incorrect relative imports by checking if target files actually exist.
@@ -2070,13 +2467,26 @@ def build_modules(target_module: str = None):
                 print(f"    IMPORT RESOLUTION FAILED for {module_folder}:")
                 for _imp_err in _import_errors[:5]:
                     print(f"      - {_imp_err}")
+                    # Add to structured report
+                    build_report.add_diagnostic(
+                        stage="import_resolution",
+                        severity="error",
+                        file=module_folder,
+                        line=0,
+                        col=0,
+                        code="IMPORT_FAILED",
+                        message=_imp_err
+                    )
                 if len(_import_errors) > 5:
                     print(f"      ... and {len(_import_errors) - 5} more")
                 print("    Build blocked until all imports are resolved.")
                 failed_modules.append(module_folder)
+                build_report.success = False
+                build_report.save(module_path)
                 continue
             else:
                 print(f"    Import resolution passed: all relative imports point to existing files.")
+                build_report.mark_stage_complete("import_resolution")
 
             # Bundle entry point
             entry = None
@@ -2194,11 +2604,31 @@ def build_modules(target_module: str = None):
                     failed_modules.append(module_folder)
                     continue
                 
-                # H-70: TypeScript type-checking stage
+                # H-70: TypeScript type-checking stage — ALWAYS RUN
+                # Canonical strict tsconfig applied to every module via generated wrapper
                 tsc_bin = FRONTEND_DIR / "node_modules" / ".bin" / "tsc.cmd"
                 if not tsc_bin.exists():
                     tsc_bin = FRONTEND_DIR / "node_modules" / ".bin" / "tsc"
+                
                 tsconfig_path = module_path / "tsconfig.json"
+                _generated_tsconfig = False
+                
+                # If module doesn't have tsconfig, generate wrapper extending canonical
+                if not tsconfig_path.exists():
+                    canonical_tsconfig = BACKEND_DIR / "build" / "tsconfig.canonical.json"
+                    if canonical_tsconfig.exists():
+                        # Generate temporary tsconfig that extends canonical
+                        wrapper_config = {
+                            "extends": str(canonical_tsconfig.resolve()),
+                            "include": ["**/*.ts", "**/*.tsx", "**/*.js", "**/*.jsx"],
+                            "exclude": ["node_modules", "dist", "build", "*.snapshots"]
+                        }
+                        try:
+                            tsconfig_path.write_text(json.dumps(wrapper_config, indent=2), encoding='utf-8')
+                            _generated_tsconfig = True
+                        except Exception as _write_err:
+                            print(f"    WARNING: Could not generate tsconfig wrapper for {module_folder}: {_write_err}")
+                
                 if tsc_bin.exists() and tsconfig_path.exists():
                     print(f"    Type-checking: {module_folder}")
                     tsc_result = subprocess.run(
@@ -2208,6 +2638,14 @@ def build_modules(target_module: str = None):
                         text=True,
                         timeout=120,
                     )
+                    
+                    # Clean up generated tsconfig if we created it
+                    if _generated_tsconfig:
+                        try:
+                            tsconfig_path.unlink()
+                        except Exception:
+                            pass
+                    
                     if tsc_result.returncode != 0:
                         print(f"    TYPE CHECK FAILED for {module_folder}")
                         tsc_output = (tsc_result.stdout or "") + (tsc_result.stderr or "")
@@ -2216,8 +2654,14 @@ def build_modules(target_module: str = None):
                             print(f"      {line}")
                         if len(tsc_output.strip().split('\n')) > 10:
                             print(f"      ... and more type errors")
+                        # Parse tsc output into structured diagnostics
+                        parse_tsc_output(tsc_output, build_report)
                         failed_modules.append(module_folder)
+                        build_report.success = False
+                        build_report.save(module_path)
                         continue
+                    else:
+                        build_report.mark_stage_complete("tsc")
                 
                 out_file = target_dir / "index.js"
                 print(f"    Bundling: {entry.name} -> index.js")
@@ -2300,12 +2744,16 @@ def build_modules(target_module: str = None):
                     if result.returncode != 0:
                         print(f"    esbuild FAILED (rc={result.returncode}) for {module_folder}")
                         failed_modules.append(module_folder)
+                        # Parse esbuild output into structured diagnostics
+                        _esb_out_full = (result.stderr or "") + "\n" + (result.stdout or "")
+                        parse_esbuild_output(_esb_out_full, build_report)
                         # Build failed — still WRITE a bundle to disk (instead of deleting it) so
                         # the module page goes live showing the actual error, not a blank screen
                         # or a stale old version. The repair loop below still treats this as a
                         # failure and keeps retrying.
-                        _esb_out_full = (result.stderr or "") + "\n" + (result.stdout or "")
                         write_build_failure_bundle(out_file, module_folder, _esb_out_full.strip())
+                        build_report.success = False
+                        build_report.save(module_path)
                         continue
                     # Treat esbuild [duplicate-object-key] warnings as BUILD_ERROR.
                     # Covers duplicate style={{}} props (silent CSS discard) AND duplicate onClick/
@@ -2316,7 +2764,19 @@ def build_modules(target_module: str = None):
                     if "[duplicate-object-key]" in _esbuild_stderr:
                         print(f"    esbuild BUILD_ERROR: [duplicate-object-key] warning detected in {module_folder} — duplicate JSX attribute (style/onClick/etc). Treating as build failure.")
                         failed_modules.append(module_folder)
+                        # Add to structured report
+                        build_report.add_diagnostic(
+                            stage="esbuild",
+                            severity="error",
+                            file=str(entry),
+                            line=0,
+                            col=0,
+                            code="DUPLICATE_OBJECT_KEY",
+                            message="[duplicate-object-key] warning detected — duplicate JSX attribute"
+                        )
                         write_build_failure_bundle(out_file, module_folder, _esbuild_stderr.strip())
+                        build_report.success = False
+                        build_report.save(module_path)
                         continue
                     elif not out_file.exists():
                         print(f"    esbuild exited 0 but {out_file} was NOT produced for {module_folder}")

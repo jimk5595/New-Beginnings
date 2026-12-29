@@ -100,8 +100,10 @@ def audit_file_operation(filepath: str):
     # EXCEPTION: During patch/repair tasks scoped to a specific module, even software engineers
     # are restricted to that module's folder. This prevents them from touching system files,
     # other modules, or node_modules when the user only asked for a targeted fix.
+    # EXCEPTION TO EXCEPTION: Management (Eliza) doing platform-level repairs has full access
+    # to core files because "platform" is not a real module — it's infrastructure.
     if is_software_engineer or is_management:
-        if category in ("patch", "repair") and current_module:
+        if category in ("patch", "repair") and current_module and current_module != "platform":
             # Fall through to module scope enforcement below.
             # The persona is allowed to READ anything but can only WRITE to backend/modules/{current_module}/
             pass

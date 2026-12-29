@@ -23,6 +23,8 @@ class DeterministicRepairEngine:
         """
         Attempt to repair an issue deterministically.
         Returns (success, new_content, description).
+        Domain-specific handlers (FIRMS, geocoding, skyview, sunspot, kp_forecast)
+        are handled via deterministic_repairs.json registry (TIER A).
         """
         handlers = [
             self._handle_missing_import,
@@ -31,11 +33,6 @@ class DeterministicRepairEngine:
             self._handle_lucide_import,
             self._handle_navigation_constructor_shadow,
             self._handle_date_constructor_shadow,
-            self._handle_firms_url_mandate,
-            self._handle_geocoding_mandate,
-            self._handle_skyview_url_encoding_mandate,
-            self._handle_sunspot_mandate,
-            self._handle_kp_forecast_mandate,
             self._handle_rules_compliance,
             self._handle_data_error,
             self._handle_leaflet_import,
@@ -66,14 +63,20 @@ class DeterministicRepairEngine:
                         except SyntaxError as e:
                             # Repair caused syntax error, skip this handler
                             continue
-                    # M-04: Basic TSX validation - check for balanced braces/parens
+                    # BUG-03: Delta-based paren-neutrality check — repair must not degrade balance
                     elif file_path.endswith(('.tsx', '.ts', '.jsx', '.js')) and new_content != pre_repair:
-                        _open_brace = new_content.count('{')
-                        _close_brace = new_content.count('}')
-                        _open_paren = new_content.count('(')
-                        _close_paren = new_content.count(')')
-                        if abs(_open_brace - _close_brace) > 2 or abs(_open_paren - _close_paren) > 2:
-                            # Severe imbalance — likely corrupted output
+                        _pre_open_brace = pre_repair.count('{')
+                        _pre_close_brace = pre_repair.count('}')
+                        _pre_open_paren = pre_repair.count('(')
+                        _pre_close_paren = pre_repair.count(')')
+                        _post_open_brace = new_content.count('{')
+                        _post_close_brace = new_content.count('}')
+                        _post_open_paren = new_content.count('(')
+                        _post_close_paren = new_content.count(')')
+                        _brace_delta = (_post_open_brace - _post_close_brace) - (_pre_open_brace - _pre_close_brace)
+                        _paren_delta = (_post_open_paren - _post_close_paren) - (_pre_open_paren - _pre_close_paren)
+                        if _brace_delta != 0 or _paren_delta != 0:
+                            # Repair degraded bracket balance — skip this handler
                             continue
                     return success, new_content, desc
             except Exception as e:
@@ -359,9 +362,13 @@ class DeterministicRepairEngine:
         if self._is_inside_string(line, match.start()):
             return False, content, ""
 
+        # Idempotence guard: skip if already wrapped with null-safe pattern
         obj = match.group(1)
         method = match.group(2)
-        replacement = f'(({obj} ?? []).{method}('
+        if re.search(r'\(\s*\w+\s*\?\?\s*\[\]\s*\)\.' + re.escape(method) + r'\(', line):
+            return False, content, ""
+
+        replacement = f'{obj}?.{method}('
         lines[target_line] = line[:match.start()] + replacement + line[match.end():]
         new_content = '\n'.join(lines)
         if new_content != content:
@@ -509,11 +516,18 @@ app.add_middleware(
             return False, content, ""
 
         line = lines[target_line]
-        pattern = rf'(?<!\?\.)(\w+)\.{prop_name}\b'
+        pattern = rf'(\w+)\.{prop_name}\b'
         if not re.search(pattern, line):
             return False, content, ""
-
-        lines[target_line] = re.sub(pattern, rf'\1?.{prop_name}', line)
+        
+        def add_optional_chaining(match):
+            full_match = match.group(0)
+            start_pos = match.start()
+            if start_pos >= 2 and line[start_pos-2:start_pos] == '?.':
+                return full_match
+            return f'{match.group(1)}?.{prop_name}'
+        
+        lines[target_line] = re.sub(pattern, add_optional_chaining, line)
         new_content = '\n'.join(lines)
 
         if new_content != content:
@@ -550,11 +564,14 @@ app.add_middleware(
         if self._is_inside_string(line, match.start()):
             return False, content, ""
 
+        # Idempotence guard: skip if already wrapped with null-safe pattern
         obj = match.group(1)
         prop = match.group(2)
         method = match.group(3)
+        if re.search(r'\(\s*' + re.escape(obj) + r'\.' + re.escape(prop) + r'\s*\?\?\s*\[\]\s*\)\.' + re.escape(method) + r'\(', line):
+            return False, content, ""
         full_expr = f'{obj}.{prop}'
-        replacement = f'(({full_expr} ?? []).{method}('
+        replacement = f'{obj}?.{prop}?.{method}('
         lines[target_line] = line[:match.start()] + replacement + line[match.end():]
         new_content = '\n'.join(lines)
 
@@ -687,178 +704,6 @@ app.add_middleware(
 
         return False, content, ""
 
-    def _handle_firms_url_mandate(self, file_path: str, error: str, content: str) -> Tuple[bool, str, str]:
-        """
-        Fix FIRMS URL MANDATE violations.
-        NASA FIRMS API must use 'world' country code for global data, not country-specific codes.
-        """
-        if 'FIRMS URL MANDATE' not in error:
-            return False, content, ""
-
-        if not file_path.endswith('.py'):
-            return False, content, ""
-
-        if 'firms.modaps.eosdis.nasa.gov' not in content:
-            return False, content, ""
-
-        new_content = re.sub(
-            r'(firms\.modaps\.eosdis\.nasa\.gov/api/country/csv/[^/]+/[^/]+/)(?!world/)(\w+)(/\d+)',
-            r'\1world\3',
-            content
-        )
-
-        if new_content != content:
-            return True, new_content, "Fixed FIRMS URL: replaced country code with 'world' for global data"
-
-        return False, content, ""
-
-    def _handle_geocoding_mandate(self, file_path: str, error: str, content: str) -> Tuple[bool, str, str]:
-        """
-        Fix AI LAB SUBTITLE GEOCODING MANDATE violations.
-        Display city_name instead of raw coordinates.
-        """
-        if 'AI LAB SUBTITLE GEOCODING MANDATE' not in error:
-            return False, content, ""
-
-        if not file_path.endswith(('.tsx', '.ts')):
-            return False, content, ""
-
-        if not re.search(r'lat.*lon|longitude|latitude|\d+\.\d+.*\d+\.\d+', content):
-            return False, content, ""
-
-        new_content = content
-        coord_patterns = [
-            r'\{[^}]*lat[^}]*,\s*[^}]*lon[^}]*\}',
-            r'`[^`]*\$\{[^}]*lat[^}]*\}[^`]*\$\{[^}]*lon[^}]*\}[^`]*`',
-            r'Region:\s*\d+\.\d+.*\d+\.\d+',
-        ]
-
-        for pattern in coord_patterns:
-            if re.search(pattern, new_content, re.IGNORECASE):
-                new_content = re.sub(pattern, "{cityName || 'your region'}", new_content)
-
-        if 'cityName' not in new_content:
-            state_match = re.search(r'(const|let|var)\s+\[(\w+).*set\w+\]\s*=\s*useState', new_content)
-            if state_match:
-                insert_pos = state_match.end()
-                new_content = new_content[:insert_pos] + "\n  const cityName = weatherData?.city_name || 'your region';" + new_content[insert_pos:]
-
-        if new_content != content:
-            return True, new_content, "Fixed geocoding mandate: replaced raw coordinates with cityName"
-
-        return False, content, ""
-
-    def _handle_skyview_url_encoding_mandate(self, file_path: str, error: str, content: str) -> Tuple[bool, str, str]:
-        """
-        Fix SKYVIEW URL ENCODING MANDATE violations.
-        URL-encode survey parameter and verify content-type before base64 encoding.
-        """
-        if 'SKYVIEW URL ENCODING MANDATE' not in error:
-            return False, content, ""
-
-        if not file_path.endswith('.py'):
-            return False, content, ""
-
-        if 'skyview' not in content.lower():
-            return False, content, ""
-
-        new_content = content
-
-        if 'urllib.parse' not in new_content and 'quote' not in new_content:
-            import_match = re.search(r'^import\s+\w+', new_content, re.MULTILINE)
-            if import_match:
-                insert_pos = import_match.start()
-                new_content = new_content[:insert_pos] + 'import urllib.parse\n' + new_content[insert_pos:]
-
-        # H-05: URL injection into string literals disabled — requires AST-based
-        # code modification to safely rewrite Python string expressions.
-        # The regex approach injected string-concatenation syntax into the middle
-        # of string literals, producing invalid Python.
-
-        if "content-type" not in new_content.lower() and "image/" not in new_content:
-            return_match = re.search(r'return\s*\{[\'"]image_url[\'"]:\s*[^}]+\}', new_content)
-            if return_match:
-                check_code = '''
-        if not resp.headers.get('content-type', '').startswith('image/'):
-            return {'image_url': ''}
-        '''
-                insert_pos = return_match.start()
-                new_content = new_content[:insert_pos] + check_code + new_content[insert_pos:]
-
-        if new_content != content:
-            return True, new_content, "Fixed SKYVIEW URL encoding: added urllib.parse.quote and content-type check"
-
-        return False, content, ""
-
-    def _handle_sunspot_mandate(self, file_path: str, error: str, content: str) -> Tuple[bool, str, str]:
-        """
-        Fix SPACE WEATHER SUNSPOT MANDATE violations.
-        Add sunspot number fetch from NOAA SWPC.
-        """
-        if 'SPACE WEATHER SUNSPOT MANDATE' not in error:
-            return False, content, ""
-
-        if not file_path.endswith('.py'):
-            return False, content, ""
-
-        if 'sunspot' in content.lower():
-            return False, content, ""
-
-        sunspot_code = '''
-    async with httpx.AsyncClient(timeout=15.0) as client:
-        resp = await client.get('https://services.swpc.noaa.gov/json/sunspot_number_daily.json')
-        sunspot_data = resp.json()
-        sunspot_number = sunspot_data[-1].get('ssn', 0) if sunspot_data else 0
-'''
-
-        route_match = re.search(r'@router\.(get|post)\s*\([^)]*space[^)]*\)', content, re.IGNORECASE)
-        if route_match:
-            insert_pos = route_match.end()
-            func_match = re.search(r'async\s+def\s+\w+\s*\([^)]*\)\s*:', content[insert_pos:])
-            if func_match:
-                insert_pos += func_match.end()
-                new_content = content[:insert_pos] + '\n' + sunspot_code + content[insert_pos:]
-                if 'sunspot_number' in new_content:
-                    return True, new_content, "Added sunspot number fetch from NOAA SWPC"
-
-        return False, content, ""
-
-    def _handle_kp_forecast_mandate(self, file_path: str, error: str, content: str) -> Tuple[bool, str, str]:
-        """
-        Fix SPACE WEATHER KP FORECAST MANDATE violations.
-        Add Kp forecast fetch from NOAA SWPC.
-        """
-        if 'SPACE WEATHER KP FORECAST MANDATE' not in error:
-            return False, content, ""
-
-        if not file_path.endswith('.py'):
-            return False, content, ""
-
-        if 'kp_forecast' in content.lower():
-            return False, content, ""
-
-        kp_code = '''
-    async with httpx.AsyncClient(timeout=15.0) as client:
-        resp = await client.get('https://services.swpc.noaa.gov/products/noaa-geomagnetic-forecast.json')
-        kp_data = resp.json()
-        kp_forecast = []
-        for row in kp_data:
-            if isinstance(row, list) and len(row) >= 2:
-                kp_forecast.append({'time': row[0], 'kp': float(row[1])})
-'''
-
-        route_match = re.search(r'@router\.(get|post)\s*\([^)]*space[^)]*\)', content, re.IGNORECASE)
-        if route_match:
-            insert_pos = route_match.end()
-            func_match = re.search(r'async\s+def\s+\w+\s*\([^)]*\)\s*:', content[insert_pos:])
-            if func_match:
-                insert_pos += func_match.end()
-                new_content = content[:insert_pos] + '\n' + kp_code + content[insert_pos:]
-                if 'kp_forecast' in new_content:
-                    return True, new_content, "Added Kp forecast fetch from NOAA SWPC"
-
-        return False, content, ""
-
     def _handle_date_constructor_shadow(self, file_path: str, error: str, content: str) -> Tuple[bool, str, str]:
         """
         Fix LUCIDE-REACT NATIVE CONSTRUCTOR SHADOW MANDATE violations for Date.
@@ -946,4 +791,3 @@ app.add_middleware(
                 return True, new_content, f"Removed undefined hook reference to {var_name}"
 
         return False, content, ""
-

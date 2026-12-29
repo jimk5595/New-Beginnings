@@ -1,12 +1,164 @@
 import os
+import json
 from pathlib import Path
 from tools.project_map import ProjectMap
 from persona_logger import narrate
+from core.contract_emitter import ContractEmitter
+from core.contract_validator import ContractValidator, ContractDiffer
+
+
+def _emit_contract_first(target_path: Path, new_mod_name: str) -> dict:
+    """
+    Contract-first: emit contracts.json BEFORE generating any code.
+    Returns the contract dict that generators will use.
+    """
+    contract_emitter = ContractEmitter(target_path)
+    
+    plan = {
+        "routes": [
+            {
+                "method": "GET",
+                "path": "/status",
+                "query_params": [],
+                "response_schema": {"module": "str", "status": "str"},
+                "data_source": None,
+                "description": "Module status endpoint"
+            }
+        ],
+        "views": [
+            {
+                "name": new_mod_name.title().replace('_', ''),
+                "component": "index.tsx",
+                "data_dependencies": ["/status"],
+                "routes_consumed": ["/status"],
+                "state_variables": ["data", "error"]
+            }
+        ],
+        "fetch_sites": [
+            {
+                "file": "index.tsx",
+                "line": 0,
+                "route": "/status",
+                "method": "GET",
+                "expected_fields": ["module", "status"]
+            }
+        ],
+        "env_keys": []
+    }
+    
+    contract = contract_emitter.emit_from_plan(plan)
+    
+    if "error" in contract:
+        raise Exception(f"Contract emission failed: {contract.get('details')}")
+    
+    return contract
+
+
+def _generate_code_from_contract(contract: dict, target_path: Path, new_mod_name: str):
+    """
+    Generate code files using ONLY the contract as input.
+    Each generator receives only its slice of the contract.
+    Generates minimal boilerplate inline since each module is unique.
+    """
+    from core.api_client_generator import APIClientGenerator
+    
+    backend_routes = contract.get("routes", [])
+    frontend_views = contract.get("views", [])
+    env_keys = contract.get("env_keys", [])
+    
+    module_name_upper = new_mod_name.upper().replace('-', '_')
+    module_name_human = new_mod_name.replace('_', ' ').title()
+    
+    app_file = target_path / "app.py"
+    if not app_file.exists():
+        app_content = f'''from fastapi import FastAPI, APIRouter
+from pydantic import BaseModel
+import os
+
+router = APIRouter()
+
+@router.get("/status")
+async def get_status():
+    return {{"module": "{new_mod_name}", "status": "active"}}
+
+def register_routes(app: FastAPI):
+    app.include_router(router, prefix="/{new_mod_name}", tags=["{module_name_human}"])
+'''
+        app_file.write_text(app_content, encoding='utf-8')
+    
+    index_file = target_path / "index.tsx"
+    if not index_file.exists():
+        component_name = ''.join(word.capitalize() for word in new_mod_name.split('_'))
+        index_content = f'''import React, {{ useState, useEffect }} from 'react';
+
+export default function {component_name}() {{
+  const [data, setData] = useState(null);
+  const [error, setError] = useState(null);
+
+  useEffect(() => {{
+    fetch('/{new_mod_name}/status')
+      .then(res => res.json())
+      .then(setData)
+      .catch(setError);
+  }}, []);
+
+  if (error) return <div>Error: {{error.message}}</div>;
+  if (!data) return <div>Loading...</div>;
+
+  return (
+    <div>
+      <h1>{module_name_human}</h1>
+      <pre>{{JSON.stringify(data, null, 2)}}</pre>
+    </div>
+  );
+}}
+'''
+        index_file.write_text(index_content, encoding='utf-8')
+    
+    module_json = target_path / "module.json"
+    if not module_json.exists():
+        module_json_content = f'''{{
+  "name": "{new_mod_name}",
+  "version": "1.0.0",
+  "description": "{module_name_human} module",
+  "routes": ["/{new_mod_name}/status"],
+  "views": ["{component_name}"]
+}}
+'''
+        module_json.write_text(module_json_content, encoding='utf-8')
+    
+    index_html = target_path / "index.html"
+    if not index_html.exists():
+        index_html_content = f'''<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>{module_name_human}</title>
+</head>
+<body>
+  <div id="root"></div>
+  <script type="module" src="./index.tsx"></script>
+</body>
+</html>
+'''
+        index_html.write_text(index_html_content, encoding='utf-8')
+    
+    api_generator = APIClientGenerator(target_path)
+    if api_generator.load_contract():
+        api_generator.save_generated_files()
+    
+    env_file = target_path / ".env"
+    if not env_file.exists():
+        env_lines = [f'{key}=' for key in env_keys] if env_keys else [f'# {module_name_upper}_CONFIG=']
+        env_content = '\n'.join(env_lines) + '\n'
+        env_file.write_text(env_content, encoding='utf-8')
 
 
 def RUN_EXPANSION_TASK(task_text: str, project_map: ProjectMap = None, module_name: str = None) -> str:
     """
     Uses ProjectMap to create new modules or components in the correct location.
+    CONTRACT-FIRST: emits contract before code generation.
     ENFORCES FULL FUNCTIONALITY - NO SKELETONS ALLOWED.
     """
     if project_map is None:
@@ -82,111 +234,24 @@ def RUN_EXPANSION_TASK(task_text: str, project_map: ProjectMap = None, module_na
                     encoding='utf-8'
                 )
         else:
-            # Create backend module with 5-File Core Contract
-            app_file = target_path / "app.py"
-            if not app_file.exists():
-                app_file.write_text(
-                    f"from fastapi import APIRouter\n"
-                    f"import httpx\n\n"
-                    f"router = APIRouter()\n\n"
-                    f"@router.get('/status')\n"
-                    f"async def get_status():\n"
-                    f"    return {{'module': '{new_mod_name}', 'status': 'active'}}\n",
-                    encoding='utf-8'
-                )
+            # CONTRACT-FIRST: Emit contract BEFORE generating code
+            contract = _emit_contract_first(target_path, new_mod_name)
             
-            index_file = target_path / "index.tsx"
-            if not index_file.exists():
-                index_file.write_text(
-                    f"import React, {{ useEffect, useState }} from 'react';\n\n"
-                    f"export default function {new_mod_name.title().replace('_', '')}() {{\n"
-                    f"  const [data, setData] = useState(null);\n\n"
-                    f"  useEffect(() => {{\n"
-                    f"    fetch('/api/{new_mod_name}/status')\n"
-                    f"      .then(r => r.json())\n"
-                    f"      .then(setData)\n"
-                    f"      .catch(console.error);\n"
-                    f"  }}, []);\n\n"
-                    f"  return <div>{{data ? JSON.stringify(data) : 'Loading...'}}</div>;\n"
-                    f"}}\n",
-                    encoding='utf-8'
-                )
+            # Generate code from contract
+            _generate_code_from_contract(contract, target_path, new_mod_name)
             
-            # Create module.json (manifest)
-            module_json = target_path / "module.json"
-            if not module_json.exists():
-                import json
-                module_json.write_text(
-                    json.dumps({
-                        "name": new_mod_name,
-                        "description": f"Auto-generated module: {new_mod_name}",
-                        "version": "1.0.0",
-                        "entrypoint": "app.py",
-                        "ui_link": "index.html",
-                        "language": "python",
-                        "status": "active"
-                    }, indent=2),
-                    encoding='utf-8'
-                )
+            # CONTRACT-CONFORMANCE GATE: Validate generated code matches contract
+            validator = ContractValidator(target_path)
+            is_valid, errors, warnings = validator.validate()
             
-            # Create index.html (C15: was missing, causing 404)
-            index_html = target_path / "index.html"
-            if not index_html.exists():
-                index_html.write_text(
-                    f"<!DOCTYPE html>\n"
-                    f"<html lang=\"en\">\n"
-                    f"<head>\n"
-                    f"    <meta charset=\"UTF-8\">\n"
-                    f"    <meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\n"
-                    f"    <title>{new_mod_name.replace('_', ' ').title()}</title>\n"
-                    f"</head>\n"
-                    f"<body>\n"
-                    f"    <div id=\"root\"></div>\n"
-                    f"    <script type=\"module\" src=\"/src/index.tsx\"></script>\n"
-                    f"</body>\n"
-                    f"</html>\n",
-                    encoding='utf-8'
-                )
+            if not is_valid:
+                raise Exception(f"Contract conformance gate failed: {errors}")
             
-            # Create contracts.json (API contract)
-            contracts_json = target_path / "contracts.json"
-            if not contracts_json.exists():
-                import json
-                contracts_json.write_text(
-                    json.dumps({
-                        "module": new_mod_name,
-                        "routes": [
-                            {
-                                "method": "GET",
-                                "path": "/status",
-                                "query_params": [],
-                                "response_schema": {"module": "str", "status": "str"},
-                                "data_source": None,
-                                "description": "Module status endpoint"
-                            }
-                        ],
-                        "views": [
-                            {
-                                "name": new_mod_name.title().replace('_', ''),
-                                "component": "index.tsx",
-                                "data_dependencies": ["/status"],
-                                "routes_consumed": ["/status"]
-                            }
-                        ],
-                        "fetch_sites": [],
-                        "field_mappings": {}
-                    }, indent=2),
-                    encoding='utf-8'
-                )
+            differ = ContractDiffer(target_path)
+            diff_result = differ.diff()
             
-            # Create .env template
-            env_file = target_path / ".env"
-            if not env_file.exists():
-                env_file.write_text(
-                    f"# Environment variables for {new_mod_name}\n"
-                    f"# Add API keys and configuration here\n",
-                    encoding='utf-8'
-                )
+            if diff_result.get("missing_routes") or diff_result.get("missing_views"):
+                raise Exception(f"Contract conformance gate failed: {diff_result}")
         
         narrate("Naomi Kade", f"Module structure created for {new_mod_name} with 5-File Core Contract + contracts.json.")
         return f"SUCCESS: Module '{new_mod_name}' created at {target_path} with 5-File Core Contract (app.py, index.tsx, module.json, contracts.json, .env)."

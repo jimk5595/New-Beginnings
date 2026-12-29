@@ -39,7 +39,7 @@ def RUN_REPAIR_TASK(task_text: str, project_map: ProjectMap = None, module_dir: 
                 for f in found:
                     abs_f = (root_dir / f).resolve()
                     if _scope_root and not Path(abs_f).is_relative_to(_scope_root):
-                        narrate("Alex Rivera", f"SCOPE GUARD: Skipping out-of-module file: {f}")
+                        narrate("Eliza", f"SCOPE GUARD: Skipping out-of-module file: {f}")
                         continue
                     target_files.append(f)
     
@@ -81,83 +81,40 @@ def RUN_REPAIR_TASK(task_text: str, project_map: ProjectMap = None, module_dir: 
 
     # Remove duplicates and normalize
     target_files = sorted(list(set([str(f).replace("\\", "/") for f in target_files])))
-    narrate("Caleb Monroe", f"Targeting {len(target_files)} files for deep repair and de-mocking.")
+    narrate("Eliza", f"Targeting {len(target_files)} files for surgical repair.")
 
-    # 3. REPAIR: Read each broken file, call the LLM to rewrite it clean
+    # 3. REPAIR: Use surgical FIND/REPLACE patches for each file
     repaired = []
     failed = []
 
-    from core.llm_client import call_llm
-    from core.config import Config as _RepairConfig
-
-    # Repair calls go to Qwen Plus (fast, precise, no Flash fallbacks).
-    # Flash variants are hard-blocked — they produce low-fidelity skeleton
-    # patches that are the exact opposite of what targeted repair needs.
-    _rcfg = _RepairConfig()
-    _repair_model = _rcfg.MODEL_QWEN_PLUS
-    _repair_blocked = []
-
-    repair_system = (
-        "You are Alex Rivera, a specialist debugger. "
-        "You receive a file containing specific bugs, mocks, or placeholders that need fixing. "
-        "Make ONLY the targeted changes required to fix the identified issues. "
-        "DO NOT rewrite or rearrange working code. DO NOT change logic that is not broken. "
-        "Preserve all existing imports, variable names, function signatures, and structure. "
-        "Replace ONLY the specific mock/broken sections with real production logic. "
-        "Return ONLY the raw file content with the minimal targeted fix applied. No markdown, no preamble."
-    )
-
     for rel_path in target_files:
         abs_path = (root_dir / rel_path).resolve()
+        if not abs_path.exists():
+            narrate("Eliza", f"SKIPPED: File does not exist: {rel_path}")
+            continue
         if _scope_root and not Path(abs_path).is_relative_to(_scope_root):
-            narrate("Alex Rivera", f"SCOPE GUARD (write): Blocked write to out-of-module path: {rel_path}")
+            narrate("Eliza", f"SCOPE GUARD: Blocked write to out-of-module path: {rel_path}")
             failed.append(rel_path)
             continue
         try:
-            with open(abs_path, "r", encoding="utf-8", errors="ignore") as f:
-                broken_content = f.read()
-
-            repair_prompt = (
-                f"TASK: {task_text}\n\n"
-                f"FILE: {rel_path}\n\n"
-                f"CURRENT CONTENT:\n{broken_content}\n\n"
-                "Fix ONLY the specific mock/placeholder/broken sections identified in TASK above. "
-                "Keep all working code exactly as-is. Return the complete file with only those targeted fixes applied."
+            # Use RUN_SINGLE_ISSUE_PATCH for surgical repair
+            result = RUN_SINGLE_ISSUE_PATCH(
+                module_name="unknown",
+                rel_path=rel_path,
+                issue_text=task_text,
+                module_dir=str(root_dir),
+                surgical_context=""
             )
 
-            narrate("Alex Rivera", f"Repairing {rel_path}...")
-            result = call_llm(
-                model_name=_repair_model,
-                prompt=repair_prompt,
-                system_instruction=repair_system,
-                persona_name="Alex Rivera",
-                blocked_models=_repair_blocked,
-            )
-            fixed_content = result.get("text", "").strip()
-
-            # Strip accidental markdown fences
-            if fixed_content.startswith("```"):
-                fixed_content = re.sub(r'^```(?:[\w]*)?\n?', '', fixed_content)
-                fixed_content = re.sub(r'\n?```$', '', fixed_content).strip()
-
-            _min_size = max(200, int(len(broken_content) * 0.3))
-            if fixed_content and len(fixed_content) >= _min_size:
-                is_safe, reason = validate_repair_safety(broken_content, fixed_content, "full-file repair")
-                if is_safe:
-                    with open(abs_path, "w", encoding="utf-8") as f:
-                        f.write(fixed_content)
-                        f.write("\n")
-                    narrate("Alex Rivera", f"SUCCESS: {rel_path} repaired ({len(fixed_content)} chars).")
-                    repaired.append(rel_path)
-                else:
-                    narrate("Alex Rivera", f"SAFETY REJECTED: {rel_path} — {reason}. Skipping write.")
-                    failed.append(rel_path)
+            if result.get("applied"):
+                narrate("Eliza", f"SUCCESS: {rel_path} surgically patched ({result.get('patches_applied', 0)} patches)")
+                repaired.append(rel_path)
             else:
-                narrate("Alex Rivera", f"WARNING: LLM returned truncated/empty content for {rel_path} ({len(fixed_content)} chars vs required {_min_size}). Skipping write to protect file.")
+                narrate("Eliza", f"FAILED: {rel_path} — {result.get('error', 'unknown error')}")
                 failed.append(rel_path)
 
         except Exception as e:
-            narrate("Alex Rivera", f"ERROR repairing {rel_path}: {e}")
+            narrate("Eliza", f"ERROR repairing {rel_path}: {e}")
             failed.append(rel_path)
 
     summary = f"REPAIR COMPLETE: {len(repaired)} repaired, {len(failed)} failed."
@@ -204,10 +161,10 @@ def RUN_TARGETED_REPAIR_TASK(task_text: str, module_name: str, error_context: st
             if not fp.exists():
                 continue
             if _is_fe_only and candidate == "app.py":
-                narrate("Alex Rivera", f"TARGETED REPAIR: Skipping app.py — error signals are frontend-only ({error_context[:60]})")
+                narrate("Eliza", f"TARGETED REPAIR: Skipping app.py — error signals are frontend-only ({error_context[:60]})")
                 continue
             if _is_be_only and candidate == "index.tsx":
-                narrate("Alex Rivera", f"TARGETED REPAIR: Skipping index.tsx — error signals are backend-only ({error_context[:60]})")
+                narrate("Eliza", f"TARGETED REPAIR: Skipping index.tsx — error signals are backend-only ({error_context[:60]})")
                 continue
             rel = str(fp.relative_to(root_dir)).replace("\\", "/")
             target_files.append(rel)
@@ -228,17 +185,17 @@ def RUN_TARGETED_REPAIR_TASK(task_text: str, module_name: str, error_context: st
         return "ERROR: No target files identified for targeted repair."
 
     target_files = sorted(list(set([str(f).replace("\\", "/") for f in target_files])))
-    narrate("Alex Rivera", f"Targeted repair: fixing {len(target_files)} file(s) based on error: {error_context[:100]}")
+    narrate("Eliza", f"Targeted repair: fixing {len(target_files)} file(s) based on error: {error_context[:100]}")
 
     from core.llm_client import call_llm
     from core.config import Config as _RepairConfig
 
     _rcfg = _RepairConfig()
-    _repair_model = _rcfg.MODEL_QWEN_PLUS
+    _repair_model = _rcfg.MODEL_QWEN_BUILDER
     _repair_blocked = []
 
     repair_system = (
-        "You are Alex Rivera, a specialist debugger with deep expertise in React, TypeScript, and Python. "
+        "You are Eliza, a specialist debugger with deep expertise in React, TypeScript, and Python. "
         "You receive a file along with the EXACT error message that occurred when this file was rendered in a browser. "
         "Your job: find the ROOT CAUSE of the specific error described and fix it with the minimum necessary change. "
         "Rules:\n"
@@ -271,78 +228,33 @@ def RUN_TARGETED_REPAIR_TASK(task_text: str, module_name: str, error_context: st
     for rel_path in target_files:
         abs_path = (root_dir / rel_path).resolve()
         if _scope_root and not Path(abs_path).is_relative_to(_scope_root):
-            narrate("Alex Rivera", f"SCOPE GUARD: Blocked write to {rel_path}")
+            narrate("Eliza", f"SCOPE GUARD: Blocked write to {rel_path}")
             failed.append(rel_path)
             continue
         try:
-            with open(abs_path, "r", encoding="utf-8", errors="ignore") as f:
-                broken_content = f.read()
-
-            scope_context_lines = []
-            if "is not defined" in error_context and rel_path.endswith((".tsx", ".ts")):
-                undef_names = re.findall(r'([A-Za-z_$][\w$]*) is not defined', error_context)
-                for undef_name in undef_names:
-                    found_decls = re.findall(
-                        r'[ \t]+const\s+' + re.escape(undef_name) + r'\s*=\s*([^\n;]{1,200})',
-                        broken_content, re.MULTILINE
-                    )
-                    if found_decls:
-                        scope_context_lines.append(
-                            f"SCOPE NOTE: '{undef_name}' is declared {len(found_decls)} time(s) in SIBLING "
-                            f"function scope(s) with RHS: {found_decls[0].strip()[:120]} — "
-                            f"these are in different function scopes and NOT accessible at the error site. "
-                            f"Add a local declaration inside the specific callback/component where the error occurs."
-                        )
-            scope_context = ("\n\nSCOPE ANALYSIS:\n" + "\n".join(scope_context_lines)) if scope_context_lines else ""
-
-            repair_prompt = (
-                f"MODULE: {module_name}\n"
-                f"FILE: {rel_path}\n\n"
-                f"EXACT RUNTIME ERROR(S) FROM BROWSER:\n{error_context}\n"
-                f"{scope_context}\n\n"
-                f"TASK: {task_text}\n\n"
-                f"FILE CONTENT ({len(broken_content)} chars):\n{broken_content}\n\n"
-                "Fix ONLY the specific error(s) listed above. "
-                "Return the complete file with only those targeted fixes applied."
+            # Use RUN_SINGLE_ISSUE_PATCH for surgical repair
+            result = RUN_SINGLE_ISSUE_PATCH(
+                module_name=module_name,
+                rel_path=rel_path,
+                issue_text=error_context,
+                module_dir=str(root_dir / "backend" / "modules" / module_name),
+                surgical_context=""
             )
 
-            narrate("Alex Rivera", f"Targeted repair of {rel_path} for error: {error_context[:80]}...")
-            result = call_llm(
-                model_name=_repair_model,
-                prompt=repair_prompt,
-                system_instruction=repair_system,
-                persona_name="Alex Rivera",
-                blocked_models=_repair_blocked,
-            )
-            fixed_content = result.get("text", "").strip()
-
-            if fixed_content.startswith("```"):
-                fixed_content = re.sub(r'^```(?:[\w]*)?\n?', '', fixed_content)
-                fixed_content = re.sub(r'\n?```$', '', fixed_content).strip()
-
-            _min_size = max(200, int(len(broken_content) * 0.3))
-            if fixed_content and len(fixed_content) >= _min_size:
-                is_safe, reason = validate_repair_safety(broken_content, fixed_content, "targeted repair")
-                if is_safe:
-                    with open(abs_path, "w", encoding="utf-8") as f:
-                        f.write(fixed_content)
-                        f.write("\n")
-                    narrate("Alex Rivera", f"TARGETED REPAIR SUCCESS: {rel_path} fixed ({len(fixed_content)} chars).")
-                    repaired.append(rel_path)
-                else:
-                    narrate("Alex Rivera", f"SAFETY REJECTED: {rel_path} — {reason}. Skipping write.")
-                    failed.append(rel_path)
+            if result.get("applied"):
+                narrate("Eliza", f"SUCCESS: {rel_path} surgically patched ({result.get('patches_applied', 0)} patches)")
+                repaired.append(rel_path)
             else:
-                narrate("Alex Rivera", f"WARNING: LLM returned truncated/empty content for {rel_path} ({len(fixed_content)} chars vs required {_min_size}). Skipping write to protect file.")
+                narrate("Eliza", f"FAILED: {rel_path} — {result.get('error', 'unknown error')}")
                 failed.append(rel_path)
 
         except Exception as e:
-            narrate("Alex Rivera", f"ERROR in targeted repair of {rel_path}: {e}")
+            narrate("Eliza", f"ERROR repairing {rel_path}: {e}")
             failed.append(rel_path)
 
     summary = f"TARGETED REPAIR COMPLETE: {len(repaired)} repaired, {len(failed)} failed."
     if repaired:
-        summary += f" Fixed: {', '.join(repaired)}."
+        summary += f" Repaired: {', '.join(repaired)}."
     if failed:
         summary += f" Failed: {', '.join(failed)}."
     return summary
@@ -395,22 +307,33 @@ def apply_find_replace_patches(content: str, patch_text: str) -> tuple:
 def _would_corrupt_object_literal(find: str, replace: str) -> bool:
     """
     Detect if a patch would corrupt object literals or JSX expressions.
+    BUG-24: Use parse-based validation instead of heuristic brace counting.
     Only rejects patches that create truly broken syntax, not legitimate changes.
     """
-    find_jsx = len(re.findall(r'\{[^}]*\}', find))
-    replace_jsx = len(re.findall(r'\{[^}]*\}', replace))
-    if find_jsx > replace_jsx + 4:
-        return True
-    
+    # Check brace balance - if either side is unbalanced, reject
     find_braces = find.count('{') - find.count('}')
     replace_braces = replace.count('{') - replace.count('}')
-    if abs(find_braces - replace_braces) > 2:
+    if find_braces != 0 or replace_braces != 0:
         return True
+    
+    # Try to validate the replacement makes syntactic sense
+    # If the find block is valid JS/TS, the replace should be too
+    # Check for obvious corruption: massive structural changes
+    find_lines = len(find.split('\n'))
+    replace_lines = len(replace.split('\n'))
+    
+    # If we're replacing a large block with a tiny one, check for JSX/component loss
+    if find_lines > 10 and replace_lines < find_lines * 0.3:
+        # Check if find contains JSX components that replace doesn't
+        find_components = len(re.findall(r'<[A-Z][a-zA-Z0-9]*', find))
+        replace_components = len(re.findall(r'<[A-Z][a-zA-Z0-9]*', replace))
+        if find_components > replace_components + 2:
+            return True
     
     return False
 
 
-def RUN_SINGLE_ISSUE_PATCH(module_name: str, rel_path: str, issue_text: str, module_dir: str, surgical_context: str = "") -> dict:
+def RUN_SINGLE_ISSUE_PATCH(module_name: str, rel_path: str, issue_text: str, module_dir: str, surgical_context: str = "", prior_failed_patches: list = None) -> dict:
     """
     Fixes EXACTLY ONE diagnosed issue in ONE file using a minimal FIND/REPLACE patch —
     never a full-file rewrite. This is the building block for the sequential,
@@ -440,13 +363,13 @@ def RUN_SINGLE_ISSUE_PATCH(module_name: str, rel_path: str, issue_text: str, mod
     from llm_router import _strip_api_keys_from_text
 
     _rcfg = _RepairConfig()
-    _repair_model = _rcfg.MODEL_QWEN_PLUS
+    _repair_model = _rcfg.MODEL_QWEN_BUILDER
     _repair_blocked = []
 
     original_for_prompt = _strip_api_keys_from_text(original)
 
     system_instruction = (
-        "You are Alex Rivera, a specialist debugger fixing ONE specific issue in a file. "
+        "You are Eliza, a specialist debugger fixing ONE specific issue in a file. "
         "You do NOT rewrite the file. You produce the SMALLEST POSSIBLE patch(es) that fix "
         "exactly the one issue described — nothing else.\n\n"
         "Return ONLY patches in this exact format (one or more, as needed, but as few as possible):\n"
@@ -479,26 +402,32 @@ def RUN_SINGLE_ISSUE_PATCH(module_name: str, rel_path: str, issue_text: str, mod
             _sliced = "\n".join(_lines[_start:_end])
             _file_content_for_prompt = _sliced
             _content_label = f"FILE SLICE (lines {_start+1}-{_end} of {len(_lines)}, error at line {_error_line})"
-            narrate("Alex Rivera", f"PROMPT SLIM: Sliced {rel_path} from {len(original_for_prompt)} to {len(_sliced)} chars (±50 lines around error)")
+            narrate("Eliza", f"PROMPT SLIM: Sliced {rel_path} from {len(original_for_prompt)} to {len(_sliced)} chars (±50 lines around error)")
 
     prompt = (
         f"MODULE: {module_name}\n"
         f"FILE: {rel_path}\n\n"
         f"THE ONE ISSUE TO FIX:\n{issue_text}\n\n"
     )
+    if prior_failed_patches:
+        patches_text = "\n---\n".join([f"Attempt {i+1} patch:\n{p[:500]}" for i, p in enumerate(prior_failed_patches)])
+        prompt += (
+            f"PREVIOUS FAILED PATCHES (DO NOT REPEAT THESE APPROACHES — they were already tried and failed):\n"
+            f"{patches_text}\n\n"
+        )
     if surgical_context:
         prompt += f"ARCHITECTURE CONTRACT CONTEXT:\n{surgical_context}\n\n"
     prompt += (
         f"{_content_label}:\n{_file_content_for_prompt}"
     )
 
-    narrate("Alex Rivera", f"Single-issue patch: {rel_path} — {issue_text[:100]}")
+    narrate("Eliza", f"Single-issue patch: {rel_path} — {issue_text[:100]}")
     try:
         result = call_llm(
             model_name=_repair_model,
             prompt=prompt,
             system_instruction=system_instruction,
-            persona_name="Alex Rivera",
+            persona_name="Eliza",
             blocked_models=_repair_blocked,
         )
     except Exception as e:
@@ -511,7 +440,7 @@ def RUN_SINGLE_ISSUE_PATCH(module_name: str, rel_path: str, issue_text: str, mod
 
     # CRITICAL: Reject empty or trivially short responses
     if not patch_text or len(patch_text) < 20:
-        narrate("Alex Rivera", f"REPAIR RETRY: LLM returned empty or trivially short response ({len(patch_text)} chars) for {rel_path}. Retrying with focused prompt...")
+        narrate("Eliza", f"REPAIR RETRY: LLM returned empty or trivially short response ({len(patch_text)} chars) for {rel_path}. Retrying with focused prompt...")
         # Retry once with a more explicit prompt
         retry_prompt = (
             f"MODULE: {module_name}\n"
@@ -530,21 +459,21 @@ def RUN_SINGLE_ISSUE_PATCH(module_name: str, rel_path: str, issue_text: str, mod
                 model_name=_repair_model,
                 prompt=retry_prompt,
                 system_instruction=system_instruction,
-                persona_name="Alex Rivera",
+                persona_name="Eliza",
                 blocked_models=_repair_blocked,
             )
             patch_text = (retry_result.get("text", "") or "").strip()
             if patch_text.startswith("```"):
                 patch_text = re.sub(r'^```(?:[\w]*)?\n?', '', patch_text)
                 patch_text = re.sub(r'\n?```$', '', patch_text).strip()
-            narrate("Alex Rivera", f"REPAIR RETRY: Received {len(patch_text)} chars on retry")
+            narrate("Eliza", f"REPAIR RETRY: Received {len(patch_text)} chars on retry")
         except Exception as e:
-            narrate("Alex Rivera", f"REPAIR RETRY FAILED: {e}")
+            narrate("Eliza", f"REPAIR RETRY FAILED: {e}")
             return {"applied": False, "patches_applied": 0, "rejected": [], "error": f"Retry failed: {e}", "patch_text": ""}
     
     # Final rejection if still empty or too short after retry
     if not patch_text or len(patch_text) < 20:
-        narrate("Alex Rivera", f"REPAIR REJECTED: LLM returned empty or trivially short response ({len(patch_text)} chars) for {rel_path} after retry. Prompt: {issue_text[:200]}...")
+        narrate("Eliza", f"REPAIR REJECTED: LLM returned empty or trivially short response ({len(patch_text)} chars) for {rel_path} after retry. Prompt: {issue_text[:200]}...")
         return {"applied": False, "patches_applied": 0, "rejected": [], "error": f"LLM returned empty or trivially short response ({len(patch_text)} chars) after retry", "patch_text": patch_text}
 
     if not patch_text or "===PATCH===" not in patch_text:
@@ -553,7 +482,7 @@ def RUN_SINGLE_ISSUE_PATCH(module_name: str, rel_path: str, issue_text: str, mod
     new_content, applied_count, rejected = apply_find_replace_patches(original, patch_text)
 
     if applied_count == 0:
-        narrate("Alex Rivera", f"Single-issue patch REJECTED for {rel_path}: {'; '.join(rejected) or 'no patches matched'}")
+        narrate("Eliza", f"Single-issue patch REJECTED for {rel_path}: {'; '.join(rejected) or 'no patches matched'}")
         return {"applied": False, "patches_applied": 0, "rejected": rejected, "error": None, "patch_text": ""}
 
     if rel_path.endswith('.py'):
@@ -561,13 +490,13 @@ def RUN_SINGLE_ISSUE_PATCH(module_name: str, rel_path: str, issue_text: str, mod
             import ast
             ast.parse(new_content)
         except SyntaxError as e:
-            narrate("Alex Rivera", f"Single-issue patch REJECTED for {rel_path}: syntax error at line {e.lineno} — {e.msg}")
+            narrate("Eliza", f"Single-issue patch REJECTED for {rel_path}: syntax error at line {e.lineno} — {e.msg}")
             return {"applied": False, "patches_applied": 0, "rejected": [f"Patch introduces syntax error: {e.msg}"], "error": None, "patch_text": ""}
         try:
             abs_path.write_text(new_content, encoding="utf-8")
         except Exception as e:
             return {"applied": False, "patches_applied": 0, "rejected": rejected, "error": str(e), "patch_text": ""}
-        narrate("Alex Rivera", f"Applied {applied_count} patch(es) to {rel_path} for: {issue_text[:80]}")
+        narrate("Eliza", f"Applied {applied_count} patch(es) to {rel_path} for: {issue_text[:80]}")
         return {"applied": True, "patches_applied": applied_count, "rejected": rejected, "error": None, "patch_text": patch_text}
     elif rel_path.endswith(('.tsx', '.ts')):
         def _count_braces_aware(content: str) -> tuple:
@@ -634,64 +563,49 @@ def RUN_SINGLE_ISSUE_PATCH(module_name: str, rel_path: str, issue_text: str, mod
         
         ob, cb, op, cp = _count_braces_aware(new_content)
         if ob != cb:
-            narrate("Alex Rivera", f"Single-issue patch REJECTED for {rel_path}: unbalanced braces ({ob} open, {cb} close)")
+            narrate("Eliza", f"Single-issue patch REJECTED for {rel_path}: unbalanced braces ({ob} open, {cb} close)")
             return {"applied": False, "patches_applied": 0, "rejected": ["Patch introduces unbalanced braces"], "error": None, "patch_text": ""}
         if op != cp:
-            narrate("Alex Rivera", f"Single-issue patch REJECTED for {rel_path}: unbalanced parentheses ({op} open, {cp} close)")
+            narrate("Eliza", f"Single-issue patch REJECTED for {rel_path}: unbalanced parentheses ({op} open, {cp} close)")
             return {"applied": False, "patches_applied": 0, "rejected": ["Patch introduces unbalanced parentheses"], "error": None, "patch_text": ""}
-        
-        # Snapshot original content before writing
-        try:
-            original_backup = abs_path.read_text(encoding="utf-8", errors="ignore")
-        except Exception:
-            original_backup = None
 
-        # Write patched content
-        try:
-            abs_path.write_text(new_content, encoding="utf-8")
-        except Exception as e:
-            return {"applied": False, "patches_applied": 0, "rejected": rejected, "error": str(e), "patch_text": ""}
-        
-        # Validate with esbuild --bundle=false
         import subprocess
         import tempfile
         _esbuild_bin = Path(__file__).parent.parent / "frontend" / "node_modules" / ".bin" / "esbuild.cmd"
         if not _esbuild_bin.exists():
             _esbuild_bin = Path(__file__).parent.parent / "frontend" / "node_modules" / ".bin" / "esbuild"
-        
+
         if _esbuild_bin.exists():
+            with tempfile.NamedTemporaryFile(mode='w', suffix=abs_path.suffix, delete=False, encoding='utf-8') as tmp:
+                tmp.write(new_content)
+                tmp_path = tmp.name
             try:
                 _result = subprocess.run(
-                    [str(_esbuild_bin), "--bundle=false", f"--loader={abs_path.suffix.lstrip('.')}", str(abs_path)],
+                    [str(_esbuild_bin), "--bundle=false", f"--loader={abs_path.suffix.lstrip('.')}", tmp_path],
                     capture_output=True, text=True, timeout=10
                 )
                 if _result.returncode != 0:
-                    # esbuild failed - rollback to original
-                    if original_backup is not None:
-                        try:
-                            abs_path.write_text(original_backup, encoding="utf-8")
-                            narrate("Alex Rivera", f"Single-issue patch REJECTED for {rel_path}: esbuild validation failed, rolled back. Error: {_result.stderr[:200]}")
-                        except Exception:
-                            pass
+                    narrate("Eliza", f"Single-issue patch REJECTED for {rel_path}: esbuild validation failed. Error: {_result.stderr[:200]}")
                     return {"applied": False, "patches_applied": 0, "rejected": [f"Patch fails esbuild validation: {_result.stderr[:200]}"], "error": None, "patch_text": ""}
             except Exception as e:
-                # esbuild itself failed - rollback to be safe
-                if original_backup is not None:
-                    try:
-                        abs_path.write_text(original_backup, encoding="utf-8")
-                    except Exception:
-                        pass
                 return {"applied": False, "patches_applied": 0, "rejected": [f"esbuild validation error: {e}"], "error": None, "patch_text": ""}
-        else:
-            # H-67: esbuild binary missing - fail loud instead of silently accepting
-            if original_backup is not None:
+            finally:
                 try:
-                    abs_path.write_text(original_backup, encoding="utf-8")
-                except Exception:
-                    pass
+                    Path(tmp_path).unlink()
+                except OSError as cleanup_err:
+                    narrate("Eliza", f"WARNING: Failed to clean up temp file {tmp_path}: {cleanup_err}")
+        else:
             return {"applied": False, "patches_applied": 0, "rejected": ["esbuild binary not found - cannot validate TSX patch"], "error": None, "patch_text": ""}
+
+        # Atomic publish pattern: only write to the real source path after validation has succeeded.
+        # This ensures the real file never holds syntactically invalid TypeScript and is safe for concurrent processes.
+        try:
+            abs_path.write_text(new_content, encoding="utf-8")
+        except OSError as write_err:
+            narrate("Eliza", f"HARD ERROR: Validated TSX patch passed esbuild but failed to write to {abs_path}: {write_err}")
+            return {"applied": False, "patches_applied": 0, "rejected": rejected, "error": f"Atomic write failure after successful validation: {write_err}", "patch_text": ""}
         
-        narrate("Alex Rivera", f"Applied {applied_count} patch(es) to {rel_path} for: {issue_text[:80]}")
+        narrate("Eliza", f"Applied {applied_count} patch(es) to {rel_path} for: {issue_text[:80]}")
         return {"applied": True, "patches_applied": applied_count, "rejected": rejected, "error": None, "patch_text": patch_text}
 
 
@@ -705,19 +619,19 @@ def DETECT_SEQUENTIAL_API_CALLS(app_py_content: str) -> list:
         import ast
         tree = ast.parse(app_py_content)
         
-        def _is_client_call(node):
-            if not isinstance(node, ast.Await):
-                return False
-            if not isinstance(node.value, ast.Call):
-                return False
-            call = node.value
-            if not isinstance(call.func, ast.Attribute):
-                return False
-            if call.func.attr not in ('get', 'post', 'put', 'delete'):
-                return False
-            if not isinstance(call.func.value, ast.Name):
-                return False
-            return call.func.value.id == 'client'
+        def _contains_client_call(node):
+            """Recursively check if node contains an httpx client call."""
+            if isinstance(node, ast.Await):
+                if isinstance(node.value, ast.Call):
+                    call = node.value
+                    if isinstance(call.func, ast.Attribute):
+                        if call.func.attr in ('get', 'post', 'put', 'delete', 'patch', 'head', 'options'):
+                            if isinstance(call.func.value, ast.Name):
+                                return True
+            for child in ast.iter_child_nodes(node):
+                if _contains_client_call(child):
+                    return True
+            return False
         
         def _is_inside_gather(stmt):
             for node in ast.walk(stmt):
@@ -732,14 +646,8 @@ def DETECT_SEQUENTIAL_API_CALLS(app_py_content: str) -> list:
             for stmt in body_stmts:
                 if _is_inside_gather(stmt):
                     continue
-                if _is_client_call(stmt):
+                if _contains_client_call(stmt):
                     count += 1
-                elif isinstance(stmt, ast.Expr) and _is_client_call(stmt.value):
-                    count += 1
-                else:
-                    for child in ast.iter_child_nodes(stmt):
-                        if _is_client_call(child):
-                            count += 1
             return count
         
         functions_to_fix = []

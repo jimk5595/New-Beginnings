@@ -371,23 +371,11 @@ class UnifiedOrchestrator:
         # "conversational" and "system" are always non-technical regardless of what else is detected
         is_technical = category in technical_categories
 
-        # ROWAN HALE PLANNING PASS: For repair/patch tasks, Rowan must plan FIRST before Alex executes.
-        # Rowan traces root cause, maps file impacts, and writes a RepairPlan that Alex follows.
-        _rowan_repair_plan = ""
-        if category in ("repair", "patch"):
-            _rowan_repair_plan = await self._rowan_repair_planning(text, category, user_name=user_name)
-            if _rowan_repair_plan:
-                narrate("Rowan Hale", f"RepairPlan complete. Handoff to {assigned_to} for execution.")
-
-        # For builds, Rowan planning is handled inside llm_router.py build pipeline (split into parallel calls).
-        # No duplicate planning here — saves LLM cost and avoids confusing the system with two plans.
-
+        # Simplified repair handling - skip Rowan planning for faster execution
+        _repair_chunks = []
+        
         narrate("Marcus Hale", f"Building high-fidelity instruction set for {assigned_to}...")
-        sys_instr = self._build_system_instruction(persona, category, is_technical, user_name=user_name)
-
-        # Inject Rowan's repair plan into the prompt if we have one
-        if _rowan_repair_plan:
-            text = f"{text}\n\n### ROWAN HALE REPAIR PLAN ###\n{_rowan_repair_plan}\n### END REPAIR PLAN ###"
+        sys_instr = self._build_system_instruction(persona, category, is_technical, user_name=user_name, task_text=text)
 
         if daemon:
             import uuid
@@ -428,7 +416,7 @@ class UnifiedOrchestrator:
             self.active_tasks[task_id] = {"status": "IN_PROGRESS", "category": category, "assigned_to": assigned_to, "prompt": text}
             
             # Fire and forget into the background
-            task = asyncio.create_task(self._execute_task_background(task_id, text, sys_instr, category, assigned_to, orch_data, is_technical, attachments=attachments, session_id=session_id))
+            task = asyncio.create_task(self._execute_task_background(task_id, text, sys_instr, category, assigned_to, orch_data, is_technical, attachments=attachments, session_id=session_id, repair_chunks=_repair_chunks))
             self._background_tasks[task_id] = task
             
             return {
@@ -505,7 +493,11 @@ class UnifiedOrchestrator:
         return False
 
     def _extract_module_name(self, task_text: str) -> str:
-        """Finds a registered module name mentioned in the task text for scope locking."""
+        """Finds a registered module name mentioned in the task text for scope locking.
+        For platform-level repairs (files in backend/core/, backend/tools/, etc.),
+        returns 'platform' to indicate this is not module-specific."""
+        
+        # First, try to find a registered module name
         try:
             from core.integration_engine import get_registry
             registry = get_registry()
@@ -516,6 +508,25 @@ class UnifiedOrchestrator:
                     return mod_name
         except Exception:
             pass
+        
+        # No registered module found - check if this is a platform-level repair
+        # Look for file paths in the task text that indicate platform files
+        platform_patterns = [
+            r'backend/core/',
+            r'backend/tools/',
+            r'backend/schemas/',
+            r'backend/api/',
+            r'backend/memory_system/',
+            r'backend/database/',
+            r'backend/llm_router\.py',
+            r'backend/build\.py',
+            r'backend/main\.py',
+        ]
+        
+        for pattern in platform_patterns:
+            if re.search(pattern, task_text, re.IGNORECASE):
+                return "platform"
+        
         return ""
 
     def _set_task_scope(self, category: str, task_text: str) -> str:
@@ -525,11 +536,18 @@ class UnifiedOrchestrator:
         Returns the module name that was locked (empty string if none)."""
         if category in ("patch", "repair"):
             mod_name = self._extract_module_name(task_text)
-            if mod_name:
+            if mod_name and mod_name != "platform":
+                # Real module — lock scope to that module
                 task_scope.set_task_scope(category, mod_name)
                 narrate("Eliza", f"Patch/Repair scope locked to module: '{mod_name}' — writes outside backend/modules/{mod_name}/ are blocked.")
                 return mod_name
+            elif mod_name == "platform":
+                # Platform-level repair — NO module restriction, full access to core files
+                task_scope.set_task_scope(category, "")
+                narrate("Eliza", f"Platform-level repair detected — full access to core files granted.")
+                return ""
             else:
+                # No module detected — no scope restriction
                 task_scope.set_task_scope(category, "")
         else:
             task_scope.set_task_scope(category, "")
@@ -599,7 +617,7 @@ class UnifiedOrchestrator:
         except Exception as _lock_e:
             narrate("Integrity Monitor", f"WARNING: Failed to remove .building lock after build failure — module may remain stuck and hidden from repair monitoring: {_lock_e}")
 
-    async def _execute_task_direct(self, text: str, sys_instr: str, category: str, assigned_to: str, orch_data: dict, is_technical: bool, attachments: List[str] = None, session_id: str = "default", user_name: str = "default") -> Dict[str, Any]:
+    async def _execute_task_direct(self, text: str, sys_instr: str, category: str, assigned_to: str, orch_data: dict, is_technical: bool, attachments: List[str] = None, session_id: str = "default", user_name: str = "default", repair_chunks: List[str] = None) -> Dict[str, Any]:
         """Synchronous execution (waits for result)."""
         from memory_system.history_manager import get_history_manager
         history_mgr = get_history_manager(session_id)
@@ -608,16 +626,48 @@ class UnifiedOrchestrator:
         if is_technical:
             narrate("Eliza", f"Orchestrating technical action for '{text[:100]}...' via {assigned_to}...")
             self._set_task_scope(category, text)
+            
             try:
-                result_dict = await call_gemini_with_tools(
-                    prompt=text,
-                    system_instruction=sys_instr,
-                    category=category,
-                    persona_name=assigned_to,
-                    clear_history=True,
-                    attachments=attachments,
-                    history=session_history
-                )
+                # Use pre-created chunks if provided, otherwise single execution
+                if repair_chunks and len(repair_chunks) > 1:
+                    # Execute each chunk in parallel (1 bug per chunk)
+                    async def _execute_chunk(i, chunk):
+                        narrate("Eliza", f"Executing repair chunk {i}/{len(repair_chunks)}...")
+                        chunk_prompt = f"### ORIGINAL TASK ###\n{text[:500]}\n\n### BUG TO FIX ({i}/{len(repair_chunks)}) ###\n{chunk}\n### END BUG ###\n\n### FILE EXISTENCE RULE ###\nYou MUST verify the target file exists before attempting any patch.\nIf the file path in the bug description does not exist on disk, SKIP this bug and report 'SKIPPED: file does not exist'.\nDO NOT invent or guess file paths. Only edit files that actually exist.\n### END RULE ###\n\n### PLATFORM REPAIR PROTOCOL ###\nThis is a platform-level repair. You MUST use FS_WRITE_FILE to edit core files directly.\nDO NOT call RUN_EXPANSION_TASK. DO NOT create modules or 'repair_chunk' directories.\nEdit backend/core/*.py, backend/tools/*.py, backend/build.py, backend/main.py in-place.\n### END PROTOCOL ###"
+                        result = await call_gemini_with_tools(
+                            prompt=chunk_prompt,
+                            system_instruction=sys_instr,
+                            category=category,
+                            persona_name=assigned_to,
+                            clear_history=(i == 1),
+                            attachments=attachments if i == 1 else None,
+                            history=session_history
+                        )
+                        return result.get("text", "")
+                    
+                    tasks = [_execute_chunk(i, chunk) for i, chunk in enumerate(repair_chunks, 1)]
+                    all_results = await asyncio.gather(*tasks)
+                    
+                    # Combine results
+                    combined_text = "\n\n".join([
+                        f"## Chunk {i+1} Results\n{result}"
+                        for i, result in enumerate(all_results)
+                    ])
+                    result_dict = {
+                        "text": combined_text,
+                        "thought_signature": all_results[-1] if all_results else None
+                    }
+                else:
+                    # Single execution path (no chunks)
+                    result_dict = await call_gemini_with_tools(
+                        prompt=text,
+                        system_instruction=sys_instr,
+                        category=category,
+                        persona_name=assigned_to,
+                        clear_history=True,
+                        attachments=attachments,
+                        history=session_history
+                    )
             except asyncio.CancelledError:
                 # CancelledError is a BaseException and bypasses `except Exception` below.
                 # Without this, cancelling a direct (non-background) technical task left
@@ -700,10 +750,10 @@ class UnifiedOrchestrator:
             "orchestration": orch_data
         }
 
-    async def _execute_task_background(self, task_id: str, text: str, sys_instr: str, category: str, assigned_to: str, orch_data: dict, is_technical: bool, attachments: List[str] = None, session_id: str = "default"):
+    async def _execute_task_background(self, task_id: str, text: str, sys_instr: str, category: str, assigned_to: str, orch_data: dict, is_technical: bool, attachments: List[str] = None, session_id: str = "default", repair_chunks: List[str] = None):
         """Asynchronous execution (runs in background)."""
         try:
-            result_data = await self._execute_task_direct(text, sys_instr, category, assigned_to, orch_data, is_technical, attachments=attachments, session_id=session_id)
+            result_data = await self._execute_task_direct(text, sys_instr, category, assigned_to, orch_data, is_technical, attachments=attachments, session_id=session_id, repair_chunks=repair_chunks)
 
             # Determine actual success/failure — _execute_task_direct always returns
             # status "COMPLETED"/"OK" even when the underlying build pipeline returned
@@ -762,11 +812,11 @@ class UnifiedOrchestrator:
                 narrate("Eliza", f"SUCCESS: Background task {task_id} ({category}) completed by {assigned_to}.")
             # Push a chat notification so the frontend can display build completion/failure
             if _build_actually_failed:
-                notification_msg = f"❌ {assigned_to} FAILED the {category} task. {completion_text[:8000]}"
+                notification_msg = f"❌ {assigned_to} FAILED the {category} task. {completion_text}"
             elif _build_has_warning:
-                notification_msg = f"⚠️ {assigned_to} could NOT complete the {category} task — module was written but does not work. {completion_text[:8000]}"
+                notification_msg = f"⚠️ {assigned_to} could NOT complete the {category} task — module was written but does not work. {completion_text}"
             else:
-                notification_msg = f"✅ {assigned_to} has completed the {category} task. {completion_text[:8000] if completion_text else 'All files written and module is now active.'}"
+                notification_msg = f"✅ {assigned_to} has completed the {category} task. {completion_text if completion_text else 'All files written and module is now active.'}"
             
             # Broadcast to ALL active SSE sessions (not just the originating session)
             # This handles SSE reconnections and session ID mismatches
@@ -886,6 +936,7 @@ class UnifiedOrchestrator:
         Rowan Hale planning pass for repair/patch tasks.
         Traces root cause, maps file impacts, and produces a RepairPlan.
         Returns the plan text to be injected into the executor's prompt.
+        For large tasks, splits into chunks to avoid truncation.
         """
         from core.llm_client import call_llm_async
 
@@ -921,36 +972,84 @@ class UnifiedOrchestrator:
             "### END REPAIR PLAN ###"
         )
 
-        # Build Rowan's prompt
-        rowan_prompt = (
-            f"REPAIR TASK for module '{module_name}':\n\n"
-            f"{task}\n\n"
-            f"Analyze this repair request and produce a RepairPlan following the structure above.\n"
-            f"Focus on root cause analysis and file impacts. Do NOT write code."
-        )
+        # Split large tasks into chunks to avoid truncation
+        # If task is > 3000 chars, split by bug markers (BUG-XX or ### headings)
+        task_chunks = []
+        if len(task) > 3000:
+            # Try to split by BUG-XX markers first
+            bug_sections = re.split(r'(?=\*\*BUG-\d+)', task)
+            if len(bug_sections) > 1:
+                # Group bugs into chunks of ~3000 chars each
+                current_chunk = ""
+                for section in bug_sections:
+                    if len(current_chunk) + len(section) > 3000 and current_chunk:
+                        task_chunks.append(current_chunk)
+                        current_chunk = section
+                    else:
+                        current_chunk += section
+                if current_chunk:
+                    task_chunks.append(current_chunk)
+            else:
+                # Fall back to splitting by ### headings
+                heading_sections = re.split(r'(?=###)', task)
+                current_chunk = ""
+                for section in heading_sections:
+                    if len(current_chunk) + len(section) > 3000 and current_chunk:
+                        task_chunks.append(current_chunk)
+                        current_chunk = section
+                    else:
+                        current_chunk += section
+                if current_chunk:
+                    task_chunks.append(current_chunk)
 
-        try:
-            # Call Rowan Hale using the planning model (Qwen Max for architecture/planning)
-            result = await call_llm_async(
-                model_name=self.config.MODEL_QWEN_MAX,
-                prompt=rowan_prompt,
-                system_instruction=rowan_system,
-                persona_name="Rowan Hale",
-                history=None,
-                max_tokens=4096,
-                disable_search=True
+        # If no chunks were created or task is small, process as single chunk
+        if not task_chunks:
+            task_chunks = [task]
+
+        # Process each chunk
+        all_plans = []
+        for i, chunk in enumerate(task_chunks):
+            if len(task_chunks) > 1:
+                narrate("Rowan Hale", f"Planning chunk {i+1}/{len(task_chunks)}...")
+
+            # Build Rowan's prompt
+            rowan_prompt = (
+                f"REPAIR TASK for module '{module_name}':\n\n"
+                f"{chunk}\n\n"
+                f"Analyze this repair request and produce a RepairPlan following the structure above.\n"
+                f"Focus on root cause analysis and file impacts. Do NOT write code."
             )
 
-            repair_plan = result.get("text", "").strip()
-            if repair_plan:
-                narrate("Rowan Hale", f"RepairPlan generated for '{module_name}' ({len(repair_plan)} chars)")
-                return repair_plan
-            else:
-                narrate("Rowan Hale", f"Warning: Empty RepairPlan for '{module_name}' — proceeding without plan")
-                return ""
-        except Exception as e:
-            narrate("Rowan Hale", f"Repair planning failed: {e} — proceeding without plan")
-            logger.error(f"Rowan repair planning failed: {e}")
+            try:
+                # Call Rowan Hale using the planning model (Qwen Max for architecture/planning)
+                # Use 16k token limit per chunk to avoid truncation on complex repair plans
+                result = await call_llm_async(
+                    model_name=self.config.MODEL_QWEN_MAX,
+                    prompt=rowan_prompt,
+                    system_instruction=rowan_system,
+                    persona_name="Rowan Hale",
+                    history=None,
+                    max_tokens=16384,
+                    disable_search=True
+                )
+
+                repair_plan = result.get("text", "").strip()
+                if repair_plan:
+                    all_plans.append(repair_plan)
+                    if len(task_chunks) > 1:
+                        narrate("Rowan Hale", f"Chunk {i+1} analyzed ({len(repair_plan)} chars)")
+                else:
+                    narrate("Rowan Hale", f"Warning: Empty RepairPlan for chunk {i+1}")
+            except Exception as e:
+                narrate("Rowan Hale", f"Repair planning failed for chunk {i+1}: {e}")
+                logger.error(f"Rowan repair planning failed: {e}")
+
+        if all_plans:
+            combined_plan = "\n\n".join(all_plans)
+            narrate("Rowan Hale", f"RepairPlan generated for '{module_name}' ({len(combined_plan)} chars)")
+            return combined_plan
+        else:
+            narrate("Rowan Hale", f"Warning: Empty RepairPlan for '{module_name}' — proceeding without plan")
             return ""
 
     async def _handle_surgical_repair(self, task: str, attachments: List[str] = None) -> Dict[str, Any]:
@@ -958,7 +1057,6 @@ class UnifiedOrchestrator:
         Handles surgical repair requests — precise fixes to specific bugs with file/line context.
         Routes to Marcus Hale with surgical repair protocol.
         """
-        import re
         
         # Extract file and line information from the task
         file_pattern = r'(?:file|in)\s+[\'"]?([\w\\/.]+\.py|[\w\\/.]+\.tsx|[\w\\/.]+\.ts|[\w\\/.]+\.js)[\'"]?'
@@ -1112,7 +1210,7 @@ class UnifiedOrchestrator:
             "persona_details": persona_details
         }
 
-    def _build_system_instruction(self, persona: dict, category: str, is_technical: bool, user_name: str = "default") -> str:
+    def _build_system_instruction(self, persona: dict, category: str, is_technical: bool, user_name: str = "default", task_text: str = None) -> str:
         """Constructs the persona-specific instructions for the LLM."""
         name = persona.get('name', 'Eliza')
         role = persona.get('role') or persona.get('description', 'AI Assistant')
@@ -1204,27 +1302,49 @@ class UnifiedOrchestrator:
         )
 
         if category in ("patch", "repair"):
-            patch_protocol = (
-                "\n\nPATCH/REPAIR PROTOCOL — SURGICAL SCOPE ONLY:\n"
-                "You are making a TARGETED fix to ONE existing module. The file guard is ACTIVE and will BLOCK any write outside that module's folder.\n"
-                "MANDATORY STEPS — follow in order:\n"
-                "1. Use FS_LIST_DIR to confirm the module directory (backend/modules/<module_name>/).\n"
-                "2. Use FS_READ_FILE to read ONLY the specific file(s) that need changing.\n"
-                "3. Identify the EXACT lines to change — nothing else.\n"
-                "4. Use FS_WRITE_FILE to write the file with ONLY that change applied. Everything else must be byte-for-byte identical.\n"
-                "5. If the change affects index.tsx or styles.css: call RUN_BUILD_SCRIPT(module_name=<the module>) to rebuild ONLY that module.\n"
-                "   If the change is app.py only: NO rebuild needed — the server hot-reloads Python automatically.\n"
-                "HARD BOUNDARIES — the file guard WILL REJECT these with a PermissionError:\n"
-                "- ANY write to backend/ core files (llm_router.py, build.py, main.py, orchestrator.py, etc.)\n"
-                "- ANY write to another module's folder\n"
-                "- ANY write to frontend/ node_modules/ or system config files\n"
-                "- Running a full system rebuild (RUN_BUILD_SCRIPT with no module_name)\n"
-                "DO NOT:\n"
-                "- Rewrite the entire file — copy existing content and change only the targeted section\n"
-                "- Delete files or directories\n"
-                "- Add new dependencies or change module.json unless explicitly asked\n"
-                "- Touch .env unless the fix specifically requires a new key\n"
-            )
+            # Check if this is a platform-level repair (Eliza has full access to core files)
+            module_name = self._extract_module_name(task_text) if task_text else ""
+            if module_name == "platform":
+                patch_protocol = (
+                    "\n\nPLATFORM REPAIR PROTOCOL — FULL ACCESS GRANTED:\n"
+                    "You are making a TARGETED fix to PLATFORM CORE FILES. You have FULL ACCESS to modify:\n"
+                    "- backend/core/*.py (orchestrator.py, repair_orchestrator.py, deterministic_repair.py, etc.)\n"
+                    "- backend/build.py, backend/llm_router.py, backend/main.py\n"
+                    "- backend/tools/*.py (repair.py, expansion.py, etc.)\n"
+                    "- backend/schemas/*.py (delegation_engine.py, etc.)\n"
+                    "- Any other platform infrastructure files\n"
+                    "MANDATORY STEPS — follow in order:\n"
+                    "1. Use FS_READ_FILE to read ONLY the specific file(s) that need changing.\n"
+                    "2. Identify the EXACT lines to change — nothing else.\n"
+                    "3. Use FS_WRITE_FILE to write the file with ONLY that change applied. Everything else must be byte-for-byte identical.\n"
+                    "DO NOT:\n"
+                    "- Rewrite entire files — copy existing content and change only the targeted section\n"
+                    "- Delete files or directories unless explicitly asked\n"
+                    "- Modify module-specific files unless the repair requires it\n"
+                    "- Touch .env unless the fix specifically requires a new key\n"
+                )
+            else:
+                patch_protocol = (
+                    "\n\nPATCH/REPAIR PROTOCOL — SURGICAL SCOPE ONLY:\n"
+                    "You are making a TARGETED fix to ONE existing module. The file guard is ACTIVE and will BLOCK any write outside that module's folder.\n"
+                    "MANDATORY STEPS — follow in order:\n"
+                    "1. Use FS_LIST_DIR to confirm the module directory (backend/modules/<module_name>/).\n"
+                    "2. Use FS_READ_FILE to read ONLY the specific file(s) that need changing.\n"
+                    "3. Identify the EXACT lines to change — nothing else.\n"
+                    "4. Use FS_WRITE_FILE to write the file with ONLY that change applied. Everything else must be byte-for-byte identical.\n"
+                    "5. If the change affects index.tsx or styles.css: call RUN_BUILD_SCRIPT(module_name=<the module>) to rebuild ONLY that module.\n"
+                    "   If the change is app.py only: NO rebuild needed — the server hot-reloads Python automatically.\n"
+                    "HARD BOUNDARIES — the file guard WILL REJECT these with a PermissionError:\n"
+                    "- ANY write to backend/ core files (llm_router.py, build.py, main.py, orchestrator.py, etc.)\n"
+                    "- ANY write to another module's folder\n"
+                    "- ANY write to frontend/ node_modules/ or system config files\n"
+                    "- Running a full system rebuild (RUN_BUILD_SCRIPT with no module_name)\n"
+                    "DO NOT:\n"
+                    "- Rewrite the entire file — copy existing content and change only the targeted section\n"
+                    "- Delete files or directories\n"
+                    "- Add new dependencies or change module.json unless explicitly asked\n"
+                    "- Touch .env unless the fix specifically requires a new key\n"
+                )
             return f"{base_instr}{patch_protocol}\n\n{REASONING_PROTOCOL}"
 
         if is_technical:

@@ -62,7 +62,7 @@ class LocalQwenProvider(BaseProvider):
             "system_prompt": system_prompt,
             "user_prompt": user_prompt,
             "temperature": 0.7,
-            "max_new_tokens": 4096
+            "max_new_tokens": 32768
         }
         
         try:

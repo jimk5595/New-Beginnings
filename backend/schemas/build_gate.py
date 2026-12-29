@@ -447,9 +447,11 @@ class BuildGate:
             errors.append("CONTRACT_ERROR: app.py missing 'def register():'")
         
         # SPLIT ARCHITECTURE: Check if app.py imports from domain route files
-        # In split architecture, app.py is a stub that imports routers from *_routes.py files
+        # In split architecture, app.py is a stub that imports routers from *_routes.py or routers/*.py files
         # Each domain route file must have its own router = APIRouter()
-        domain_route_files = [fname for fname in blob.keys() if fname.endswith('_routes.py')]
+        domain_route_files = [fname for fname in blob.keys()
+                              if fname.endswith('_routes.py')
+                              or (fname.startswith('routers/') and fname.endswith('.py') and fname != 'routers/__init__.py')]
         
         if domain_route_files:
             # Split architecture detected - validate each domain route file
@@ -1547,10 +1549,12 @@ class BuildGate:
             ):
                 _backend_route_defs.add(_rm.group(1))
 
-            # SPLIT ARCHITECTURE: Also scan all *_routes.py files for route decorators
+            # SPLIT ARCHITECTURE: Also scan all *_routes.py and routers/*.py files for route decorators
             # In split architecture, routes are distributed across domain-specific files
-            # (e.g., weather_routes.py, seismic_routes.py) and imported into app.py
-            _domain_route_files = [fname for fname in blob.keys() if fname.endswith('_routes.py')]
+            # (e.g., weather_routes.py, routers/weather.py) and imported into app.py
+            _domain_route_files = [fname for fname in blob.keys()
+                                   if fname.endswith('_routes.py')
+                                   or (fname.startswith('routers/') and fname.endswith('.py') and fname != 'routers/__init__.py')]
             for _route_file in _domain_route_files:
                 _route_content = blob.get(_route_file, "")
                 for _rm in _re_proxy.finditer(
@@ -1566,7 +1570,7 @@ class BuildGate:
                 _orphan_list = ", ".join(_orphan_fetches[:6])
                 errors.append(
                     f"CONTRACT_ERROR: index.tsx fetches {len(_orphan_fetches)} route(s) with no "
-                    f"matching @router.get/post in app.py or *_routes.py: {_orphan_list}. "
+                    f"matching @router.get/post in app.py, *_routes.py, or routers/*.py: {_orphan_list}. "
                     f"Every frontend fetch(/api/MODULE/path) MUST have a backend route. "
                     f"Missing routes return 404 and cause silent API failures in the UI."
                 )

@@ -2656,11 +2656,15 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
     thinking_triggers = ["analyze", "report", "summarize", "chat", "explain", "opinion", "reason"]
     is_thinking_task = any(t in prompt_lower for t in thinking_triggers)
     
-    # Priority: Expansion/Building (Coding) always takes precedence over thinking/reasoning
-    # Complex Code / Modules -> Qwen Builder (qwen4-35b-a3b)
+    # Repair/patch tasks ALWAYS use Qwen Builder (qwen4-35b-a3b) - the builder/repairer model
+    # Do NOT route repairs to qwen4-max even if they contain "analyze" or "report" keywords
+    is_repair_task = category in ("repair", "patch")
+    
+    # Priority: Expansion/Building (Coding) -> Qwen Builder (qwen4-35b-a3b)
+    # Repair/Patch -> Qwen Builder (qwen4-35b-a3b)
     # Deep Reasoning / Logic -> Qwen Max (qwen4-max)
     # Everything Else -> Qwen Builder (qwen4-35b-a3b)
-    if is_expansion:
+    if is_expansion or is_repair_task:
         target_model = config.MODEL_QWEN_BUILDER
     elif is_thinking_task:
         target_model = config.MODEL_QWEN_MAX
@@ -3109,7 +3113,7 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                 # Build all parallel tasks: Part A + per-view routes
                 _parallel_tasks = [
                     asyncio.wait_for(
-                        call_llm_async(config.MODEL_QWEN_MAX, _rowan_partA_prompt, system_instruction="You are Rowan Hale, System Architect. You produce plans, not code. Output ONLY valid JSON.", max_tokens=16384, persona_name="Rowan Hale", history=None, blocked_models=BUILD_BLOCKED_MODELS, disable_search=True),
+                        call_llm_async(config.MODEL_QWEN_MAX, _rowan_partA_prompt, system_instruction="You are Rowan Hale, System Architect. You produce plans, not code. Output ONLY valid JSON.", max_tokens=65536, persona_name="Rowan Hale", history=None, blocked_models=BUILD_BLOCKED_MODELS, disable_search=True),
                         timeout=240.0
                     )
                 ]
@@ -3117,7 +3121,7 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                 for _view_name, _route_prompt in _route_tasks:
                     _parallel_tasks.append(
                         asyncio.wait_for(
-                            call_llm_async(config.MODEL_QWEN_MAX, _route_prompt, system_instruction="You are Rowan Hale, System Architect. You produce plans, not code. Output ONLY valid JSON.", max_tokens=16384, persona_name="Rowan Hale", history=None, blocked_models=BUILD_BLOCKED_MODELS, disable_search=True),
+                            call_llm_async(config.MODEL_QWEN_MAX, _route_prompt, system_instruction="You are Rowan Hale, System Architect. You produce plans, not code. Output ONLY valid JSON.", max_tokens=65536, persona_name="Rowan Hale", history=None, blocked_models=BUILD_BLOCKED_MODELS, disable_search=True),
                             timeout=240.0
                         )
                     )
@@ -5032,7 +5036,7 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                                             REPAIR_MODEL,
                                             _s2_density_prompt,
                                             system_instruction="",
-                                            max_tokens=16384,
+                                            max_tokens=65536,
                                             persona_name="Isaac Moreno",
                                             history=None,
                                             blocked_models=BUILD_BLOCKED_MODELS,
@@ -5222,7 +5226,7 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                                             call_llm_async(
                                                 BUILD_MODEL, _repair_prompt,
                                                 system_instruction="You are Isaac Moreno, Senior Backend Engineer. Fix validation rule violations in FastAPI route handlers. Output ONLY the fixed route code.",
-                                                max_tokens=16384, persona_name="Isaac Moreno",
+                                                max_tokens=65536, persona_name="Isaac Moreno",
                                                 history=None, blocked_models=BUILD_BLOCKED_MODELS,
                                                 disable_search=True
                                             ),
@@ -5331,7 +5335,7 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                                                             call_llm_async(
                                                                 BUILD_MODEL, _retry_prompt,
                                                                 system_instruction="You are Isaac Moreno. Fix validation errors while maintaining valid Python syntax. Output ONLY the fixed route code.",
-                                                                max_tokens=16384, persona_name="Isaac Moreno",
+                                                                max_tokens=65536, persona_name="Isaac Moreno",
                                                                 history=None, blocked_models=BUILD_BLOCKED_MODELS,
                                                                 disable_search=True
                                                             ),
@@ -7193,14 +7197,14 @@ FIXED LINES:"""
                     narrate("Isaac Moreno", f"DOMAIN [{v_idx+1}/{len(extracted_views)}]: '{view_name}' merging {len(_all_routes)} parts — sizes: {_part_sizes}, total: {_total_before_dedup} chars")
                     
                     # Deduplicate routes by extracting individual functions across sub-sections
-                    _seen_funcs = {}  # func_name -> subsection index that owns it
-                    _deduped_parts = []
+                    # When duplicates are found, keep the richer (longer) implementation
+                    _seen_funcs = {}  # signature -> (subsection_idx, block_text, block_length)
+                    _all_blocks_by_sig = {}  # signature -> list of all blocks found
                     _duplicates_removed = 0
-                    
+
                     for _route_idx, _route_text in enumerate(_all_routes):
                         # Extract individual functions from this sub-section
                         _func_blocks = re.split(r'(?=\n@router\.)', _route_text)
-                        _kept_blocks = []
                         for _block in _func_blocks:
                             _block = _block.strip()
                             if not _block:
@@ -7211,16 +7215,29 @@ FIXED LINES:"""
                                 _func_name = _func_match.group(1)
                                 _route_path = _route_match.group(1) if _route_match else ""
                                 _signature = f"{_route_path}:{_func_name}"
+                                _block_len = len(_block)
+
+                                if _signature not in _all_blocks_by_sig:
+                                    _all_blocks_by_sig[_signature] = []
+                                _all_blocks_by_sig[_signature].append((_route_idx, _block, _block_len))
+
                                 if _signature in _seen_funcs:
-                                    _duplicates_removed += 1
-                                    narrate("Isaac Moreno", f"DOMAIN [{v_idx+1}/{len(extracted_views)}]: Duplicate route removed: {_signature} (already in sub-section {_seen_funcs[_signature]+1})")
+                                    _existing_idx, _existing_block, _existing_len = _seen_funcs[_signature]
+                                    # Keep the richer (longer) implementation
+                                    if _block_len > _existing_len:
+                                        _seen_funcs[_signature] = (_route_idx, _block, _block_len)
+                                        _duplicates_removed += 1
+                                        narrate("Isaac Moreno", f"DOMAIN [{v_idx+1}/{len(extracted_views)}]: Duplicate route replaced with richer version: {_signature} (sub-section {_route_idx+1} > sub-section {_existing_idx+1})")
+                                    else:
+                                        _duplicates_removed += 1
+                                        narrate("Isaac Moreno", f"DOMAIN [{v_idx+1}/{len(extracted_views)}]: Duplicate route removed: {_signature} (sub-section {_route_idx+1} <= sub-section {_existing_idx+1})")
                                 else:
-                                    _seen_funcs[_signature] = _route_idx
-                                    _kept_blocks.append(_block)
-                            else:
-                                _kept_blocks.append(_block)
-                        if _kept_blocks:
-                            _deduped_parts.append("\n\n".join(_kept_blocks))
+                                    _seen_funcs[_signature] = (_route_idx, _block, _block_len)
+
+                    # Build final output with the winning blocks
+                    _deduped_parts = []
+                    for _signature, (_route_idx, _block, _block_len) in _seen_funcs.items():
+                        _deduped_parts.append(_block)
                     
                     narrate("Isaac Moreno", f"DOMAIN [{v_idx+1}/{len(extracted_views)}]: '{view_name}' deduplication complete — removed {_duplicates_removed} duplicate route(s), {len(_seen_funcs)} unique routes remain")
                     
@@ -7311,7 +7328,7 @@ FIXED LINES:"""
                                             _repair_res = await asyncio.wait_for(
                                                 call_llm_async(BUILD_MODEL, _repair_prompt,
                                                               system_instruction=marcus_system_instruction,
-                                                              max_tokens=16384, persona_name="Juniper Ryle",
+                                                              max_tokens=65536, persona_name="Juniper Ryle",
                                                               history=None, blocked_models=BUILD_BLOCKED_MODELS,
                                                               disable_search=True),
                                                 timeout=120.0
@@ -7641,7 +7658,7 @@ FIXED LINES:"""
                             _feat_res = await asyncio.wait_for(
                                 call_llm_async(BUILD_MODEL, _feat_prompt,
                                               system_instruction=marcus_system_instruction,
-                                              max_tokens=16384, persona_name="Juniper Ryle",
+                                              max_tokens=65536, persona_name="Juniper Ryle",
                                               history=None, blocked_models=BUILD_BLOCKED_MODELS,
                                               disable_search=True),
                                 timeout=180.0
@@ -8716,7 +8733,7 @@ router = APIRouter()
                                             call_llm_async(
                                                 BUILD_MODEL, _prm_repair_prompt,
                                                 system_instruction="You are Isaac Moreno, Senior Backend Engineer. Fix validation rule violations in FastAPI route handlers. Output ONLY the fixed route code.",
-                                                max_tokens=16384, persona_name="Isaac Moreno",
+                                                max_tokens=65536, persona_name="Isaac Moreno",
                                                 history=None, blocked_models=BUILD_BLOCKED_MODELS,
                                                 disable_search=True
                                             ),
@@ -8805,7 +8822,7 @@ router = APIRouter()
                                                             call_llm_async(
                                                                 BUILD_MODEL, _prm_retry_prompt,
                                                                 system_instruction="You are Isaac Moreno. Fix validation errors while maintaining valid Python syntax. Output ONLY the fixed route code.",
-                                                                max_tokens=16384, persona_name="Isaac Moreno",
+                                                                max_tokens=65536, persona_name="Isaac Moreno",
                                                                 history=None, blocked_models=BUILD_BLOCKED_MODELS,
                                                                 disable_search=True
                                                             ),
@@ -9489,6 +9506,16 @@ root.render(<App />);
                 if "Navigation" in _pcm_tsx and re.search(r"import\s*\{[^}]*Navigation[^}]*\}\s*from\s*['\"]lucide-react['\"]", _pcm_tsx):
                     _pcm_issues.append("RUNTIME_ERROR: index.tsx imports Navigation from lucide-react — shadows native JavaScript Navigation constructor")
                 
+                # Check 9b: RUNTIME_ERROR - Date constructor shadow (lucide-react)
+                # Detect <Date> or <Date/> usage as JSX when Date is imported from lucide-react
+                for _pcm_route_file in [f for f in merged_blob.keys() if f.endswith('.tsx')]:
+                    _pcm_tsx_content = merged_blob.get(_pcm_route_file, "")
+                    # Only flag actual JSX usage: <Date> or <Date/> or <Date ...>
+                    if re.search(r'<Date[\s/>]', _pcm_tsx_content) and re.search(r"import\s*\{[^}]*\bDate\b[^}]*\}\s*from\s*['\"]lucide-react['\"]", _pcm_tsx_content):
+                        # Exclude type annotations like useState<Date | null>
+                        if not re.search(r'useState<Date', _pcm_tsx_content):
+                            _pcm_issues.append(f"RUNTIME_ERROR: {_pcm_route_file} uses <Date> as JSX but Date is imported from lucide-react — shadows native JavaScript Date constructor. Fix: import with alias (Date as DateIcon) or use new Date() for data.")
+                
                 # Check 10: CONTRACT_ERROR - Cross-file consistency (orphan fetches)
                 # Every fetch('/api/MODULE/path') in TSX must have a matching @router.get/post in app.py
                 _pcm_frontend_fetch_paths = set()
@@ -9521,8 +9548,8 @@ root.render(<App />);
                     _pcm_app,
                 ):
                     _pcm_backend_route_defs.add(_pcm_rm.group(1))
-                # Also scan domain route files
-                for _pcm_route_file in [f for f in merged_blob.keys() if f.endswith('_routes.py')]:
+                # Also scan domain route files (both old *_routes.py and new routers/*.py patterns)
+                for _pcm_route_file in [f for f in merged_blob.keys() if f.endswith('_routes.py') or (f.startswith('routers/') and f.endswith('.py') and f != 'routers/__init__.py')]:
                     _pcm_route_content = merged_blob.get(_pcm_route_file, "")
                     for _pcm_rm in re.finditer(
                         r"@router[.](?:get|post|put|delete)\s*\([\'\"](/[^\'\"]+)[\'\"]",
@@ -9537,7 +9564,7 @@ root.render(<App />);
                     _pcm_orphan_list = ", ".join(_pcm_orphan_fetches[:6])
                     _pcm_issues.append(
                         f"CONTRACT_ERROR: index.tsx fetches {len(_pcm_orphan_fetches)} route(s) with no "
-                        f"matching @router.get/post in app.py or *_routes.py: {_pcm_orphan_list}. "
+                        f"matching @router.get/post in app.py, *_routes.py, or routers/*.py: {_pcm_orphan_list}. "
                         f"Every frontend fetch(/api/MODULE/path) MUST have a backend route."
                     )
             
@@ -11429,7 +11456,7 @@ root.render(<App />);
                                 REPAIR_MODEL,
                                 _regen_prompt,
                                 system_instruction="You are a React expert. Generate complete, production-ready index.tsx with all views fully implemented.",
-                                max_tokens=16384,
+                                max_tokens=65536,
                                 persona_name="Juniper Lin",
                                 history=None,
                                 blocked_models=BUILD_BLOCKED_MODELS,
@@ -19992,23 +20019,9 @@ async def get_precursor_analysis():
 
 
 
-                    # --- DETERMINISTIC REPAIR: FIRMS URL country code ---
-                    # build_gate detects "DATA_ERROR: FIRMS URL MANDATE violated" when the FIRMS API
-                    # URL doesn't use /world/ as the country code. Fix: replace any country-specific
-                    # code (USA, CAN, etc.) with /world/ in the FIRMS URL pattern.
-                    _firms_errors = [e for e in data_errors if "FIRMS URL MANDATE" in e]
-                    if _firms_errors:
-                        _firms_app = merged_blob.get("app.py", "")
-                        # Match FIRMS URL pattern and replace country code with /world/
-                        # Pattern: /VIIRS_SNPP_NRT/{country_code}/
-                        _firms_url_re = re.compile(r'(firms\.modaps\.eosdis\.nasa\.gov/api/country/csv/[^/]+/VIIRS_SNPP_NRT/)([^/]+)(/)')
-                        _firms_fixed = _firms_url_re.sub(r'\1world\3', _firms_app)
-                        if _firms_fixed != _firms_app:
-                            merged_blob["app.py"] = _firms_fixed
-                            _lui_changed = True
-                            for _firms_err in _firms_errors:
-                                data_errors.remove(_firms_err)
-                            narrate("Isaac Moreno", "DETERMINISTIC REPAIR: Replaced country-specific FIRMS URL with /world/ for global wildfire data.")
+                    # --- DETERMINISTIC REPAIR: FIRMS URL MANDATE ---
+                    # Handled by deterministic_repairs.json registry (FIRMS_WORLD_URL entries)
+                    # No inline code - registry-based TIER A repair
 
                     # --- DETERMINISTIC REPAIR: unterminated regex literal ---
                     # build_gate detects "SYNTAX_ERROR: index.tsx has an unterminated regular expression literal"
