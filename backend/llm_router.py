@@ -1838,7 +1838,7 @@ def _extract_personas_from_prompt(prompt: str, module_name: str) -> list:
                     "You extract structured data from text. Return JSON only.",
                     "Naomi Kade"
                 )
-                result = _future.result(timeout=180)
+                result = _future.result(timeout=15000)
             raw = (result.get("text") or "").strip()
             # Strip markdown code fences if present
             raw = re.sub(r'^```(?:json)?\s*', '', raw, flags=re.IGNORECASE)
@@ -2646,11 +2646,16 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
     prompt_start = prompt_lower[:150].strip()
     has_build_start = any(trigger in prompt_start for trigger in BUILD_VERBS)
 
-    is_expansion = (
-        (has_build_start or category in ("build", "complex_build", "web_build", "expansion"))
-        and any(kw in prompt_lower for kw in BUILD_NOUNS)
-        and (not has_question_mark or category == "build")
-    )
+    # CRITICAL: Repair/patch tasks must NEVER enter expansion path
+    if category in ("repair", "patch"):
+        is_expansion = False
+        narrate("System", f"REPAIR GUARD: category={category}, forcing is_expansion=False")
+    else:
+        is_expansion = (
+            (has_build_start or category in ("build", "complex_build", "web_build", "expansion"))
+            and any(kw in prompt_lower for kw in BUILD_NOUNS)
+            and (not has_question_mark or category == "build")
+        )
     
     # Task-based model selection
     thinking_triggers = ["analyze", "report", "summarize", "chat", "explain", "opinion", "reason"]
@@ -2662,7 +2667,7 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
     
     # Priority: Expansion/Building (Coding) -> Qwen Builder (qwen4-35b-a3b)
     # Repair/Patch -> Qwen Builder (qwen4-35b-a3b)
-    # Deep Reasoning / Logic -> Qwen Max (qwen4-max)
+    # Deep Reasoning / Logic -> Qwen Max (qwen4-35b-a3b)
     # Everything Else -> Qwen Builder (qwen4-35b-a3b)
     if is_expansion or is_repair_task:
         target_model = config.MODEL_QWEN_BUILDER
@@ -3034,9 +3039,13 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
             )
             
             try:
+                if _BUILD_STOPPED:
+                    narrate("Integrity Monitor", f"STOP SIGNAL RECEIVED. Halting build for '{module_name}' immediately.")
+                    _cleanup_lock(module_name)
+                    return {"success": False, "error": "Build stopped by user", "module": module_name}
                 _views_res = await asyncio.wait_for(
-                    call_llm_async(config.MODEL_QWEN_MAX, _views_extract_prompt, system_instruction="You are Rowan Hale, System Architect. You produce plans, not code. Output ONLY valid JSON.", max_tokens=4096, persona_name="Rowan Hale", history=None, blocked_models=BUILD_BLOCKED_MODELS, disable_search=True),
-                    timeout=120.0
+                    call_llm_async(config.MODEL_QWEN_MAX, _views_extract_prompt, system_instruction="You are Rowan Hale, System Architect. You produce plans, not code. Output ONLY valid JSON.", max_tokens=150000, persona_name="Rowan Hale", history=None, blocked_models=BUILD_BLOCKED_MODELS, disable_search=True),
+                    timeout=15000.0
                 )
                 _views_text = _views_res.get("text", "")
                 _views_text = re.sub(r'^```(?:json)?\s*', '', _views_text.strip())
@@ -3110,24 +3119,32 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                 _route_tasks.append((_view_name, _route_prompt))
             
             try:
+                if _BUILD_STOPPED:
+                    narrate("Integrity Monitor", f"STOP SIGNAL RECEIVED. Halting build for '{module_name}' immediately.")
+                    _cleanup_lock(module_name)
+                    return {"success": False, "error": "Build stopped by user", "module": module_name}
                 # Build all parallel tasks: Part A + per-view routes
                 _parallel_tasks = [
                     asyncio.wait_for(
-                        call_llm_async(config.MODEL_QWEN_MAX, _rowan_partA_prompt, system_instruction="You are Rowan Hale, System Architect. You produce plans, not code. Output ONLY valid JSON.", max_tokens=65536, persona_name="Rowan Hale", history=None, blocked_models=BUILD_BLOCKED_MODELS, disable_search=True),
-                        timeout=240.0
+                        call_llm_async(config.MODEL_QWEN_MAX, _rowan_partA_prompt, system_instruction="You are Rowan Hale, System Architect. You produce plans, not code. Output ONLY valid JSON.", max_tokens=150000, persona_name="Rowan Hale", history=None, blocked_models=BUILD_BLOCKED_MODELS, disable_search=True),
+                        timeout=15000.0
                     )
                 ]
                 
                 for _view_name, _route_prompt in _route_tasks:
                     _parallel_tasks.append(
                         asyncio.wait_for(
-                            call_llm_async(config.MODEL_QWEN_MAX, _route_prompt, system_instruction="You are Rowan Hale, System Architect. You produce plans, not code. Output ONLY valid JSON.", max_tokens=65536, persona_name="Rowan Hale", history=None, blocked_models=BUILD_BLOCKED_MODELS, disable_search=True),
-                            timeout=240.0
+                            call_llm_async(config.MODEL_QWEN_MAX, _route_prompt, system_instruction="You are Rowan Hale, System Architect. You produce plans, not code. Output ONLY valid JSON.", max_tokens=150000, persona_name="Rowan Hale", history=None, blocked_models=BUILD_BLOCKED_MODELS, disable_search=True),
+                            timeout=15000.0
                         )
                     )
                 
                 # Execute all in parallel
                 _parallel_results = await asyncio.gather(*_parallel_tasks, return_exceptions=True)
+                if _BUILD_STOPPED:
+                    narrate("Integrity Monitor", f"STOP SIGNAL RECEIVED. Halting build for '{module_name}' immediately.")
+                    _cleanup_lock(module_name)
+                    return {"success": False, "error": "Build stopped by user", "module": module_name}
                 
                 # Parse Part A (file/import/pitfall/contract/invariant manifests)
                 _partA_res = _parallel_results[0]
@@ -3192,8 +3209,8 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
             
             try:
                 structure_res = await asyncio.wait_for(
-                    call_llm_async(config.MODEL_QWEN_MAX, structure_prompt, system_instruction=marcus_system_instruction, max_tokens=4096, persona_name="Marcus Hale", history=None, blocked_models=BUILD_BLOCKED_MODELS, disable_search=True),
-                    timeout=60.0
+                    call_llm_async(config.MODEL_QWEN_MAX, structure_prompt, system_instruction=marcus_system_instruction, max_tokens=150000, persona_name="Marcus Hale", history=None, blocked_models=BUILD_BLOCKED_MODELS, disable_search=True),
+                    timeout=15000.0
                 )
             except asyncio.TimeoutError:
                 narrate("Marcus Hale", "Structure identification TIMEOUT after 60s — aborting build")
@@ -3273,8 +3290,8 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                     
                     try:
                         res = await asyncio.wait_for(
-                            call_llm_async(config.MODEL_QWEN_MAX, patterns_prompt, system_instruction=marcus_system_instruction, max_tokens=32768, persona_name="Elliot Shea", history=None, blocked_models=BUILD_BLOCKED_MODELS, disable_search=True),
-                            timeout=180.0
+                            call_llm_async(config.MODEL_QWEN_MAX, patterns_prompt, system_instruction=marcus_system_instruction, max_tokens=150000, persona_name="Elliot Shea", history=None, blocked_models=BUILD_BLOCKED_MODELS, disable_search=True),
+                            timeout=15000.0
                         )
                         patterns_text = res.get("text", "")
                         patterns_text = re.sub(r'^```(?:json)?\s*', '', patterns_text.strip())
@@ -3291,10 +3308,10 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                         # Retry once with even higher max_tokens if it was a truncation error
                         if "truncated" in str(e).lower() or "finish_reason='length'" in str(e):
                             try:
-                                narrate("Marcus Hale", f"Retrying patterns for '{view_name}' with max_tokens=65536...")
+                                narrate("Marcus Hale", f"Retrying patterns for '{view_name}' with max_tokens=150000...")
                                 res = await asyncio.wait_for(
-                                    call_llm_async(config.MODEL_QWEN_MAX, patterns_prompt, system_instruction=marcus_system_instruction, max_tokens=65536, persona_name="Marcus Hale", history=None, blocked_models=BUILD_BLOCKED_MODELS, disable_search=True),
-                                    timeout=240.0
+                                    call_llm_async(config.MODEL_QWEN_MAX, patterns_prompt, system_instruction=marcus_system_instruction, max_tokens=150000, persona_name="Marcus Hale", history=None, blocked_models=BUILD_BLOCKED_MODELS, disable_search=True),
+                                    timeout=15000.0
                                 )
                                 patterns_text = res.get("text", "")
                                 patterns_text = re.sub(r'^```(?:json)?\s*', '', patterns_text.strip())
@@ -3717,9 +3734,9 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                 (None, "- NO EMPTY/BARE EXCEPT BLOCKS MANDATE (validation WILL reject this on attempt 1 — do it right the first time): NEVER write `except: pass` or `except Exception: pass` with a body that does nothing. EVERY except block MUST at minimum do something observable — assign a fallback value (per ISOLATED API EXCEPTION MANDATE), append the error to a tracking list, or return a default. If a route has 2+ independent upstream sources and ALL of them fail, the route MUST raise `HTTPException(status_code=503, detail=...)` instead of silently returning an all-empty/all-zero payload — a route that always returns HTTP 200 even when every upstream call failed hides outages from the frontend. Pattern for multi-source routes: initialize `_failed_sources = []` at function start, `_failed_sources.append(str(e))` inside each per-source except block (in addition to setting that source's fallback value), and at the end: `if len(_failed_sources) >= <total_source_count>: raise HTTPException(status_code=503, detail=f\"All sources failed: {_failed_sources}\")`. Import with `from fastapi import HTTPException`. This is NOT optional and is NOT the same as the ROUTE TOP-LEVEL EXCEPTION MANDATE above — that mandate covers the one outer safety-net try/except for truly unexpected errors; THIS mandate covers the per-source except blocks you write inside the function body.\n"),
                 (None, "- NULL-SAFE NUMERIC MANDATE: Upstream JSON arrays (especially Open-Meteo / marine-api daily & hourly arrays) frequently contain `null` entries — a requested variable that the endpoint does not actually provide comes back as `[null, null, ...]`, NOT as a missing key. Guarding only the list index (`x[i] if i < len(x) else 0.0`) is NOT enough: `x[i]` can still be `None`, and `None * 2.23694` raises `TypeError`, which propagates to the route's outer try/except and silently collapses the ENTIRE route to its all-zero 'Service temporarily unavailable' fallback — wiping out the real data that DID load. ALWAYS coerce to a number before any arithmetic. Correct: `val = x[i] if (i < len(x) and x[i] is not None) else 0.0` then use `val * factor`; or inline `((x[i] or 0.0) * factor)`. Apply this to EVERY element you multiply, add, or round that originates from an upstream array or `.get()`. Per NULL-SAFE NUMERIC MANDATE.\n"),
                 (None, "- ⛔ NO-BLOCKING-LLM-IN-DATA-ROUTES MANDATE (HIGHEST PRIORITY — overrides every persona-call instruction below): An AI summary/analysis tool call (`_safe_call_llm`/`call_llm_async`) is a HEAVY ON-DEMAND tool that takes 15-90s+ to return. It must be invoked ONLY from a dedicated AI-button route — a route whose PATH contains the segment `/ai/` or the words `explain`/`narrative` (e.g. `/ai/explain`, `/ai/risk_narrative`) — i.e. only in response to an explicit user button click. EVERY data/GET route the frontend auto-fetches on page load (e.g. `/data/current`, `/feed/latest`, `/summary/today`) MUST NOT contain ANY `await _safe_call_llm(...)`/`await call_llm_async(...)` call whatsoever. Rationale (this is the #1 cause of total app failure): the call blocks the HTTP response for its full 15-90s latency, so the browser fetch fired on page load never resolves and the view is stuck on 'Loading…'/'Awaiting…'/'Acquiring…' FOREVER. Data routes must return ONLY the real upstream-API numbers/arrays and respond in well under a second. Do NOT add a `persona_analysis` field populated by an LLM call to a data route; if a data response needs a textual summary field, set it to a short f-string built from the already-fetched numbers, or `''`. The AI prose/persona synthesis for a view is produced SEPARATELY by that view's `/ai/...` button route, which the user triggers on demand. NEVER fan out multiple persona `_safe_call_llm` calls (and NEVER `asyncio.gather` them) inside a data route — that multiplies the hang. Per NO-BLOCKING-LLM-IN-DATA-ROUTES MANDATE.\n"),
-                (None, "- AI-BUTTON ROUTE MUST USE THE LLM MANDATE: Conversely, EVERY `/ai/...` button route (e.g. `/ai/explain`, `/ai/risk_narrative`, `/ai/<view>_briefing`) MUST actually call the AI tool via `await _safe_call_llm(model_name=os.getenv('QWEN_PLUS_MODEL','qwen4-max'), prompt=<data_block>, system_instruction=<persona_system>, persona_name='<Name>')` and return its text — that is the whole point of the AI button. Do NOT implement an AI-button route as a hardcoded string, a Wikipedia/3rd-party lookup, or a rules-based if/elif narrative; those are fake AI. The button route first gathers the same live upstream data the view shows, packs it into a `data_block` string, then asks the persona AI tool to analyze it. Per AI-BUTTON ROUTE MUST USE THE LLM MANDATE.\n"),
-                (None, "- PERSONA LLM CALL MODEL MANDATE: When generating route code that calls `_safe_call_llm` or `call_llm_async` (which, per the mandate above, only happens inside `/ai/...` button routes), ALWAYS specify `model_name=os.getenv('QWEN_PLUS_MODEL', 'qwen4-max')` — NEVER use `model_name='default'`. The string 'default' resolves to a third-party provider that is not configured for this system and will cause persona analysis routes to silently fail or call an unintended model. Correct: `await _safe_call_llm(model_name=os.getenv('QWEN_PLUS_MODEL', 'qwen4-max'), prompt=..., system_instruction=..., persona_name='...')`. Wrong: `await _safe_call_llm(model_name='default', ...)`. Per PERSONA LLM CALL MODEL MANDATE.\n"),
-                (None, "- NO HARDCODED PERSONA RESPONSES MANDATE (applies ONLY inside `/ai/...` button routes — data routes contain NO persona calls at all per the NO-BLOCKING-LLM-IN-DATA-ROUTES MANDATE above): Within an AI-button route, EVERY persona contribution MUST be generated by an independent `_safe_call_llm` call for that persona — NEVER substitute a persona's output with an f-string template, a fixed sentence, or a pre-written string. This platform has zero tolerance for fake persona outputs. If a route involves 3 personas (e.g. Dr. Lena Vance, Julian Rourke, Marin Kai), there MUST be 3 separate `_safe_call_llm` calls, each with that persona's system instruction and the real live data as the user prompt. Pattern: `lena_res = await _safe_call_llm(model_name=os.getenv('QWEN_PLUS_MODEL','qwen4-max'), prompt=data_block, system_instruction=lena_system, persona_name='Dr. Lena Vance'); rourke_res = await _safe_call_llm(...); kai_res = await _safe_call_llm(...)`. Then assemble: `domain_reports = {'Dr. Lena Vance': lena_res.get('text','').strip(), 'Julian Rourke': rourke_res.get('text','').strip(), 'Marin Kai': kai_res.get('text','').strip()}`. NEVER write `domain_reports = {'Julian Rourke': f'Solar wind speed recorded at {solar_wind_speed} km/s...'}` — that is a hardcoded string, not a persona response. Per NO HARDCODED PERSONA RESPONSES MANDATE.\n"),
+                (None, "- AI-BUTTON ROUTE MUST USE THE LLM MANDATE: Conversely, EVERY `/ai/...` button route (e.g. `/ai/explain`, `/ai/risk_narrative`, `/ai/<view>_briefing`) MUST actually call the AI tool via `await _safe_call_llm(model_name=os.getenv('QWEN_PLUS_MODEL','qwen4-35b-a3b'), prompt=<data_block>, system_instruction=<persona_system>, persona_name='<Name>')` and return its text — that is the whole point of the AI button. Do NOT implement an AI-button route as a hardcoded string, a Wikipedia/3rd-party lookup, or a rules-based if/elif narrative; those are fake AI. The button route first gathers the same live upstream data the view shows, packs it into a `data_block` string, then asks the persona AI tool to analyze it. Per AI-BUTTON ROUTE MUST USE THE LLM MANDATE.\n"),
+                (None, "- PERSONA LLM CALL MODEL MANDATE: When generating route code that calls `_safe_call_llm` or `call_llm_async` (which, per the mandate above, only happens inside `/ai/...` button routes), ALWAYS specify `model_name=os.getenv('QWEN_PLUS_MODEL', 'qwen4-35b-a3b')` — NEVER use `model_name='default'`. The string 'default' resolves to a third-party provider that is not configured for this system and will cause persona analysis routes to silently fail or call an unintended model. Correct: `await _safe_call_llm(model_name=os.getenv('QWEN_PLUS_MODEL', 'qwen4-35b-a3b'), prompt=..., system_instruction=..., persona_name='...')`. Wrong: `await _safe_call_llm(model_name='default', ...)`. Per PERSONA LLM CALL MODEL MANDATE.\n"),
+                (None, "- NO HARDCODED PERSONA RESPONSES MANDATE (applies ONLY inside `/ai/...` button routes — data routes contain NO persona calls at all per the NO-BLOCKING-LLM-IN-DATA-ROUTES MANDATE above): Within an AI-button route, EVERY persona contribution MUST be generated by an independent `_safe_call_llm` call for that persona — NEVER substitute a persona's output with an f-string template, a fixed sentence, or a pre-written string. This platform has zero tolerance for fake persona outputs. If a route involves 3 personas (e.g. Dr. Lena Vance, Julian Rourke, Marin Kai), there MUST be 3 separate `_safe_call_llm` calls, each with that persona's system instruction and the real live data as the user prompt. Pattern: `lena_res = await _safe_call_llm(model_name=os.getenv('QWEN_PLUS_MODEL','qwen4-35b-a3b'), prompt=data_block, system_instruction=lena_system, persona_name='Dr. Lena Vance'); rourke_res = await _safe_call_llm(...); kai_res = await _safe_call_llm(...)`. Then assemble: `domain_reports = {'Dr. Lena Vance': lena_res.get('text','').strip(), 'Julian Rourke': rourke_res.get('text','').strip(), 'Marin Kai': kai_res.get('text','').strip()}`. NEVER write `domain_reports = {'Julian Rourke': f'Solar wind speed recorded at {solar_wind_speed} km/s...'}` — that is a hardcoded string, not a persona response. Per NO HARDCODED PERSONA RESPONSES MANDATE.\n"),
                 (None, "- PERSONA MD FILE LOADING MANDATE: When a route uses a named persona (e.g. Dr. Lena Vance), ALWAYS load their system instruction from their .md file in the personas directory. CRITICAL IMPORT: `Path` here means `pathlib.Path` — you MUST write `from pathlib import Path` at the top of the file. Do NOT import `Path` from fastapi; FastAPI's `Path` is a path-parameter helper and calling `.parent` on it raises AttributeError, which silently collapses the entire route to its zero/error fallback. Pattern: `_persona_path = Path(__file__).parent.parent.parent / 'personas' / '<module_name>' / '<persona_id>.md'; _persona_system = _persona_path.read_text(encoding='utf-8') if _persona_path.exists() else 'You are <Name>, <Role>.'`. The persona_id is the snake_case filename (e.g. dr_lena_vance, julian_rourke, marin_kai). The .md file contains the full persona spec written by the user — it is FAR richer than any one-liner you could write inline. Falling back to a one-liner inline string is only acceptable if the file does not exist. NEVER skip loading the file and write a one-liner inline when the .md file will exist. Per PERSONA MD FILE LOADING MANDATE.\n"),
                 (None, "- NEVER use variable names containing 'mock_', 'sample_', or 'dummy_'.\n"),
                 (None, "- NEVER include hardcoded static data lists in return statements.\n"),
@@ -3972,7 +3989,7 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                 try:
                     content_res = await asyncio.wait_for(
                         call_llm_async(_file_model, file_prompt, system_instruction=_specialist_instruction, max_tokens=max_tok, persona_name=persona, history=None, blocked_models=_file_blocked, disable_search=True),
-                        timeout=180.0
+                        timeout=15000.0
                     )
                 except asyncio.TimeoutError:
                     narrate(persona, f"Stage 2 file generation TIMEOUT after 180s for {filename} — aborting")
@@ -4008,7 +4025,7 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                         json.loads(content)
                     except Exception:
                         narrate(persona, f"WARNING: {filename} is invalid JSON after stripping. Retrying generation...")
-                        retry_res = await call_llm_async(_file_model, file_prompt, system_instruction=marcus_system_instruction, max_tokens=4096, persona_name=persona, history=None, blocked_models=_file_blocked, disable_search=True)
+                        retry_res = await call_llm_async(_file_model, file_prompt, system_instruction=marcus_system_instruction, max_tokens=150000, persona_name=persona, history=None, blocked_models=_file_blocked, disable_search=True)
                         retry_content = retry_res.get("text", "").strip()
                         if retry_content.startswith("```"):
                             retry_content = re.sub(r'^```(?:[\w]*)?\n?', '', retry_content)
@@ -4679,8 +4696,8 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                         
                         try:
                             _retry_res = await asyncio.wait_for(
-                                call_llm_async(BUILD_MODEL, _retry_prompt, system_instruction=marcus_system_instruction, max_tokens=8192, persona_name=persona, history=None, blocked_models=BUILD_BLOCKED_MODELS, disable_search=True),
-                                timeout=180.0
+                                call_llm_async(BUILD_MODEL, _retry_prompt, system_instruction=marcus_system_instruction, max_tokens=150000, persona_name=persona, history=None, blocked_models=BUILD_BLOCKED_MODELS, disable_search=True),
+                                timeout=15000.0
                             )
                             _retry_content = _retry_res.get("text", "").strip()
                             _retry_content = re.sub(r'^```[\w]*\r?\n?', '', _retry_content)
@@ -4895,14 +4912,14 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                                 REPAIR_MODEL,
                                 _s2_regen_prompt,
                                 system_instruction="",
-                                max_tokens=8192,
+                                max_tokens=150000,
                                 persona_name="Isaac Moreno",
                                 history=None,
                                 blocked_models=BUILD_BLOCKED_MODELS,
                                 disable_search=True,
                                 thinking_level="none"
                             ),
-                            timeout=120.0
+                            timeout=15000.0
                         )
                         _s2_regen_text = _s2_regen_result.get("text", "").strip()
                         if _s2_regen_text:
@@ -4984,14 +5001,14 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                                         REPAIR_MODEL,
                                         _s2_html_prompt,
                                         system_instruction="",
-                                        max_tokens=8192,
+                                        max_tokens=150000,
                                         persona_name="Juniper Lin",
                                         history=None,
                                         blocked_models=BUILD_BLOCKED_MODELS,
                                         disable_search=True,
                                         thinking_level="none"
                                     ),
-                                    timeout=120.0
+                                    timeout=15000.0
                                 )
                                 _s2_html_text = _s2_html_result.get("text", "").strip()
                                 if _s2_html_text and len(_s2_html_text) >= 2000:
@@ -5036,14 +5053,14 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                                             REPAIR_MODEL,
                                             _s2_density_prompt,
                                             system_instruction="",
-                                            max_tokens=65536,
+                                            max_tokens=150000,
                                             persona_name="Isaac Moreno",
                                             history=None,
                                             blocked_models=BUILD_BLOCKED_MODELS,
                                             disable_search=True,
                                             thinking_level="none"
                                         ),
-                                        timeout=180.0
+                                        timeout=15000.0
                                     )
                                     _s2_density_text = _s2_density_result.get("text", "").strip()
                                     if _s2_density_text and len(_s2_density_text) >= 5000:
@@ -5226,11 +5243,11 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                                             call_llm_async(
                                                 BUILD_MODEL, _repair_prompt,
                                                 system_instruction="You are Isaac Moreno, Senior Backend Engineer. Fix validation rule violations in FastAPI route handlers. Output ONLY the fixed route code.",
-                                                max_tokens=65536, persona_name="Isaac Moreno",
+                                                max_tokens=150000, persona_name="Isaac Moreno",
                                                 history=None, blocked_models=BUILD_BLOCKED_MODELS,
                                                 disable_search=True
                                             ),
-                                            timeout=120.0
+                                            timeout=15000.0
                                         )
                                         _repaired_text = _repair_res.get("text", "").strip()
                                         
@@ -5335,11 +5352,11 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                                                             call_llm_async(
                                                                 BUILD_MODEL, _retry_prompt,
                                                                 system_instruction="You are Isaac Moreno. Fix validation errors while maintaining valid Python syntax. Output ONLY the fixed route code.",
-                                                                max_tokens=65536, persona_name="Isaac Moreno",
+                                                                max_tokens=150000, persona_name="Isaac Moreno",
                                                                 history=None, blocked_models=BUILD_BLOCKED_MODELS,
                                                                 disable_search=True
                                                             ),
-                                                            timeout=120.0
+                                                            timeout=15000.0
                                                         )
                                                         _retry_text = _retry_res.get("text", "").strip()
                                                         
@@ -5456,11 +5473,11 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                                     call_llm_async(
                                         BUILD_MODEL, _repair_prompt,
                                         system_instruction="You are Juniper Ryle, Senior Frontend Engineer. Fix validation rule violations in React TypeScript code. Output ONLY the complete fixed code.",
-                                        max_tokens=32768, persona_name="Juniper Ryle",
+                                        max_tokens=150000, persona_name="Juniper Ryle",
                                         history=None, blocked_models=BUILD_BLOCKED_MODELS,
                                         disable_search=True
                                     ),
-                                    timeout=180.0
+                                    timeout=15000.0
                                 )
                                 _repaired_code = _repair_res.get("text", "").strip()
                                 if _repaired_code:
@@ -6110,7 +6127,7 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                                 [str(_esbuild_bin), _temp_file.name, "--bundle=false", "--loader:.tsx=tsx"],
                                 capture_output=True,
                                 text=True,
-                                timeout=30,
+                                timeout=15000,
                                 cwd=str(FRONTEND_DIR),
                                 env=_env
                             )
@@ -6338,10 +6355,10 @@ DO NOT rewrite the entire component. Be precise and minimal."""
                                 model_name=_repair_cfg.MODEL_QWEN_BUILDER,
                                 prompt=_diagnostic_prompt,
                                 system_instruction="You are Marcus Hale, a surgical code repair specialist. Analyze the error and provide a minimal fix.",
-                                max_tokens=2000,
+                                max_tokens=150000,
                                 temperature=0.3
                             ),
-                            timeout=30.0
+                            timeout=15000.0
                         )
                         
                         _marcus_analysis = _result.get('text', '').strip()
@@ -6454,7 +6471,7 @@ OUTPUT FORMAT:
 FIXED LINES:"""
                 
                     # Add timeout to prevent LLM repair from hanging
-                    _llm_repair_timeout = 60  # seconds
+                    _llm_repair_timeout = 15000  # seconds
                     _llm_repair_start = time.time()
                     
                     try:
@@ -6467,7 +6484,7 @@ FIXED LINES:"""
                                 model_name=_repair_cfg.MODEL_QWEN_BUILDER,
                                 prompt=repair_prompt,
                                 system_instruction="You are Marcus Hale, a surgical code repair specialist. Provide a minimal, precise fix.",
-                                max_tokens=8000,
+                                max_tokens=150000,
                                 temperature=0.2
                             )
                         
@@ -6882,7 +6899,7 @@ FIXED LINES:"""
                             call_llm_async(
                                 BUILD_MODEL, routes_prompt,
                                 system_instruction=marcus_system_instruction,
-                                max_tokens=131072, persona_name="Isaac Moreno",
+                                max_tokens=150000, persona_name="Isaac Moreno",
                                 history=None, blocked_models=BUILD_BLOCKED_MODELS,
                                 disable_search=True
                             ),
@@ -6955,7 +6972,7 @@ FIXED LINES:"""
                             _rr_res = await call_llm_async(
                                 BUILD_MODEL, _retry_routes_prompt,
                                 system_instruction=marcus_system_instruction,
-                                max_tokens=131072, persona_name="Isaac Moreno",
+                                max_tokens=150000, persona_name="Isaac Moreno",
                                 history=None, blocked_models=BUILD_BLOCKED_MODELS,
                                 disable_search=True
                             )
@@ -7087,7 +7104,7 @@ FIXED LINES:"""
                                     f"DOMAIN [{v_idx+1}/{len(extracted_views)}] SUB-SECTION [{_sec_idx+1}/{len(_subsections)}]",
                                     BUILD_MODEL, _sub_prompt,
                                     system_instruction=marcus_system_instruction,
-                                    max_tokens=131072, persona_name="Isaac Moreno",
+                                    max_tokens=150000, persona_name="Isaac Moreno",
                                     history=None, blocked_models=BUILD_BLOCKED_MODELS,
                                     disable_search=True
                                 ),
@@ -7146,7 +7163,7 @@ FIXED LINES:"""
                                                     f"DOMAIN [{v_idx+1}/{len(extracted_views)}] SUB-SECTION [{_sec_idx+1}/{len(_subsections)}] RETRY",
                                                     BUILD_MODEL, _retry_prompt,
                                                     system_instruction=marcus_system_instruction,
-                                                    max_tokens=131072, persona_name="Isaac Moreno",
+                                                    max_tokens=150000, persona_name="Isaac Moreno",
                                                     history=None, blocked_models=BUILD_BLOCKED_MODELS,
                                                     disable_search=True
                                                 ),
@@ -7328,7 +7345,7 @@ FIXED LINES:"""
                                             _repair_res = await asyncio.wait_for(
                                                 call_llm_async(BUILD_MODEL, _repair_prompt,
                                                               system_instruction=marcus_system_instruction,
-                                                              max_tokens=65536, persona_name="Juniper Ryle",
+                                                              max_tokens=150000, persona_name="Juniper Ryle",
                                                               history=None, blocked_models=BUILD_BLOCKED_MODELS,
                                                               disable_search=True),
                                                 timeout=120.0
@@ -7476,7 +7493,7 @@ FIXED LINES:"""
                         _layout_res = await asyncio.wait_for(
                             call_llm_async(BUILD_MODEL, _layout_prompt,
                                           system_instruction=marcus_system_instruction,
-                                          max_tokens=131072, persona_name="Juniper Ryle",
+                                          max_tokens=150000, persona_name="Juniper Ryle",
                                           history=None, blocked_models=BUILD_BLOCKED_MODELS,
                                           disable_search=True),
                             timeout=120.0
@@ -7544,7 +7561,7 @@ FIXED LINES:"""
                             _nav_res = await asyncio.wait_for(
                                 call_llm_async(BUILD_MODEL, _nav_prompt,
                                               system_instruction=marcus_system_instruction,
-                                              max_tokens=131072, persona_name="Juniper Ryle",
+                                              max_tokens=150000, persona_name="Juniper Ryle",
                                               history=None, blocked_models=BUILD_BLOCKED_MODELS,
                                               disable_search=True),
                                 timeout=120.0
@@ -7658,7 +7675,7 @@ FIXED LINES:"""
                             _feat_res = await asyncio.wait_for(
                                 call_llm_async(BUILD_MODEL, _feat_prompt,
                                               system_instruction=marcus_system_instruction,
-                                              max_tokens=65536, persona_name="Juniper Ryle",
+                                              max_tokens=150000, persona_name="Juniper Ryle",
                                               history=None, blocked_models=BUILD_BLOCKED_MODELS,
                                               disable_search=True),
                                 timeout=180.0
@@ -7818,7 +7835,7 @@ FIXED LINES:"""
                             call_llm_async(
                                 BUILD_MODEL, comp_prompt,
                                 system_instruction=marcus_system_instruction,
-                                max_tokens=131072, persona_name="Juniper Ryle",
+                                max_tokens=150000, persona_name="Juniper Ryle",
                                 history=None, blocked_models=BUILD_BLOCKED_MODELS,
                                 disable_search=True
                             ),
@@ -7973,7 +7990,7 @@ FIXED LINES:"""
                                     call_llm_async(
                                         BUILD_MODEL, _retry_comp_prompt,
                                         system_instruction=marcus_system_instruction,
-                                        max_tokens=131072, persona_name="Juniper Ryle",
+                                        max_tokens=150000, persona_name="Juniper Ryle",
                                         history=None, blocked_models=BUILD_BLOCKED_MODELS,
                                         disable_search=True
                                     ),
@@ -8020,19 +8037,15 @@ FIXED LINES:"""
                     await asyncio.sleep(0.3)
                     return (v_idx, view_name, comp_name, c_text)
 
-                # ── PARALLEL DOMAIN ASSEMBLY: Routes (all domains in parallel) ──
-                _log_build_heartbeat(f"Starting parallel domain assembly for {len(extracted_views)} domain(s)")
-                narrate("Marcus Hale", f"DOMAIN ASSEMBLY PHASE A+B: Generating routes for {len(extracted_views)} domain(s) in PARALLEL...")
+                # ── SERIAL DOMAIN ASSEMBLY: Routes (one view at a time, validated before next) ──
+                _log_build_heartbeat(f"Starting serial domain assembly for {len(extracted_views)} domain(s)")
+                narrate("Marcus Hale", f"DOMAIN ASSEMBLY PHASE A+B: Generating routes for {len(extracted_views)} domain(s) SERIAL with per-view validation...")
                 _route_results = []
                 _failed_domain_names = []
                 _domain_start_time = time.time()
             
-                # Process each domain independently in parallel
-                async def _process_domain_parallel(v_idx, vn, cn, exc, ostr, dts):
-                    if _BUILD_STOPPED:
-                        narrate("Marcus Hale", f"BUILD STOPPED — halting domain assembly before '{vn}'")
-                        return (v_idx, vn, "", False, [])
-                    
+                # Process each domain serially with validation before moving to next
+                for v_idx, vn, cn, exc, ostr, dts in _domain_data:
                     _domain_elapsed = time.time() - _domain_start_time
                     _log_build_heartbeat(f"Starting domain [{v_idx+1}/{len(extracted_views)}] '{vn}' (elapsed: {_domain_elapsed:.1f}s)")
                 
@@ -8046,7 +8059,7 @@ FIXED LINES:"""
                         _log_build_heartbeat(f"DOMAIN [{v_idx+1}/{len(extracted_views)}] '{vn}': Route generation completed in {_stage1_elapsed:.1f}s")
                         if _BUILD_STOPPED:
                             narrate("Marcus Hale", f"BUILD STOPPED — aborting after route generation for '{vn}'")
-                            return (v_idx, vn, "", False, [])
+                            break
                     except Exception as e:
                         _stage1_elapsed = time.time() - _stage1_start
                         _log_build_heartbeat(f"DOMAIN [{v_idx+1}/{len(extracted_views)}] '{vn}': Route generation FAILED after {_stage1_elapsed:.1f}s")
@@ -8138,20 +8151,33 @@ router = APIRouter()
                             _domain_failed.append(f"{vn} (routes: syntax error)")
                             r_text = ""
                 
-                    return (r_v_idx if 'r_v_idx' in locals() else v_idx, r_view_name if 'r_view_name' in locals() else vn, r_text, r_is_stub if 'r_is_stub' in locals() else False, _domain_failed)
+                    # Merge this view's results immediately
+                    _route_results.append((r_v_idx if 'r_v_idx' in locals() else v_idx, r_view_name if 'r_view_name' in locals() else vn, r_text, r_is_stub if 'r_is_stub' in locals() else False, _domain_failed))
+                    
+                    if r_text:
+                        _sanitized_vn = r_view_name.lower().replace(' ', '_').replace('-', '_')
+                        _sanitized_vn = re.sub(r'[^a-zA-Z0-9_]', '', _sanitized_vn)
+                        _sanitized_vn = re.sub(r'_+', '_', _sanitized_vn).strip('_')
+                        
+                        if r_is_stub:
+                            domain_filename = "routers/stub_routes.py"
+                        else:
+                            domain_filename = f"routers/{_sanitized_vn}.py"
+                        
+                        if r_is_stub and domain_filename in merged_blob:
+                            merged_blob[domain_filename] += "\n\n" + r_text
+                            narrate("Isaac Moreno", f"'{r_view_name}' stub routes appended to {domain_filename}")
+                        else:
+                            merged_blob[domain_filename] = r_text
+                            narrate("Isaac Moreno", f"'{r_view_name}' routes written to {domain_filename}")
+                    
+                    # PER-VIEW VALIDATION GATE: Verify this view is complete before moving to next
+                    if r_text:
+                        narrate("Marcus Hale", f"DOMAIN [{v_idx+1}/{len(extracted_views)}] '{vn}' VALIDATED — moving to next view")
+                    else:
+                        narrate("Marcus Hale", f"DOMAIN [{v_idx+1}/{len(extracted_views)}] '{vn}' FAILED — skipping to next view")
             
-                # Run domains in parallel with concurrency limit to prevent API saturation
-                # Semaphore limits concurrent LLM calls to 4 to avoid backend queueing/throttling
-                # Without this, 8+ concurrent requests cause each to take 2-3x longer
-                _llm_semaphore = asyncio.Semaphore(4)
-                
-                async def _throttled_domain_parallel(v_idx, vn, cn, exc, ostr, dts):
-                    async with _llm_semaphore:
-                        return await _process_domain_parallel(v_idx, vn, cn, exc, ostr, dts)
-                
-                _parallel_results = await asyncio.gather(*[_throttled_domain_parallel(v_idx, vn, cn, exc, ostr, dts) for v_idx, vn, cn, exc, ostr, dts in _domain_data])
-            
-                # Merge results and write to files
+                # Initialize routers package
                 if "routers/__init__.py" not in merged_blob:
                     merged_blob["routers/__init__.py"] = "# Domain routers package\n"
                     narrate("Isaac Moreno", f"Created routers/__init__.py for package structure")
@@ -8733,7 +8759,7 @@ router = APIRouter()
                                             call_llm_async(
                                                 BUILD_MODEL, _prm_repair_prompt,
                                                 system_instruction="You are Isaac Moreno, Senior Backend Engineer. Fix validation rule violations in FastAPI route handlers. Output ONLY the fixed route code.",
-                                                max_tokens=65536, persona_name="Isaac Moreno",
+                                                max_tokens=150000, persona_name="Isaac Moreno",
                                                 history=None, blocked_models=BUILD_BLOCKED_MODELS,
                                                 disable_search=True
                                             ),
@@ -8822,7 +8848,7 @@ router = APIRouter()
                                                             call_llm_async(
                                                                 BUILD_MODEL, _prm_retry_prompt,
                                                                 system_instruction="You are Isaac Moreno. Fix validation errors while maintaining valid Python syntax. Output ONLY the fixed route code.",
-                                                                max_tokens=65536, persona_name="Isaac Moreno",
+                                                                max_tokens=150000, persona_name="Isaac Moreno",
                                                                 history=None, blocked_models=BUILD_BLOCKED_MODELS,
                                                                 disable_search=True
                                                             ),
@@ -9015,7 +9041,7 @@ router = APIRouter()
                             call_llm_async(
                                 BUILD_MODEL, _app_shell_mandate,
                                 system_instruction=marcus_system_instruction,
-                                max_tokens=131072, persona_name="Juniper Ryle",
+                                max_tokens=150000, persona_name="Juniper Ryle",
                                 history=None, blocked_models=BUILD_BLOCKED_MODELS,
                                 disable_search=True
                             ),
@@ -9039,22 +9065,28 @@ router = APIRouter()
                         narrate("Juniper Ryle", f"DOMAIN ASSEMBLY: App navigation shell complete ({len(_shell_text)} chars).")
                     return _shell_text
 
-                # ── PARALLEL DOMAIN ASSEMBLY: Components (all domains in parallel) ──
-                narrate("Marcus Hale", f"DOMAIN ASSEMBLY PHASE D+E: Generating and validating components for {len(extracted_views)} domain(s) in PARALLEL...")
+                # ── SERIAL DOMAIN ASSEMBLY: Components (one view at a time, validated before next) ──
+                narrate("Marcus Hale", f"DOMAIN ASSEMBLY PHASE D+E: Generating and validating components for {len(extracted_views)} domain(s) SERIAL with per-view validation...")
                 _comp_results = []
                 _successful_views = []  # Track which domains actually succeeded
                 # _failed_domain_names was initialized before the route loop above and is
                 # shared/appended-to here so BOTH route and component soft-fails are reported.
             
-                async def _process_component_parallel(v_idx, vn, cn, exc, ostr, dts):
-                    """Process a single domain's component generation in parallel"""
+                # Process each domain serially with validation before moving to next
+                for _v_idx in range(len(extracted_views)):
+                    vn = extracted_views[_v_idx]
+                    cn = _view_to_comp_name(vn)
+                    exc = _domain_data[_v_idx][3] if _v_idx < len(_domain_data) else ""
+                    ostr = _domain_data[_v_idx][4] if _v_idx < len(_domain_data) else ""
+                    dts = _domain_data[_v_idx][5] if _v_idx < len(_domain_data) else ""
+                    
                     if _BUILD_STOPPED:
-                        narrate("Marcus Hale", f"DOMAIN [{v_idx+1}/{len(extracted_views)}]: Skipping '{vn}' component — build stopped")
-                        return (v_idx, vn, cn, "", [], [])
+                        narrate("Marcus Hale", f"DOMAIN [{_v_idx+1}/{len(extracted_views)}]: Skipping '{vn}' component — build stopped")
+                        break
                 
                     # STAGE 4: Generate component for this domain
                     try:
-                        _comp_result = await _gen_domain_component_async(v_idx, vn, cn, exc, dts, _rc_str_full)
+                        _comp_result = await _gen_domain_component_async(_v_idx, vn, cn, exc, dts, _rc_str_full)
                         # Handle both 4-tuple (no sub-components) and 5-tuple (with sub-components) returns
                         if len(_comp_result) == 5:
                             c_v_idx, c_view_name, c_comp_name, c_text, _sub_comp_contents = _comp_result
@@ -9068,9 +9100,9 @@ router = APIRouter()
                         else:
                             c_v_idx, c_view_name, c_comp_name, c_text = _comp_result
                     except Exception as e:
-                        narrate("Juniper Ryle", f"DOMAIN [{v_idx+1}/{len(extracted_views)}]: '{vn}' component generation FAILED: {e}")
+                        narrate("Juniper Ryle", f"DOMAIN [{_v_idx+1}/{len(extracted_views)}]: '{vn}' component generation FAILED: {e}")
                         c_text = ""
-                        c_v_idx, c_view_name, c_comp_name = v_idx, vn, cn
+                        c_v_idx, c_view_name, c_comp_name = _v_idx, vn, cn
                 
                     # STAGE 5: Validate + repair component (max 3 attempts)
                     # EARLY EXIT: If component is empty (generation failed/cancelled), skip repair loop entirely
@@ -9086,7 +9118,7 @@ router = APIRouter()
                     _domain_success = []
                     
                     if not c_text or not c_text.strip():
-                        narrate("Marcus Hale", f"DOMAIN [{v_idx+1}/{len(extracted_views)}] SOFT GATE: '{vn}' component is EMPTY (generation failed or cancelled) — skipping repair attempts, dropping this domain")
+                        narrate("Marcus Hale", f"DOMAIN [{_v_idx+1}/{len(extracted_views)}] SOFT GATE: '{vn}' component is EMPTY (generation failed or cancelled) — skipping repair attempts, dropping this domain")
                         _domain_failed.append(f"{vn} (component)")
                         c_text = ""
                     else:
@@ -9097,19 +9129,19 @@ router = APIRouter()
                                 # CRITICAL FIX: Track successful view for manifest generation
                                 _domain_success.append(vn)
                                 break
-                            narrate("Dr. Mira Kessler", f"DOMAIN [{v_idx+1}/{len(extracted_views)}] '{vn}' component validation FAILED (attempt {attempt+1}/3): {issues}")
+                            narrate("Dr. Mira Kessler", f"DOMAIN [{_v_idx+1}/{len(extracted_views)}] '{vn}' component validation FAILED (attempt {attempt+1}/3): {issues}")
                             # Multi-layer repair returns (repaired_text, method_used, success)
                             # Use 'dts' (loop variable) not '_domain_task_section' (undefined in this scope)
                             c_text, repair_method, repair_success = await _repair_domain_component(
                                 c_text, cn, issues, attempt, module_name=module_name, domain_spec=dts
                             )
                             if repair_success:
-                                narrate("Dr. Mira Kessler", f"DOMAIN [{v_idx+1}/{len(extracted_views)}] '{vn}' component REPAIRED using {repair_method}")
+                                narrate("Dr. Mira Kessler", f"DOMAIN [{_v_idx+1}/{len(extracted_views)}] '{vn}' component REPAIRED using {repair_method}")
                                 # CRITICAL FIX: Track successful view after repair
                                 _domain_success.append(vn)
                                 break
                             elif repair_method == "rollback":
-                                narrate("Dr. Mira Kessler", f"DOMAIN [{v_idx+1}/{len(extracted_views)}] '{vn}' repair FAILED — rolled back to original")
+                                narrate("Dr. Mira Kessler", f"DOMAIN [{_v_idx+1}/{len(extracted_views)}] '{vn}' repair FAILED — rolled back to original")
                         else:
                             # The loop's last repair (attempt=2) was never re-validated above — without
                             # this check, a successful final repair would be discarded and the build
@@ -9124,45 +9156,24 @@ router = APIRouter()
                                 # as a full SUCCESS (the earlier concern that motivated the raise),
                                 # so the failure is recorded in _failed_domain_names and surfaced in
                                 # the final build-completion message/metadata instead of hiding it.
-                                narrate("Marcus Hale", f"DOMAIN [{v_idx+1}/{len(extracted_views)}] SOFT GATE: '{vn}' component failed validation after 3 attempts — dropping this domain, continuing build with remaining domains")
+                                narrate("Marcus Hale", f"DOMAIN [{_v_idx+1}/{len(extracted_views)}] SOFT GATE: '{vn}' component failed validation after 3 attempts — dropping this domain, continuing build with remaining domains")
                                 _domain_failed.append(f"{vn} (component)")
                                 c_text = ""
                             else:
-                                narrate("Isaac Moreno", f"DOMAIN [{v_idx+1}/{len(extracted_views)}] '{vn}' component passed validation after final repair attempt.")
+                                narrate("Isaac Moreno", f"DOMAIN [{_v_idx+1}/{len(extracted_views)}] '{vn}' component passed validation after final repair attempt.")
                                 # CRITICAL FIX: Track successful view after final validation
                                 _domain_success.append(vn)
                     
-                    return (c_v_idx, c_view_name, c_comp_name, c_text, _domain_failed, _domain_success)
-                
-                # ── PARALLEL EXECUTION: Run all domain components with concurrency limit ──
-                # Use semaphore to limit concurrent LLM calls to 4 (prevents API saturation)
-                # This is more efficient than batching because fast domains don't wait for slow ones
-                _comp_semaphore = asyncio.Semaphore(4)
-                
-                async def _throttled_component_parallel(v_idx, vn, cn, exc, ostr, dts):
-                    async with _comp_semaphore:
-                        return await _process_component_parallel(v_idx, vn, cn, exc, ostr, dts)
-                
-                narrate("Marcus Hale", f"DOMAIN ASSEMBLY PHASE D+E: Generating components for {len(extracted_views)} domain(s) with concurrency limit (max 4 parallel)...")
-                
-                _all_comp_results = await asyncio.gather(
-                    *[_throttled_component_parallel(_v_idx, extracted_views[_v_idx], _view_to_comp_name(extracted_views[_v_idx]), 
-                        _domain_data[_v_idx][3] if _v_idx < len(_domain_data) else "",
-                        _domain_data[_v_idx][4] if _v_idx < len(_domain_data) else "",
-                        _domain_data[_v_idx][5] if _v_idx < len(_domain_data) else "")
-                      for _v_idx in range(len(extracted_views))],
-                    return_exceptions=True
-                )
-                
-                # Process all results from batched execution
-                for _result in _all_comp_results:
-                    if isinstance(_result, Exception):
-                        narrate("Marcus Hale", f"Component generation failed with exception: {_result}")
-                        continue
-                    c_v_idx, c_view_name, c_comp_name, c_text, _domain_failed, _domain_success = _result
+                    # Merge this view's results immediately
                     _comp_results.append((c_v_idx, c_view_name, c_comp_name, c_text))
                     _failed_domain_names.extend(_domain_failed)
                     _successful_views.extend(_domain_success)
+                    
+                    # PER-VIEW VALIDATION GATE: Verify this view is complete before moving to next
+                    if c_text:
+                        narrate("Marcus Hale", f"DOMAIN [{_v_idx+1}/{len(extracted_views)}] '{vn}' component VALIDATED — moving to next view")
+                    else:
+                        narrate("Marcus Hale", f"DOMAIN [{_v_idx+1}/{len(extracted_views)}] '{vn}' component FAILED — skipping to next view")
                 
                 # ── GENERATE COMBINED FILES (SPLIT ARCHITECTURE) ────────────────────────
                 # Now that all domains are in separate files, generate the combined app.py
@@ -9239,7 +9250,7 @@ router = APIRouter()
                             call_llm_async(
                                 BUILD_MODEL, _shared_prompt,
                                 system_instruction=marcus_system_instruction,
-                                max_tokens=32768, persona_name="Isaac Moreno",
+                                max_tokens=150000, persona_name="Isaac Moreno",
                                 history=None, blocked_models=BUILD_BLOCKED_MODELS,
                                 disable_search=True
                             ),
@@ -10779,7 +10790,7 @@ root.render(<App />);
                 _da_sres = await call_llm_async(
                     REPAIR_MODEL, _da_styles_prompt,
                     system_instruction=marcus_system_instruction,
-                    max_tokens=131072, persona_name="Juniper Ryle",
+                    max_tokens=150000, persona_name="Juniper Ryle",
                     history=None, blocked_models=BUILD_BLOCKED_MODELS,
                     disable_search=True
                 )
@@ -11456,7 +11467,7 @@ root.render(<App />);
                                 REPAIR_MODEL,
                                 _regen_prompt,
                                 system_instruction="You are a React expert. Generate complete, production-ready index.tsx with all views fully implemented.",
-                                max_tokens=65536,
+                                max_tokens=150000,
                                 persona_name="Juniper Lin",
                                 history=None,
                                 blocked_models=BUILD_BLOCKED_MODELS,
@@ -11806,7 +11817,7 @@ root.render(<App />);
                                                     _per_file_repair_res = await call_llm_async(
                                                         REPAIR_MODEL, _per_file_repair_prompt,
                                                         system_instruction="You are a code repair specialist. Return ONLY the corrected code section. No explanations.",
-                                                        max_tokens=8192, persona_name="Dr. Mira Kessler",
+                                                        max_tokens=150000, persona_name="Dr. Mira Kessler",
                                                         history=None, blocked_models=BUILD_BLOCKED_MODELS,
                                                         disable_search=True
                                                     )
@@ -11965,7 +11976,7 @@ root.render(<App />);
                         _review_res = await call_llm_async(
                             REPAIR_MODEL, _review_prompt,
                             system_instruction="You are a code patch specialist. Return ONLY patches in the specified format. No explanations.",
-                            max_tokens=131072, persona_name="Dr. Mira Kessler",
+                            max_tokens=150000, persona_name="Dr. Mira Kessler",
                             history=None, blocked_models=BUILD_BLOCKED_MODELS,
                             disable_search=True
                         )
@@ -12068,7 +12079,7 @@ root.render(<App />);
                         _review_res = await call_llm_async(
                             REPAIR_MODEL, _review_prompt,
                             system_instruction="You are a code repair specialist. Return ONLY the fixed source code. No markdown fences. No explanations.",
-                            max_tokens=131072, persona_name="Dr. Mira Kessler",
+                            max_tokens=150000, persona_name="Dr. Mira Kessler",
                             history=None, blocked_models=BUILD_BLOCKED_MODELS,
                             disable_search=True,
                             thinking_level="none"
@@ -12356,7 +12367,7 @@ root.render(<App />);
                                 _fb_res = await call_llm_async(
                                     REPAIR_MODEL, _fb_prompt,
                                     system_instruction="You are a code patch specialist. Return ONLY patches. No explanations.",
-                                    max_tokens=4096, persona_name="Dr. Mira Kessler",
+                                    max_tokens=150000, persona_name="Dr. Mira Kessler",
                                     history=None, blocked_models=BUILD_BLOCKED_MODELS,
                                     disable_search=True
                                 )
@@ -15184,7 +15195,7 @@ root.render(<App />);
                                     _rc_view_repair_res = await call_llm_async(
                                         REPAIR_MODEL, _rc_view_repair_prompt,
                                         system_instruction=marcus_system_instruction,
-                                        max_tokens=131072, persona_name="Juniper Ryle",
+                                        max_tokens=150000, persona_name="Juniper Ryle",
                                         history=None, blocked_models=BUILD_BLOCKED_MODELS,
                                         disable_search=True,
                                         thinking_level="none"
@@ -15791,7 +15802,7 @@ root.render(<App />);
                         _rc_404_res = await call_llm_async(
                             REPAIR_MODEL, _rc_404_prompt,
                             system_instruction=marcus_system_instruction,
-                            max_tokens=131072, persona_name="Isaac Moreno",
+                            max_tokens=150000, persona_name="Isaac Moreno",
                             history=None, blocked_models=BUILD_BLOCKED_MODELS,
                             disable_search=True,
                             thinking_level="none"
@@ -15917,7 +15928,7 @@ root.render(<App />);
                         _rc_500_res = await call_llm_async(
                             REPAIR_MODEL, _rc_500_prompt,
                             system_instruction=marcus_system_instruction,
-                            max_tokens=131072, persona_name="Isaac Moreno",
+                            max_tokens=150000, persona_name="Isaac Moreno",
                             history=None, blocked_models=BUILD_BLOCKED_MODELS,
                             disable_search=True,
                             thinking_level="none"
@@ -16037,7 +16048,7 @@ root.render(<App />);
                         _rc_422_res = await call_llm_async(
                             REPAIR_MODEL, _rc_422_prompt,
                             system_instruction=marcus_system_instruction,
-                            max_tokens=131072, persona_name="Juniper Ryle",
+                            max_tokens=150000, persona_name="Juniper Ryle",
                             history=None, blocked_models=BUILD_BLOCKED_MODELS,
                             disable_search=True,
                             thinking_level="none"
@@ -16133,7 +16144,7 @@ root.render(<App />);
                         _rc_visual_res = await call_llm_async(
                             REPAIR_MODEL, _rc_visual_prompt,
                             system_instruction=marcus_system_instruction,
-                            max_tokens=131072, persona_name="Juniper Ryle",
+                            max_tokens=150000, persona_name="Juniper Ryle",
                             history=None, blocked_models=BUILD_BLOCKED_MODELS,
                             disable_search=True,
                             thinking_level="none"
@@ -16798,7 +16809,7 @@ root.render(<App />);
                         _rc_res = await call_llm_async(
                             REPAIR_MODEL, _rc_repair_prompt,
                             system_instruction="You are a code patch specialist. Return ONLY patches in ===PATCH=== format. No explanations.",
-                            max_tokens=131072, persona_name="Dr. Mira Kessler",
+                            max_tokens=150000, persona_name="Dr. Mira Kessler",
                             history=None, blocked_models=BUILD_BLOCKED_MODELS,
                             disable_search=True
                         )
@@ -16916,7 +16927,7 @@ root.render(<App />);
                         _rc_res = await call_llm_async(
                             REPAIR_MODEL, _rc_repair_prompt,
                             system_instruction="You are a code repair specialist. Return ONLY the fixed source code. No markdown fences. No explanations.",
-                            max_tokens=131072, persona_name="Dr. Mira Kessler",
+                            max_tokens=150000, persona_name="Dr. Mira Kessler",
                             history=None, blocked_models=BUILD_BLOCKED_MODELS,
                             disable_search=True,
                             thinking_level="none"
@@ -18618,7 +18629,7 @@ root.render(<App />);
                         _ui_repair_res = await call_llm_async(
                             REPAIR_MODEL, _ui_repair_prompt,
                             system_instruction=marcus_system_instruction,
-                            max_tokens=131072,
+                            max_tokens=150000,
                             persona_name="Juniper Ryle", history=None,
                             blocked_models=BUILD_BLOCKED_MODELS,
                             disable_search=True,
@@ -18744,7 +18755,7 @@ root.render(<App />);
                             _mr_res = await call_llm_async(
                                 REPAIR_MODEL, _mr_prompt,
                                 system_instruction=marcus_system_instruction,
-                                max_tokens=131072,
+                                max_tokens=150000,
                                 persona_name="Isaac Moreno", history=None,
                                 blocked_models=BUILD_BLOCKED_MODELS,
                                 disable_search=True,
@@ -20725,7 +20736,7 @@ async def get_precursor_analysis():
                             _be_res = await call_llm_async(
                                 REPAIR_MODEL, _be_prompt,
                                 system_instruction=marcus_system_instruction,
-                                max_tokens=131072,
+                                max_tokens=150000,
                                 persona_name="Isaac Moreno", history=None,
                                 blocked_models=BUILD_BLOCKED_MODELS,
                                 disable_search=True,
@@ -20756,7 +20767,7 @@ async def get_precursor_analysis():
                                         _s_res = await call_llm_async(
                                             REPAIR_MODEL, _s_prompt,
                                             system_instruction=marcus_system_instruction,
-                                            max_tokens=4096,
+                                            max_tokens=150000,
                                             persona_name="Isaac Moreno", history=None,
                                             blocked_models=BUILD_BLOCKED_MODELS,
                                             disable_search=True,
@@ -20843,7 +20854,7 @@ async def get_precursor_analysis():
                                     _vf_res = await call_llm_async(
                                         REPAIR_MODEL, _vf_prompt,
                                         system_instruction=marcus_system_instruction,
-                                        max_tokens=65536,
+                                        max_tokens=150000,
                                         persona_name="Juniper Ryle", history=None,
                                         blocked_models=BUILD_BLOCKED_MODELS,
                                         disable_search=True,
@@ -20887,7 +20898,7 @@ async def get_precursor_analysis():
                                 _fe_res = await call_llm_async(
                                     REPAIR_MODEL, _fe_prompt,
                                     system_instruction=marcus_system_instruction,
-                                    max_tokens=131072,
+                                    max_tokens=150000,
                                     persona_name="Juniper Ryle", history=None,
                                     blocked_models=BUILD_BLOCKED_MODELS,
                                     disable_search=True,
@@ -21231,7 +21242,7 @@ async def get_precursor_analysis():
                                     _sp_mr_res = await call_llm_async(
                                         REPAIR_MODEL, _sp_mr_prompt,
                                         system_instruction=marcus_system_instruction,
-                                        max_tokens=131072,
+                                        max_tokens=150000,
                                         persona_name="Isaac Moreno", history=None,
                                         blocked_models=BUILD_BLOCKED_MODELS,
                                         disable_search=True,

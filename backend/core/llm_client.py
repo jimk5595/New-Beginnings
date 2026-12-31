@@ -5,7 +5,7 @@ from google import genai
 from google.genai import types
 from core.config import Config
 from persona_logger import narrate
-from providers.local_qwen_provider import LocalQwenProvider
+from providers.qwen_provider import QwenProvider
 from datetime import datetime
 
 logger = logging.getLogger("LLMClient")
@@ -189,7 +189,7 @@ def _check_for_raw_keys(text: str) -> list:
     
     return warnings
 
-async def call_llm_async(model_name: str, prompt: str, system_instruction: str = "", tools: list = None, max_tokens: int = 65536, persona_name: str = "Integrity Monitor", history: list = None, attachments: list = None, blocked_models: list = None, thinking_level: str = None, disable_search: bool = False) -> dict:
+async def call_llm_async(model_name: str, prompt: str, system_instruction: str = "", tools: list = None, max_tokens: int = 150000, persona_name: str = "Integrity Monitor", history: list = None, attachments: list = None, blocked_models: list = None, thinking_level: str = None, disable_search: bool = False) -> dict:
     """Unified LLM entry point with version-aware routing, Tier-1 caching, and Thought Signature persistence."""
     if tools is not None and not isinstance(tools, list):
         logger.error(
@@ -236,35 +236,32 @@ async def call_llm_async(model_name: str, prompt: str, system_instruction: str =
     if not model_name or model_name == "default":
         model_name = config.DEFAULT_MODEL
 
-    # Qwen fast-path — intercepts before Gemini chain for planning/building tasks
-    if model_name and model_name.startswith("qwen"):
-        from providers.qwen_provider import QwenProvider
+    # CLOUD QWEN — all Qwen calls route to Alibaba Cloud API
+    if model_name and (model_name.startswith("qwen") or model_name.startswith("Qwen")):
         from llm_router import _BUILD_STOPPED, _ACTIVE_LLM_TASKS
-        narrate(persona_name, f"Attempting connection to {model_name} (Qwen/Alibaba)...")
+        narrate(persona_name, f"Routing to cloud Qwen: {model_name}...")
         try:
-            _qw = QwenProvider()
-            _qw_stop = asyncio.Event()
-
-            async def _qw_heartbeat():
-                _start = _time.time()
-                while not _qw_stop.is_set():
-                    await asyncio.sleep(15)
-                    if _BUILD_STOPPED:
-                        narrate(persona_name, "STOP SIGNAL RECEIVED — cancelling Qwen generation")
-                        _qw_stop.set()
-                        break
-                    if not _qw_stop.is_set():
-                        narrate(persona_name, f"Still generating with Qwen (Elapsed: {int(_time.time() - _start)}s)...")
-
+            _qw = QwenProvider(default_model=model_name)
             _qw_system = f"Date: {current_date}\n\n{system_instruction}".strip()
-            _qw_hb_task = asyncio.create_task(_qw_heartbeat())
-            _ACTIVE_LLM_TASKS.append(_qw_hb_task)
-            # HARD CALL CEILING: httpx's read timeout only bounds the gap between
-            # individual stream chunks, not the total call duration — a slow/stuck
-            # generation that keeps trickling chunks can run unbounded (observed in
-            # production logs: single calls hanging 15-35+ minutes), burning wall
-            # clock time and LLM cost with no cap. Enforce an absolute ceiling here.
-            _QW_MAX_CALL_SECONDS = 1200
+
+            _QW_MAX_CALL_SECONDS = 600
+            _start_time = _time.time()
+            _hb_stop = asyncio.Event()
+
+            async def _heartbeat():
+                while not _hb_stop.is_set():
+                    await asyncio.sleep(15)
+                    if _hb_stop.is_set():
+                        break
+                    if _BUILD_STOPPED:
+                        narrate(persona_name, "STOP SIGNAL — aborting cloud Qwen")
+                        _hb_stop.set()
+                        break
+                    narrate(persona_name, f"Still waiting on cloud Qwen ({int(_time.time() - _start_time)}s elapsed)...")
+
+            _hb_task = asyncio.create_task(_heartbeat())
+            _ACTIVE_LLM_TASKS.append(_hb_task)
+
             try:
                 _qw_text = await asyncio.wait_for(
                     _qw.generate(
@@ -272,92 +269,71 @@ async def call_llm_async(model_name: str, prompt: str, system_instruction: str =
                         user_prompt=prompt,
                         max_tokens=max_tokens,
                         model=model_name,
-                        tools=tools if tools else None,
+                        tools=tools,
                     ),
                     timeout=_QW_MAX_CALL_SECONDS,
                 )
             finally:
-                _qw_stop.set()
-                _qw_hb_task.cancel()
+                _hb_stop.set()
+                _hb_task.cancel()
                 try:
-                    await _qw_hb_task
+                    await _hb_task
                 except asyncio.CancelledError:
                     pass
-                if _qw_hb_task in _ACTIVE_LLM_TASKS:
-                    _ACTIVE_LLM_TASKS.remove(_qw_hb_task)
+                if _hb_task in _ACTIVE_LLM_TASKS:
+                    _ACTIVE_LLM_TASKS.remove(_hb_task)
+
             if _BUILD_STOPPED:
                 narrate(persona_name, "Build stopped — aborting Qwen response")
                 return {"text": "ERROR: Build stopped by user", "thought_signature": None}
-            narrate(persona_name, f"Qwen response received ({len(_qw_text)} chars).")
+
+            # TOOL EXECUTION LOOP: Parse and execute tool calls from model output
+            from core.tool_executor import tool_executor
+            _tool_history = history.copy() if history else []
+            _tool_history.append({"role": "user", "content": prompt})
+            _tool_history.append({"role": "assistant", "content": _qw_text})
+
+            for _tool_iter in range(400):
+                _tool_calls = tool_executor.parse_tool_calls(_qw_text)
+                if not _tool_calls:
+                    break
+
+                narrate(persona_name, f"Executing {len(_tool_calls)} tool call(s)...")
+                _tool_results = []
+                for _tc in _tool_calls:
+                    _result = tool_executor.execute_tool(_tc["name"], _tc["args"])
+                    _tool_results.append(f"Tool {_tc['name']} returned: {_result[:2000]}")
+
+                _tool_feedback = "\n\n".join(_tool_results)
+                _tool_history.append({"role": "user", "content": f"Tool execution results:\n{_tool_feedback}\n\nContinue with your task."})
+
+                _qw_text = await asyncio.wait_for(
+                    _qw.generate(
+                        system_prompt=_qw_system,
+                        user_prompt=_tool_feedback,
+                        history=_tool_history,
+                    ),
+                    timeout=_QW_MAX_CALL_SECONDS,
+                )
+                _tool_history.append({"role": "assistant", "content": _qw_text})
+                narrate(persona_name, f"Tool loop iteration {_tool_iter + 1}: received {len(_qw_text)} chars")
+
+            _elapsed = _time.time() - _start_time
+            narrate(persona_name, f"Cloud Qwen response received ({len(_qw_text)} chars) in {_elapsed:.1f}s.")
+
             return {"text": _qw_text, "thought_signature": None}
         except asyncio.TimeoutError:
-            narrate(persona_name, f"Qwen call exceeded {_QW_MAX_CALL_SECONDS}s hard ceiling — aborting (no fallback configured).")
-            return {"text": f"ERROR: Qwen call exceeded {_QW_MAX_CALL_SECONDS}s timeout", "thought_signature": None}
+            narrate(persona_name, f"Cloud Qwen call exceeded {_QW_MAX_CALL_SECONDS}s — aborting.")
+            return {"text": f"ERROR: Cloud Qwen call exceeded {_QW_MAX_CALL_SECONDS}s timeout", "thought_signature": None}
         except asyncio.CancelledError:
-            narrate(persona_name, "Qwen generation cancelled by stop signal")
+            narrate(persona_name, "Cloud Qwen generation cancelled")
             return {"text": "ERROR: Generation cancelled", "thought_signature": None}
         except Exception as _qw_err:
-            narrate(persona_name, f"Qwen failed after retries ({_qw_err}). Task aborted — no fallback configured.")
-            return {"text": f"ERROR: Qwen unavailable — {_qw_err}", "thought_signature": None}
+            narrate(persona_name, f"Cloud Qwen failed ({_qw_err}).")
+            return {"text": f"ERROR: Cloud Qwen unavailable — {_qw_err}", "thought_signature": None}
 
-    # DeepSeek fast-path — intercepts before Gemini chain for targeted patch calls
-    if model_name and model_name.startswith("deepseek"):
-        from providers.deepseek_provider import DeepSeekProvider
-        narrate(persona_name, f"Attempting connection to {model_name} (DeepSeek)...")
-        try:
-            _ds = DeepSeekProvider()
-            _ds_stop = asyncio.Event()
-
-            async def _ds_heartbeat():
-                _start = _time.time()
-                while not _ds_stop.is_set():
-                    await asyncio.sleep(15)
-                    if not _ds_stop.is_set():
-                        narrate(persona_name, f"Still generating with DeepSeek (Elapsed: {int(_time.time() - _start)}s)...")
-
-            # DeepSeek ignores Gemini-specific <cache-tier-1-immutable> hints,
-            # so strip the cache prefix and only send the date + caller's
-            # system_instruction.  This saves input tokens on every DeepSeek
-            # call (the cache wrapper is ~400 chars repeated per file gen).
-            _ds_system = f"Date: {current_date}\n\n{system_instruction}".strip()
-            _ds_hb_task = asyncio.create_task(_ds_heartbeat())
-            _DS_MAX_CALL_SECONDS = 1200
-            try:
-                _ds_text = await asyncio.wait_for(
-                    _ds.generate(
-                        system_prompt=_ds_system,
-                        user_prompt=prompt,
-                        max_tokens=max_tokens,
-                        model=model_name,
-                    ),
-                    timeout=_DS_MAX_CALL_SECONDS,
-                )
-            finally:
-                _ds_stop.set()
-                _ds_hb_task.cancel()
-                try:
-                    await _ds_hb_task
-                except asyncio.CancelledError:
-                    pass
-            narrate(persona_name, f"DeepSeek response received ({len(_ds_text)} chars).")
-            return {"text": _ds_text, "thought_signature": None}
-        except asyncio.TimeoutError:
-            narrate(persona_name, f"DeepSeek call exceeded {_DS_MAX_CALL_SECONDS}s hard ceiling — aborting (no fallback configured).")
-            return {"text": f"ERROR: DeepSeek call exceeded {_DS_MAX_CALL_SECONDS}s timeout", "thought_signature": None}
-        except Exception as _ds_err:
-            narrate(persona_name, f"DeepSeek failed ({_ds_err}). Task aborted — no fallback configured.")
-            return {"text": f"ERROR: DeepSeek unavailable — {_ds_err}", "thought_signature": None}
-
-    # GEMINI REMOVED: Gemini API credits are permanently exhausted (every call
-    # fails with 402 RESOURCE_EXHAUSTED across all 8 configured models), so
-    # cascading through the Gemini fallback chain was pure wasted latency
-    # (~9s/turn) before eventually falling back anyway. Any caller that
-    # reaches this point with a non-Qwen/DeepSeek model name (e.g. a stray
-    # Gemini model constant) is redirected straight to the working, already
-    # paid-for Qwen cloud provider instead.
-    target_model = model_name if model_name and model_name != "default" else config.DEFAULT_MODEL
-    if target_model != config.DEFAULT_MODEL:
-        narrate(persona_name, f"Model '{target_model}' is no longer routable (Gemini removed) — redirecting to {config.DEFAULT_MODEL}.")
+    # FALLBACK — route unknown models to default Qwen
+    narrate(persona_name, f"Unknown model '{model_name}' — routing to default cloud Qwen ({config.DEFAULT_MODEL})...")
     return await call_llm_async(
         config.DEFAULT_MODEL, prompt, system_instruction=system_instruction, tools=tools,
         max_tokens=max_tokens, persona_name=persona_name, history=history,
@@ -365,7 +341,7 @@ async def call_llm_async(model_name: str, prompt: str, system_instruction: str =
         disable_search=disable_search,
     )
 
-def call_llm(model_name: str, prompt: str, system_instruction: str = "", persona_name: str = "Integrity Monitor", history: list = None, attachments: list = None, blocked_models: list = None, max_tokens: int = 65536) -> dict:
+def call_llm(model_name: str, prompt: str, system_instruction: str = "", persona_name: str = "Integrity Monitor", history: list = None, attachments: list = None, blocked_models: list = None, max_tokens: int = 150000) -> dict:
     """Consolidated LLM entry point (blocking wrapper).
 
     Safe to call from:

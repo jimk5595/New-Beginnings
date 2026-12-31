@@ -1,3 +1,4 @@
+import glob
 import json
 import os
 from typing import Tuple, List, Dict, Any, Optional
@@ -79,5 +80,28 @@ def validate_module_json(path_to_module_json: str) -> Tuple[bool, List[str]]:
     # 7. Validate metadata type if present
     if "metadata" in data and not isinstance(data["metadata"], dict):
         errors.append("Field 'metadata' must be an object")
+
+    # 8. Validate route handlers exist in app.py or routers/*.py
+    if not errors:
+        module_path = os.path.dirname(path_to_module_json)
+        entrypoint_file = os.path.join(module_dir, data["entrypoint"])
+        route_count = 0
+        try:
+            with open(entrypoint_file, 'r', encoding='utf-8') as f:
+                content = f.read()
+                route_count += content.count("@app.route") + content.count("@app.get") + content.count("@app.post") + content.count("@app.put") + content.count("@app.delete")
+        except Exception:
+            pass
+        routers_dir = os.path.join(module_path, "routers")
+        if os.path.isdir(routers_dir):
+            for py_file in glob.glob(os.path.join(routers_dir, "*.py")):
+                try:
+                    with open(py_file, 'r', encoding='utf-8') as f:
+                        content = f.read()
+                        route_count += content.count("@router.route") + content.count("@router.get") + content.count("@router.post") + content.count("@router.put") + content.count("@router.delete")
+                except Exception:
+                    pass
+        if route_count == 0:
+            errors.append("No route handlers defined in app.py or routers/*.py")
 
     return len(errors) == 0, errors

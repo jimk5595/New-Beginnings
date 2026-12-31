@@ -136,7 +136,19 @@ class ContractEmitter:
         for route in self.contract["routes"]:
             if not route.get("data_source"):
                 errors.append(f"Route {route['path']} has no data source")
-        
+
+        # Scan routers/*.py files for route handlers (matching EndpointDiscoverer's pattern)
+        routers_dir = self.module_dir / "routers"
+        router_route_count = 0
+        if routers_dir.is_dir():
+            for py_file in routers_dir.glob("*.py"):
+                with open(py_file, 'r', encoding='utf-8') as f:
+                    content = f.read()
+                router_route_count += len(re.findall(r'@router\.(get|post|put|delete|patch)\(', content))
+
+        if not self.contract["routes"] and router_route_count == 0:
+            errors.append("No route handlers defined in app.py or routers/*.py")
+
         return errors
     
     def _save_contract(self):

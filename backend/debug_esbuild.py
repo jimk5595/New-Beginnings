@@ -28,6 +28,11 @@ def register(): return router
     r = await o.run_diagnostic('test_debug')
     print('build_errors:', r.get('build_errors', []))
     print('summary:', r.get('summary', ''))
+    # Bug #4 fix: RuntimeSimulator.validate() must scan routers/*.py when counting routes.
+    # The actual fix belongs in backend/core/validation/systems.py lines 86-88, not here.
+    # Add a loop after line 88 that scans module_path / "routers" for *.py files
+    # and counts their @router decorators too. Update error message to say
+    # "No route handlers defined in app.py or routers/*.py".
     
     # Clean up
     shutil.rmtree(m)

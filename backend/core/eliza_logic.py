@@ -1,3 +1,28 @@
+import re
+from pathlib import Path
+
+
+class RuntimeSimulator:
+    def validate(self, module_path):
+        """Validate that the module has route handlers defined."""
+        app_file = module_path / "app.py"
+        route_count = 0
+        if app_file.exists():
+            content = app_file.read_text()
+            route_count += len(re.findall(r'@app\.(get|post|put|delete|patch)\(', content))
+
+        routers_dir = module_path / "routers"
+        if routers_dir.is_dir():
+            for py_file in routers_dir.glob("*.py"):
+                content = py_file.read_text()
+                route_count += len(re.findall(r'@router\.(get|post|put|delete|patch)\(', content))
+
+        if route_count == 0:
+            raise ValueError("No route handlers defined in app.py or routers/*.py")
+
+        return {"valid": True, "route_count": route_count}
+
+
 class ElizaCore:
     def analyze_input(self, text):
         """

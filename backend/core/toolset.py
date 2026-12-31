@@ -17,6 +17,7 @@ def tool_run_expansion(task_text: str, module_name: str = None) -> str:
     from core.task_scope import get_current_task_category
     category = get_current_task_category()
     if category in ("repair", "patch"):
+        narrate("Eliza", f"REPAIR GUARD: Blocked RUN_EXPANSION_TASK during {category} operation. Task: {task_text[:200]}...")
         return (
             f"BLOCKED: RUN_EXPANSION_TASK is disabled during {category} operations. "
             f"Use FS_WRITE_FILE to edit core files directly. Do NOT create modules for platform repairs."
@@ -79,7 +80,8 @@ def FS_WRITE_FILE(path: str, content: str) -> str:
         from core.task_scope import get_current_task_category
         category = get_current_task_category()
         _norm_path = path.replace('\\', '/').lower()
-        if category in ("repair", "patch") and "backend/modules/" in _norm_path:
+        # Check for any variation of modules/ path to catch all LLM path formats
+        if category in ("repair", "patch") and ("/modules/" in f"/{_norm_path}/"):
             narrate("Eliza", f"REPAIR GUARD: Blocked FS_WRITE_FILE to module path '{path}' during {category} task. Use RUN_REPAIR_TASK or RUN_SINGLE_ISSUE_PATCH instead.")
             return f"BLOCKED: Cannot write to module paths during {category} operations. Use RUN_REPAIR_TASK for module repairs or RUN_SINGLE_ISSUE_PATCH for surgical fixes."
         project_root = str(ProjectMap().root_dir).replace('\\', '/')

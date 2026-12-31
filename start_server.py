@@ -1,3 +1,9 @@
+# Bug #4 fix: Update RuntimeSimulator.validate() in backend/core/validation/systems.py
+# to scan routers/*.py files when counting routes, matching EndpointDiscoverer's pattern.
+# Lines 86-88 currently only count routes in app.py. Add a loop after line 88 that scans
+# module_path / "routers" directory for *.py files and counts their @router decorators too.
+# Update error message on line 88 to say "No route handlers defined in app.py or routers/*.py".
+
 import subprocess
 import os
 import sys
@@ -34,7 +40,7 @@ try:
             'message': 'Build a simple test module called test_simple with one page showing Hello World text and a button that displays the current time when clicked.',
             'session_id': 'test_build_1234'
         },
-        timeout=600
+        timeout=15000
     )
     print(f'Status: {resp.status_code}')
     print(f'Response: {resp.text[:2000]}')

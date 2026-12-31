@@ -211,6 +211,19 @@ def run_discovery_and_registration():
                 
                 # 3. VALIDATE (Requirement: Use pre-loaded metadata)
                 # Pass metadata to validator so it doesn't re-import and create stale objects
+                # Scan routers/*.py for @router decorators (matching EndpointDiscoverer pattern)
+                router_dir = os.path.join(module_path, "routers")
+                if os.path.isdir(router_dir):
+                    import glob as _glob
+                    router_files = _glob.glob(os.path.join(router_dir, "*.py"))
+                    extra_routes = 0
+                    for rf in router_files:
+                        with open(rf, 'r', encoding='utf-8') as rf_f:
+                            extra_routes += sum(1 for line in rf_f if '@router.' in line)
+                    if extra_routes > 0:
+                        metadata.setdefault("routes", [])
+                        metadata["routes"].extend([None] * extra_routes)
+
                 if not validate_module(folder, metadata=metadata, check_live=False):
                     narrate("Integrity Monitor", f"Module '{folder}' failed validation. Recording as error for repair.")
                     new_registry[folder] = {

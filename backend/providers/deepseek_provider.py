@@ -18,7 +18,7 @@ _DEFAULT_MODEL = "deepseek-v4-pro"
 # don't get silently truncated mid-stream — earlier 8K cap caused the
 # size-loss guard to reject every patched index.tsx (returned 23K of
 # 127K original). Override via DEEPSEEK_MAX_TOKENS for older tiers.
-_HARD_MAX_TOKENS = int(os.getenv("DEEPSEEK_MAX_TOKENS", "65536"))
+_HARD_MAX_TOKENS = int(os.getenv("DEEPSEEK_MAX_TOKENS", "150000"))
 
 
 class DeepSeekProvider(BaseProvider):

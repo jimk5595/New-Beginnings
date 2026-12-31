@@ -84,9 +84,19 @@ class RuntimeSimulator:
                 return {"status": "failed", "error": f"app.py has syntax error: {e}"}
             
             route_count = len(re.findall(r'@router\.(get|post|put|delete|patch)\s*\(', content))
+
+            routers_dir = module_path / "routers"
+            if routers_dir.exists() and routers_dir.is_dir():
+                for router_file in routers_dir.glob("*.py"):
+                    try:
+                        router_content = router_file.read_text(encoding="utf-8")
+                        route_count += len(re.findall(r'@router\.(get|post|put|delete|patch)\s*\(', router_content))
+                    except Exception:
+                        pass
+
             if route_count == 0:
-                return {"status": "failed", "error": "app.py has no route handlers defined"}
-            
+                return {"status": "failed", "error": "No route handlers defined in app.py or routers/*.py"}
+
             return {"status": "passed", "routes_found": route_count}
         except Exception as e:
             return {"status": "failed", "error": str(e)}

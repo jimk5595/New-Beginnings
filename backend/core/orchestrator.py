@@ -70,6 +70,35 @@ class UnifiedOrchestrator:
         except Exception as e:
             logger.error(f"Failed to restore daemons: {e}")
 
+    async def cancel_all_tasks(self):
+        """Cancel all background tasks and daemons during shutdown."""
+        tasks_to_cancel = []
+        
+        # Collect background tasks
+        for task_id, task in self._background_tasks.items():
+            if not task.done():
+                tasks_to_cancel.append(task)
+                narrate("System", f"Cancelling background task: {task_id}")
+        
+        # Collect daemon tasks
+        for daemon_id, task in self._daemons.items():
+            if not task.done():
+                tasks_to_cancel.append(task)
+                narrate("System", f"Cancelling daemon: {daemon_id}")
+        
+        # Cancel all collected tasks
+        if tasks_to_cancel:
+            for task in tasks_to_cancel:
+                task.cancel()
+            await asyncio.gather(*tasks_to_cancel, return_exceptions=True)
+        
+        # Clear the dictionaries
+        self._background_tasks.clear()
+        self._daemons.clear()
+        self.active_tasks.clear()
+        
+        narrate("System", "All orchestrator tasks cancelled.")
+
     async def handle_task(self, text: str, session_id: str = "default", background: bool = False, daemon: bool = False, attachments: List[str] = None, forced_persona: str = None, user_name: str = "default") -> Dict[str, Any]:
         """
         Main entry point for handling any user request.
@@ -93,13 +122,13 @@ class UnifiedOrchestrator:
         category = await self.classifier.classify(original_text)
         narrate("Eliza", f"Classified task as: '{category}'")
 
-        # CHAT MODEL OVERRIDE: Always use qwen4-max for chat interactions
+        # CHAT MODEL OVERRIDE: Always use qwen3:30b-a3b for chat interactions
         # Design discussions, questions, and conversations need the smartest model
         # The "Qwen is not a chat model" constraint only applies to generated module routes
         if category in ("conversational", "analysis", "planning"):
             # Force smart model for all chat interactions
             import os
-            os.environ['FORCE_CHAT_MODEL'] = 'qwen4-max'
+            os.environ['FORCE_CHAT_MODEL'] = 'qwen3:30b-a3b'
 
         # ... (rest of the logic remains same, but using 'text' for LLM calls)
 
@@ -137,12 +166,16 @@ class UnifiedOrchestrator:
                 narrate("Eliza", "Diagnostic intent detected — routing to read-only analysis handler.")
                 return await self._run_diagnostic_analysis(original_text, attachments)
             
-            # SURGICAL REPAIR INTENT: If user says "fix this bug", "surgical fix", 
+            # SURGICAL REPAIR INTENT: If user says "fix this bug", "surgical fix",
             # "fix line X in file Y", route to surgical repair handler (precision fix).
+            # CRITICAL: Patterns require a command verb (imperative) so they don't
+            # fire on pasted report headers like "Surgical Repair Workflow:".
             _surgical_patterns = (
-                r"\b(?:surgical|precise|targeted)\s+(?:fix|repair)\b",
-                r"\bfix\s+(?:this\s+)?bug\b",
-                r"\bfix\s+(?:this\s+)?error\b",
+                r"\bsurgically\s+(?:fix|repair|patch)\b",
+                r"\bsurgical\s+fix\s+(?:for|on|to|in)\b",
+                r"\bsurgical\s+repair\s+(?:for|on|to|in)\b",
+                r"\b(?:please\s+)?fix\s+(?:this\s+)?bug\b",
+                r"\b(?:please\s+)?fix\s+(?:this\s+)?error\b",
                 r"\bfix\s+(?:the\s+)?(?:line|lines)\s+\d+\s+(?:in|of)\b",
                 r"\bfile\s+['\"]?[\w\\/.]+['\"]?\s+(?:line|at)\s+\d+\b",
                 r"\bline\s+\d+\s+(?:of|in)\s+[\w\\/.]+\b",
@@ -364,18 +397,23 @@ class UnifiedOrchestrator:
                 pass
 
         narrate("Eliza", f"Delegating '{category}' task to {assigned_to} ({persona.get('role', 'Specialist')})")
-        
+
         # 3. TECHNICAL vs CONVERSATIONAL ROUTING
         # CRITICAL: "system" is NOT a build category - it's analysis/diagnostics
         technical_categories = ["build", "complex_build", "web_build", "expansion", "patch", "repair", "integration", "architecture"]
         # "conversational" and "system" are always non-technical regardless of what else is detected
         is_technical = category in technical_categories
 
-        # Simplified repair handling - skip Rowan planning for faster execution
-        _repair_chunks = []
-        
+        # Build system instruction BEFORE any category-specific routing so it's
+        # available to every branch (repair pipeline, daemon, background, direct).
         narrate("Marcus Hale", f"Building high-fidelity instruction set for {assigned_to}...")
         sys_instr = self._build_system_instruction(persona, category, is_technical, user_name=user_name, task_text=text)
+
+        # REPAIR PIPELINE: Rowan plans → Marcus validates → Eliza builds → Mira validates
+        if category == "repair":
+            return await self._execute_repair_pipeline(text, sys_instr, assigned_to, orch_data, is_technical, attachments=attachments, session_id=session_id, user_name=user_name)
+
+        _repair_chunks = []
 
         if daemon:
             import uuid
@@ -510,7 +548,11 @@ class UnifiedOrchestrator:
             pass
         
         # No registered module found - check if this is a platform-level repair
-        # Look for file paths in the task text that indicate platform files
+        # Look for file paths in the task text that indicate platform files.
+        # Bare filenames are matched too — users say "add this to build.py", not
+        # "backend/build.py" — otherwise the task falls through as unscoped and
+        # every stage gets the "SURGICAL SCOPE ONLY" protocol that forbids writes
+        # to core files, so platform repairs degenerate into reports.
         platform_patterns = [
             r'backend/core/',
             r'backend/tools/',
@@ -521,6 +563,11 @@ class UnifiedOrchestrator:
             r'backend/llm_router\.py',
             r'backend/build\.py',
             r'backend/main\.py',
+            r'\bbuild\.py\b',
+            r'\bllm_router\.py\b',
+            r'\bmain\.py\b',
+            r'\bvalidate_repair_safety\b',
+            r'\bpre_build_validation\b',
         ]
         
         for pattern in platform_patterns:
@@ -659,15 +706,28 @@ class UnifiedOrchestrator:
                     }
                 else:
                     # Single execution path (no chunks)
-                    result_dict = await call_gemini_with_tools(
-                        prompt=text,
-                        system_instruction=sys_instr,
-                        category=category,
-                        persona_name=assigned_to,
-                        clear_history=True,
-                        attachments=attachments,
-                        history=session_history
-                    )
+                    # For repair/patch tasks, add explicit protocol instructions
+                    if category in ("repair", "patch"):
+                        repair_prompt = f"{text}\n\n### PLATFORM REPAIR PROTOCOL ###\nThis is a platform-level repair. You MUST use FS_WRITE_FILE to edit core files directly.\nDO NOT call RUN_EXPANSION_TASK. DO NOT create modules or 'repair_chunk' directories.\nEdit backend/core/*.py, backend/tools/*.py, backend/build.py, backend/main.py in-place.\n### END PROTOCOL ###"
+                        result_dict = await call_gemini_with_tools(
+                            prompt=repair_prompt,
+                            system_instruction=sys_instr,
+                            category=category,
+                            persona_name=assigned_to,
+                            clear_history=True,
+                            attachments=attachments,
+                            history=session_history
+                        )
+                    else:
+                        result_dict = await call_gemini_with_tools(
+                            prompt=text,
+                            system_instruction=sys_instr,
+                            category=category,
+                            persona_name=assigned_to,
+                            clear_history=True,
+                            attachments=attachments,
+                            history=session_history
+                        )
             except asyncio.CancelledError:
                 # CancelledError is a BaseException and bypasses `except Exception` below.
                 # Without this, cancelling a direct (non-background) technical task left
@@ -1029,7 +1089,7 @@ class UnifiedOrchestrator:
                     system_instruction=rowan_system,
                     persona_name="Rowan Hale",
                     history=None,
-                    max_tokens=16384,
+                    max_tokens=150000,
                     disable_search=True
                 )
 
@@ -1106,6 +1166,145 @@ class UnifiedOrchestrator:
             repair_prompt, sys_instr, "patch", assigned_to, orch_data, 
             is_technical=True, attachments=attachments, session_id="surgical_repair"
         )
+
+    def _build_pipeline_persona_instruction(self, persona_id: str, fallback_name: str, fallback_role: str, task_text: str, user_name: str = "default") -> str:
+        """Builds a pipeline stage's system instruction from that persona's OWN profile.
+        Every stage of the repair pipeline must run under its own contract — reusing the
+        delegated persona's instruction made Marcus/Mira quote the planner's constraints
+        and made Eliza obey Rowan's 'NEVER WRITE CODE' rule."""
+        try:
+            p = self.delegation.loader.get_persona(persona_id)
+            if p:
+                details = p.to_dict() if hasattr(p, "to_dict") else vars(p)
+            else:
+                details = {"name": fallback_name, "role": fallback_role, "domain": "system repair"}
+            return self._build_system_instruction(details, "repair", True, user_name=user_name, task_text=task_text)
+        except Exception as _pi_e:
+            logger.warning(f"Could not build instruction for '{persona_id}' ({_pi_e}) — falling back to base instruction.")
+            return self._build_system_instruction({"name": fallback_name, "role": fallback_role}, "repair", True, user_name=user_name, task_text=task_text)
+
+    async def _execute_repair_pipeline(self, text: str, sys_instr: str, assigned_to: str, orch_data: dict, is_technical: bool, attachments: List[str] = None, session_id: str = "default", user_name: str = "default") -> Dict[str, Any]:
+        """
+        4-stage repair pipeline:
+        1. Rowan Hale: Creates a detailed repair plan identifying what's broken
+        2. Marcus Hale: Validates the plan is surgical (no rewrites)
+        3. Eliza: Executes the repair — targeted file edits only
+        4. Mira Kessler: Validates the repair worked
+        """
+        from memory_system.history_manager import get_history_manager
+        history_mgr = get_history_manager(session_id)
+        session_history = history_mgr.get_history()
+
+        narrate("Eliza", "Starting 4-stage repair pipeline...")
+
+        # Stage 1: Rowan Hale creates the repair plan
+        narrate("Eliza", "Stage 1/4: Rowan Hale analyzing and creating repair plan...")
+        rowan_plan = await call_gemini_with_tools(
+            prompt=text,
+            system_instruction=sys_instr,
+            category="repair",
+            persona_name="Rowan Hale",
+            clear_history=True,
+            attachments=attachments,
+            history=session_history
+        )
+        plan_text = rowan_plan.get("text", "")
+
+        # Stage 2: Marcus Hale validates the plan — under HIS OWN contract, not Rowan's
+        narrate("Eliza", "Stage 2/4: Marcus Hale validating repair plan...")
+        marcus_sys_instr = self._build_pipeline_persona_instruction("marcus_hale", "Marcus Hale", "System Architect", text, user_name=user_name)
+        plan_validation_prompt = f"REPAIR PLAN TO VALIDATE:\n\n{plan_text}\n\nValidate this repair plan. Confirm it is:\n1. Surgical (only fixes what's broken)\n2. Does NOT create new modules or rewrite entire files\n3. Identifies the root cause correctly\n4. Has a clear execution path\n\nIf the plan is valid, confirm it. If not, provide corrections."
+        marcus_validation = await call_gemini_with_tools(
+            prompt=plan_validation_prompt,
+            system_instruction=marcus_sys_instr,
+            category="repair",
+            persona_name="Marcus Hale",
+            clear_history=False,
+            history=session_history
+        )
+        validation_text = marcus_validation.get("text", "")
+
+        # Stage 3: Eliza executes the repair
+        # CRITICAL: Eliza must run under HER OWN persona contract, not Rowan's.
+        # Rowan's profile says "NEVER WRITE CODE. You produce plans, not files" —
+        # reusing sys_instr (built for the delegated planner persona) here made
+        # the execution stage obey the planner contract and emit a report instead
+        # of writing files.
+        narrate("Eliza", "Stage 3/4: Eliza executing repair...")
+
+        # Platform-level repair scope: no module lock, so the file guard permits
+        # writes to core system files (backend/build.py, backend/core/*.py, etc.)
+        self._set_task_scope("repair", text)
+
+        # If the task text doesn't mention a platform file by name (e.g. the user
+        # just says "repair the system"), still grant platform scope — this pipeline
+        # only runs for repairs, and unscoped repairs get the SURGICAL protocol that
+        # forbids core-file writes, turning the stage into a report.
+        if self._extract_module_name(text) == "":
+            task_scope.set_task_scope("repair", "platform")
+            narrate("Eliza", "No module detected in repair task — treating as platform-level repair.")
+
+        try:
+            eliza_sys_instr = self._build_pipeline_persona_instruction("eliza", "Eliza", "Executive Orchestrator", text, user_name=user_name)
+        except Exception as _eliza_instr_e:
+            logger.warning(f"Could not build Eliza-specific instruction ({_eliza_instr_e}) — falling back to Rowan's instruction plus execution mandate.")
+            eliza_sys_instr = sys_instr
+
+        execution_mandate = (
+            "\n\n### EXECUTION MANDATE (STAGE 3 — ELIZA) ###\n"
+            "You are ELIZA, the executor. Rowan plans and Marcus validates — your ONLY job is to APPLY the repair to disk.\n"
+            "- You MUST use FS_READ_FILE to inspect the target files, then FS_WRITE_FILE to apply the change.\n"
+            "- Do NOT produce another plan, report, or proposal. Do NOT ask whether to proceed. PROCEED.\n"
+            "- Write the changed file content in full via FS_WRITE_FILE, with only the planned change applied.\n"
+            "- The repair plan below is FINAL — Marcus has already validated it. Execute it exactly.\n"
+            "- Only change what the plan specifies. Do NOT rewrite unrelated code or create new modules.\n"
+            "### END EXECUTION MANDATE ###"
+        )
+
+        try:
+            eliza_execution = await call_gemini_with_tools(
+                prompt=f"REPAIR PLAN:\n\n{plan_text}\n\nMARCUS VALIDATION:\n\n{validation_text}\n\n{execution_mandate}",
+                system_instruction=eliza_sys_instr,
+                category="repair",
+                persona_name="Eliza",
+                clear_history=False,
+                history=session_history
+            )
+        finally:
+            self._clear_task_scope()
+        execution_text = eliza_execution.get("text", "")
+
+        # Stage 4: Mira Kessler validates the repair — under HER OWN contract
+        narrate("Eliza", "Stage 4/4: Mira Kessler validating repair...")
+        mira_sys_instr = self._build_pipeline_persona_instruction("mira_kessler", "Dr. Mira Kessler", "Validation Specialist", text, user_name=user_name)
+        validation_check_prompt = f"REPAIR EXECUTION:\n\n{execution_text}\n\nValidate this repair. Confirm:\n1. The fix was applied correctly\n2. No unrelated code was modified\n3. The root cause was addressed\n4. No new issues were introduced\n\nReport PASS or FAIL with details."
+        mira_validation = await call_gemini_with_tools(
+            prompt=validation_check_prompt,
+            system_instruction=mira_sys_instr,
+            category="repair",
+            persona_name="Dr. Mira Kessler",
+            clear_history=False,
+            history=session_history
+        )
+        final_validation = mira_validation.get("text", "")
+
+        # Save the full repair session to history
+        _user_hist_msg = text.rsplit("CURRENT_USER_INPUT:", 1)[-1].strip() if "CURRENT_USER_INPUT:" in text else text
+        history_mgr.add_message("user", _user_hist_msg)
+        history_mgr.add_message("assistant", execution_text, thought_signature=final_validation)
+
+        narrate("Eliza", "Repair pipeline complete.")
+
+        return {
+            "response": {
+                "text": f"## Repair Pipeline Complete\n\n### Rowan's Plan:\n{plan_text}\n\n### Marcus's Validation:\n{validation_text}\n\n### Eliza's Execution:\n{execution_text}\n\n### Mira's Final Validation:\n{final_validation}",
+                "thought_signature": final_validation
+            },
+            "category": "repair",
+            "assigned_to": "Repair Pipeline",
+            "status": "COMPLETED",
+            "orchestration": orch_data
+        }
 
     async def _run_diagnostic_analysis(self, task: str, attachments: List[str] = None) -> Dict[str, Any]:
         """
@@ -1300,6 +1499,28 @@ class UnifiedOrchestrator:
             f"{persona_section}"
             f"{resources_info}"
         )
+
+        if is_technical:
+            tool_instructions = (
+                "\n\n### AVAILABLE TOOLS ###\n"
+                "You have access to the following tools. To use a tool, output it in this EXACT format:\n"
+                "<function=TOOL_NAME><parameters>{\"param1\": \"value1\"}</parameters></function>\n\n"
+                "The system will execute the tool and return results. You can call multiple tools in one response.\n\n"
+                "**FILE SYSTEM TOOLS:**\n"
+                "- `FS_LIST_DIR(path)`: List files in a directory. Example: `<function=FS_LIST_DIR><parameters>{\"path\": \"backend/modules\"}</parameters></function>`\n"
+                "- `FS_READ_FILE(path)`: Read file contents. Example: `<function=FS_READ_FILE><parameters>{\"path\": \"backend/core/config.py\"}</parameters></function>`\n"
+                "- `FS_WRITE_FILE(path, content)`: Write content to a file. Example: `<function=FS_WRITE_FILE><parameters>{\"path\": \"backend/test.py\", \"content\": \"print('hello')\"}</parameters></function>`\n"
+                "- `FS_APPEND_FILE(path, content)`: Append content to a file.\n"
+                "- `FS_SEARCH_IN_FILE(path, pattern, context_lines=3)`: Search for a regex pattern in a file.\n"
+                "- `FS_READ_FILE_LINES(path, start_line, end_line)`: Read specific line range (1-indexed).\n"
+                "- `FS_GET_PROJECT_MAP()`: Get a structured map of the entire project.\n\n"
+                "**BUILD & DIAGNOSTIC TOOLS:**\n"
+                "- `RUN_BUILD_SCRIPT(module_name=None)`: Run the build pipeline for a module or the whole system.\n"
+                "- `RUN_RENDER_CHECK_DIAGNOSTIC(module_name)`: Run headless browser render check on a module.\n"
+                "- `RUN_MODULE_DIAGNOSTIC(module_name)`: Full diagnostic on a module (build, render, mock scan).\n\n"
+                "**IMPORTANT:** When asked to analyze files or diagnose issues, USE THESE TOOLS to actually read the files. Do not guess or hallucinate file contents.\n"
+            )
+            base_instr += tool_instructions
 
         if category in ("patch", "repair"):
             # Check if this is a platform-level repair (Eliza has full access to core files)

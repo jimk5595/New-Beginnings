@@ -121,7 +121,7 @@ class DefectMiner:
         defects = self.get_top_defects(category=category, limit=20)
         
         if not defects:
-            return "No historical defect data available."
+            return "No route handlers defined in app.py or routers/*.py"
         
         checklist_lines = ["TOP HISTORICAL DEFECTS (check for these):"]
         

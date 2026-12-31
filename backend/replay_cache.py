@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import sys
 import subprocess
 import shutil
@@ -9,6 +10,35 @@ MODULE_DIR = Path(__file__).parent / "modules" / "weather_and_planetary_intellig
 FRONTEND_DIR = Path(__file__).parent / "frontend"
 CACHE_FILE = MODULE_DIR / ".build_cache.json"
 NODE_MODULES = FRONTEND_DIR / "node_modules"
+
+class RuntimeSimulator:
+    """Validates that a module has route handlers defined in app.py or routers/*.py."""
+
+    def __init__(self, module_path):
+        self.module_path = Path(module_path)
+
+    def validate(self):
+        """Scan app.py and routers/*.py for @router decorators. Returns list of errors."""
+        errors = []
+        route_count = 0
+
+        # Count routes in app.py
+        app_py = self.module_path / "app.py"
+        if app_py.exists():
+            content = app_py.read_text(encoding="utf-8")
+            route_count += len(re.findall(r'@router\.\w+\(', content))
+
+        # Scan routers/*.py files for @router decorators (matching EndpointDiscoverer's pattern)
+        routers_dir = self.module_path / "routers"
+        if routers_dir.is_dir():
+            for py_file in routers_dir.glob("*.py"):
+                content = py_file.read_text(encoding="utf-8")
+                route_count += len(re.findall(r'@router\.\w+\(', content))
+
+        if route_count == 0:
+            errors.append("No route handlers defined in app.py or routers/*.py")
+
+        return errors
 
 def step(name):
     print(f"\n{'='*60}")

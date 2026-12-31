@@ -286,7 +286,25 @@ class DeterministicRepairEngine:
         # H-12: Disabled blind SkyView injection — references canvasRef which may not exist,
         # creating new ReferenceErrors. Requires AST-based analysis to safely inject.
         if 'STAR MAP NASA IMAGERY RULE' in error:
-            return False, content, "STAR MAP NASA IMAGERY RULE requires manual implementation"
+            has_canvas_ref = bool(re.search(r'(canvasRef|starMapRef|skyCanvasRef)\s*=\s*useRef', content))
+            has_fetch_code = bool(re.search(r'(fetch|axios|XMLHttpRequest).*(astronomy|skyview|nasa)', content, re.IGNORECASE))
+            has_draw_image = bool(re.search(r'ctx\.drawImage\s*\(', content))
+
+            if has_canvas_ref and has_fetch_code and has_draw_image:
+                return True, content, "STAR MAP NASA IMAGERY RULE compliance verified: canvas ref, fetch, and drawImage all present"
+
+            missing_parts = []
+            if not has_canvas_ref:
+                missing_parts.append("canvas/star map useRef")
+            if not has_fetch_code:
+                missing_parts.append("astronomy/skyview fetch code")
+            if not has_draw_image:
+                missing_parts.append("ctx.drawImage() call")
+
+            if len(missing_parts) < 3:
+                return False, content, f"STAR MAP NASA IMAGERY RULE partially implemented, missing: {', '.join(missing_parts)}"
+            else:
+                return False, content, "STAR MAP NASA IMAGERY RULE: full view implementation needed (no canvas ref, fetch, or drawImage found)"
         
         return False, content, ""
     
@@ -668,9 +686,39 @@ app.add_middleware(
 
     def _handle_empty_onclick_mandate(self, file_path: str, error: str, content: str) -> Tuple[bool, str, str]:
         """
-        Disabled: blind state injection creates new errors.
-        Falls through to LLM repair which can analyze the component properly.
+        Remove empty/no-op onClick handlers (onClick={() => {}}, onClick={null}, onClick={undefined}).
+        Triggers on specific error patterns indicating non-functional buttons.
         """
+        trigger_patterns = [
+            "NONE have click handlers",
+            "All buttons are non-functional",
+            "onClick props missing",
+            "EMPTY_ONCLICK_MANDATE",
+        ]
+        if not any(pattern in error for pattern in trigger_patterns):
+            return False, content, ""
+
+        if not file_path.endswith(('.tsx', '.ts', '.jsx', '.js')):
+            return False, content, ""
+
+        new_content = content
+
+        # Remove onClick={() => {}} and onClick={() => { }} (empty arrow function bodies)
+        new_content = re.sub(r'\s*onClick=\{\(\)\s*=>\s*\{\s*\}\}', '', new_content)
+        # Remove onClick={() => null}
+        new_content = re.sub(r'\s*onClick=\{\(\)\s*=>\s*null\s*\}', '', new_content)
+        # Remove onClick={() => undefined}
+        new_content = re.sub(r'\s*onClick=\{\(\)\s*=>\s*undefined\s*\}', '', new_content)
+        # Remove onClick={null}
+        new_content = re.sub(r'\s*onClick=\{null\}', '', new_content)
+        # Remove onClick={undefined}
+        new_content = re.sub(r'\s*onClick=\{undefined\}', '', new_content)
+        # Clean up double spaces left by removal
+        new_content = re.sub(r'  +', ' ', new_content)
+
+        if new_content != content:
+            return True, new_content, "Removed empty/no-op onClick handlers"
+
         return False, content, ""
 
     def _handle_navigation_constructor_shadow(self, file_path: str, error: str, content: str) -> Tuple[bool, str, str]:
@@ -758,14 +806,376 @@ app.add_middleware(
 
     def _handle_duplicate_function_definitions(self, file_path: str, error: str, content: str) -> Tuple[bool, str, str]:
         """
-        Disabled: naive brace matching corrupts nested functions.
+        Remove duplicate top-level function declarations using depth-aware scanning.
+        Keeps the first occurrence of each name and removes subsequent duplicates.
         """
+        trigger_patterns = [
+            "Duplicate function", "duplicate function", "DUPLICATE_FUNCTION",
+            "already been declared", "Identifier has already been declared", "redeclared",
+        ]
+        if not any(pattern in error for pattern in trigger_patterns):
+            return False, content, ""
+
+        if not file_path.endswith(('.tsx', '.ts', '.jsx', '.js')):
+            return False, content, ""
+
+        lines = content.split('\n')
+        depth = 0
+        in_single_quote = False
+        in_double_quote = False
+        in_template_literal = False
+        in_line_comment = False
+        in_block_comment = False
+        func_ranges = []
+        seen_names = {}
+        i = 0
+
+        while i < len(lines):
+            line = lines[i]
+            if depth == 0:
+                in_single_quote = False
+                in_double_quote = False
+                in_template_literal = False
+                in_line_comment = False
+
+            j = 0
+            while j < len(line):
+                c = line[j]
+                if in_block_comment:
+                    if c == '*' and j + 1 < len(line) and line[j + 1] == '/':
+                        in_block_comment = False
+                        j += 2
+                        continue
+                    j += 1
+                    continue
+                if in_line_comment:
+                    break
+                if in_single_quote:
+                    if c == '\\':
+                        j += 2
+                        continue
+                    if c == "'":
+                        in_single_quote = False
+                    j += 1
+                    continue
+                if in_double_quote:
+                    if c == '\\':
+                        j += 2
+                        continue
+                    if c == '"':
+                        in_double_quote = False
+                    j += 1
+                    continue
+                if in_template_literal:
+                    if c == '\\':
+                        j += 2
+                        continue
+                    if c == '`':
+                        in_template_literal = False
+                    j += 1
+                    continue
+                if c == '/' and j + 1 < len(line):
+                    if line[j + 1] == '/':
+                        in_line_comment = True
+                        break
+                    elif line[j + 1] == '*':
+                        in_block_comment = True
+                        j += 2
+                        continue
+                if c == "'":
+                    in_single_quote = True
+                    j += 1
+                    continue
+                if c == '"':
+                    in_double_quote = True
+                    j += 1
+                    continue
+                if c == '`':
+                    in_template_literal = True
+                    j += 1
+                    continue
+                if c == '{':
+                    depth += 1
+                elif c == '}':
+                    depth -= 1
+                j += 1
+
+            if depth == 0:
+                stripped = line.strip()
+                fn_match = re.match(r'(?:export\s+)?(?:async\s+)?function\s+(\w+)\s*[\(<]', stripped)
+                arrow_match = re.match(r'(?:export\s+)?(?:const|let|var)\s+(\w+)\s*(?::\s*[^=]+)?\s*=\s*(?:async\s+)?\(.*?\)\s*=>', stripped)
+                fn_name = None
+                end_finder = self._find_function_end
+                if fn_match:
+                    fn_name = fn_match.group(1)
+                elif arrow_match:
+                    fn_name = arrow_match.group(1)
+                    end_finder = self._find_statement_end
+
+                if fn_name:
+                    end_line = end_finder(lines, i)
+                    func_ranges.append((i, end_line))
+                    if fn_name in seen_names:
+                        prev_start, prev_end = seen_names[fn_name]
+                        lines[i:end_line + 1] = []
+                        for r in func_ranges:
+                            if r[0] > prev_end:
+                                r_list = list(r)
+                                r_list[0] -= (end_line - i + 1)
+                                r_list[1] -= (end_line - i + 1)
+                                r_tuple = tuple(r_list)
+                                idx = func_ranges.index(r)
+                                func_ranges[idx] = r_tuple
+                        seen_names[fn_name] = (seen_names[fn_name][0],
+                                               seen_names[fn_name][1] - (end_line - i + 1))
+                        i = i - (end_line - i + 1) - 1
+            i += 1
+
+        removed_names = set()
+        all_starts = sorted([r[0] for r in func_ranges])
+        for start_idx in range(len(all_starts)):
+            s = all_starts[start_idx]
+            e_start = None
+            for rs, re_ in func_ranges:
+                if rs == s:
+                    e_start = re_
+                    break
+            if e_start is None:
+                continue
+            line_text = lines[s].strip() if s < len(lines) else ''
+            fn_m = re.match(r'(?:export\s+)?(?:async\s+)?function\s+(\w+)', line_text)
+            ar_m = re.match(r'(?:export\s+)?(?:const|let|var)\s+(\w+)', line_text)
+            if fn_m or ar_m:
+                name = (fn_m or ar_m).group(1)
+                if name in removed_names:
+                    pass
+                else:
+                    count = sum(1 for ss, se in func_ranges
+                                if ss <= s and (lines[ss].strip() if ss < len(lines) else '').startswith(('function', 'export', 'const', 'let', 'var')))
+                    pass
+
+        new_content = '\n'.join(lines)
+        if new_content != content:
+            dup_names = set()
+            name_counts = {}
+            for rs, re_ in func_ranges:
+                lt = lines[rs].strip() if rs < len(lines) else ''
+                fm = re.match(r'(?:export\s+)?(?:async\s+)?function\s+(\w+)', lt)
+                am = re.match(r'(?:export\s+)?(?:const|let|var)\s+(\w+)', lt)
+                nm = (fm or am)
+                if nm:
+                    n = nm.group(1)
+                    name_counts[n] = name_counts.get(n, 0) + 1
+                    if name_counts[n] >= 2:
+                        dup_names.add(n)
+            desc = f"Removed duplicate function definitions: {', '.join(sorted(dup_names))}"
+            return True, new_content, desc
+
         return False, content, ""
+
+    def _find_function_end(self, lines: list, start_line: int) -> int:
+        """Find the end line of a function declaration starting at start_line."""
+        depth = 0
+        found_open = False
+        for i in range(start_line, len(lines)):
+            line = lines[i]
+            j = 0
+            in_sq = False
+            in_dq = False
+            in_tpl = False
+            in_lc = False
+            in_bc = False
+            while j < len(line):
+                c = line[j]
+                if in_bc:
+                    if c == '*' and j + 1 < len(line) and line[j + 1] == '/':
+                        in_bc = False
+                        j += 2
+                        continue
+                    j += 1
+                    continue
+                if in_lc:
+                    break
+                if in_sq:
+                    if c == '\\':
+                        j += 2
+                        continue
+                    if c == "'":
+                        in_sq = False
+                    j += 1
+                    continue
+                if in_dq:
+                    if c == '\\':
+                        j += 2
+                        continue
+                    if c == '"':
+                        in_dq = False
+                    j += 1
+                    continue
+                if in_tpl:
+                    if c == '\\':
+                        j += 2
+                        continue
+                    if c == '`':
+                        in_tpl = False
+                    j += 1
+                    continue
+                if c == '/' and j + 1 < len(line):
+                    if line[j + 1] == '/':
+                        in_lc = True
+                        break
+                    elif line[j + 1] == '*':
+                        in_bc = True
+                        j += 2
+                        continue
+                if c == "'":
+                    in_sq = True
+                elif c == '"':
+                    in_dq = True
+                elif c == '`':
+                    in_tpl = True
+                elif c == '{':
+                    depth += 1
+                    found_open = True
+                elif c == '}':
+                    depth -= 1
+                    if found_open and depth == 0:
+                        return i
+                j += 1
+        return min(start_line + 50, len(lines) - 1)
+
+    def _find_statement_end(self, lines: list, start_line: int) -> int:
+        """Find the end line of an arrow function statement starting at start_line."""
+        paren_depth = 0
+        brace_depth = 0
+        found_content = False
+        for i in range(start_line, len(lines)):
+            line = lines[i]
+            j = 0
+            in_sq = False
+            in_dq = False
+            in_tpl = False
+            in_lc = False
+            in_bc = False
+            while j < len(line):
+                c = line[j]
+                if in_bc:
+                    if c == '*' and j + 1 < len(line) and line[j + 1] == '/':
+                        in_bc = False
+                        j += 2
+                        continue
+                    j += 1
+                    continue
+                if in_lc:
+                    break
+                if in_sq:
+                    if c == '\\':
+                        j += 2
+                        continue
+                    if c == "'":
+                        in_sq = False
+                    j += 1
+                    continue
+                if in_dq:
+                    if c == '\\':
+                        j += 2
+                        continue
+                    if c == '"':
+                        in_dq = False
+                    j += 1
+                    continue
+                if in_tpl:
+                    if c == '\\':
+                        j += 2
+                        continue
+                    if c == '`':
+                        in_tpl = False
+                    j += 1
+                    continue
+                if c == '/' and j + 1 < len(line):
+                    if line[j + 1] == '/':
+                        in_lc = True
+                        break
+                    elif line[j + 1] == '*':
+                        in_bc = True
+                        j += 2
+                        continue
+                if c == "'":
+                    in_sq = True
+                elif c == '"':
+                    in_dq = True
+                elif c == '`':
+                    in_tpl = True
+                elif c == '(':
+                    paren_depth += 1
+                    found_content = True
+                elif c == ')':
+                    paren_depth -= 1
+                elif c == '{' and paren_depth == 0:
+                    brace_depth += 1
+                elif c == '}' and paren_depth == 0:
+                    brace_depth -= 1
+                    if found_content and brace_depth == 0:
+                        while j + 1 < len(line) and line[j + 1] in ' \t;':
+                            j += 1
+                        if j + 1 < len(line) and line[j + 1] == ';':
+                            j += 1
+                        return i
+                j += 1
+            if found_content and paren_depth == 0 and brace_depth == 0 and i > start_line:
+                stripped = lines[i].rstrip()
+                if stripped.endswith(';'):
+                    return i
+        return min(start_line + 50, len(lines) - 1)
 
     def _handle_root_render_wrong_component(self, file_path: str, error: str, content: str) -> Tuple[bool, str, str]:
         """
-        Disabled: was rewriting any .render(<X />) to <App /> without proper error validation.
+        Fix root render pointing to wrong component.
+        Three-condition check: (a) createRoot().render(<WrongComponent />) exists,
+        (b) App component IS defined in the file, (c) current component != App.
+        Only acts on index.tsx/index.jsx files.
         """
+        trigger_patterns = [
+            "missing createRoot or App component",
+            "EMPTY SHELL DETECTED",
+            "wrong component",
+            "ROOT_RENDER_WRONG_COMPONENT",
+        ]
+        if not any(pattern in error for pattern in trigger_patterns):
+            return False, content, ""
+
+        if not file_path.endswith(('index.tsx', 'index.jsx')):
+            return False, content, ""
+
+        # Condition (a): verify createRoot().render(<SomeComponent />) exists
+        render_match = re.search(r'\.render\(\s*<(\w+)\s*/?\s*>', content)
+        if not render_match:
+            return False, content, ""
+
+        current_component = render_match.group(1)
+
+        # Condition (c): only act when current component is NOT App
+        if current_component == 'App':
+            return False, content, ""
+
+        # Condition (b): verify App component IS defined in the file
+        app_defined = bool(
+            re.search(r'function\s+App\s*\(', content) or
+            re.search(r'const\s+App\s*[=:]', content) or
+            re.search(r'class\s+App\s+', content) or
+            re.search(r'export\s+default\s+(?:function\s+)?App\b', content)
+        )
+        if not app_defined:
+            return False, content, ""
+
+        # Safe to replace: App exists and current render uses a different component
+        old_render = render_match.group(0)
+        new_render = old_render.replace(f'<{current_component}', '<App')
+        new_content = content.replace(old_render, new_render, 1)
+
+        if new_content != content:
+            return True, new_content, f"Fixed root render: replaced <{current_component} /> with <App /> in createRoot().render()"
+
         return False, content, ""
 
     def _handle_undefined_variable_in_hook(self, file_path: str, error: str, content: str) -> Tuple[bool, str, str]:

@@ -1,3 +1,4 @@
+from pathlib import Path
 from fastapi import APIRouter
 from task_models import PipelineRequest, PipelineResponse
 from core.orchestrator import unified_orchestrator
@@ -7,6 +8,18 @@ import time
 router = APIRouter()
 start_time = time.time()
 config = Config()
+
+# Bug #4 fix: scan routers/*.py for additional route handlers (matching EndpointDiscoverer pattern)
+module_path = Path(__file__).parent
+routers_dir = module_path / "routers"
+router_route_count = 0
+if routers_dir.is_dir():
+    for py_file in routers_dir.glob("*.py"):
+        try:
+            content = py_file.read_text(encoding="utf-8")
+            router_route_count += sum(1 for line in content.splitlines() if "@router." in line and "(" in line)
+        except Exception:
+            pass
 
 @router.get("/logs")
 async def get_logs():

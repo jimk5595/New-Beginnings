@@ -20,9 +20,8 @@ class Config:
         # Local model directories (models are in backend/models)
         self.MODEL_DIR = os.path.join(self.PROJECT_ROOT, "backend", "models")
         
-        # Local Qwen models
-        self.MODEL_QWEN_7B = os.path.join(self.MODEL_DIR, "Qwen 7b") 
-        self.MODEL_QWEN_14B = os.path.join(self.MODEL_DIR, "Qwen 14b")
+        # Cloud Qwen 4 35B A3B (Alibaba Cloud) - all services route through this
+        self.MODEL_QWEN_35B_A3B = "qwen4-35b-a3b"
         
         # Specialist models
         self.MODEL_BGE_LARGE = os.path.join(self.MODEL_DIR, "BGE Large")
@@ -31,7 +30,7 @@ class Config:
         
         # Explicit Gemini models
         # Default model
-        self.DEFAULT_MODEL = os.getenv("QWEN_PLUS_MODEL", "qwen4-max")
+        self.DEFAULT_MODEL = os.getenv("QWEN_PLUS_MODEL", "qwen4-35b-a3b")
 
         # DeepSeek models (OpenAI-compatible API).
         # Env-overridable so swapping tiers (deepseek-chat / deepseek-reasoner /
@@ -40,6 +39,6 @@ class Config:
         self.MODEL_DEEPSEEK_V4_PRO = os.getenv("DEEPSEEK_MODEL", "deepseek-v4-pro")
         self.MODEL_DEEPSEEK_FLASH = os.getenv("DEEPSEEK_FLASH_MODEL", "deepseek-v4-flash")
 
-        self.MODEL_QWEN_MAX = os.getenv("QWEN_MAX_MODEL", "qwen4-max")
-        self.MODEL_QWEN_PLUS = os.getenv("QWEN_PLUS_MODEL", "qwen4-max")
+        self.MODEL_QWEN_MAX = os.getenv("QWEN_MAX_MODEL", "qwen4-35b-a3b")
+        self.MODEL_QWEN_PLUS = os.getenv("QWEN_PLUS_MODEL", "qwen4-35b-a3b")
         self.MODEL_QWEN_BUILDER = os.getenv("QWEN_BUILDER_MODEL", "qwen4-35b-a3b")

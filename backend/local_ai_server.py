@@ -25,10 +25,10 @@ model_lock = threading.Lock() # Global lock to prevent GPU/CPU contention
 
 # Friendly Mapping to resolve persona/module names to local paths
 MODEL_MAP = {
-    "qwen-7b": config.MODEL_QWEN_7B,
-    "qwen-14b": config.MODEL_QWEN_14B,
-    "qwen-2.5-7b-instruct": config.MODEL_QWEN_7B,
-    "qwen-2.5-14b-instruct": config.MODEL_QWEN_14B
+    "qwen-35b-a3b": config.MODEL_QWEN_35B_A3B,
+    "qwen4-35b-a3b": config.MODEL_QWEN_35B_A3B,
+    "qwen3-30b-a3b": config.MODEL_QWEN_35B_A3B,
+    "qwen-4-35b-a3b": config.MODEL_QWEN_35B_A3B
 }
 
 class InferenceRequest(BaseModel):
@@ -47,7 +47,7 @@ class ChatCompletionRequest(BaseModel):
     model: str
     messages: List[ChatMessage]
     temperature: Optional[float] = 0.7
-    max_tokens: Optional[int] = 4096
+    max_tokens: Optional[int] = 150000
     stream: Optional[bool] = False
 
 class AudioInferenceRequest(BaseModel):

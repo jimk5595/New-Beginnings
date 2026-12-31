@@ -4,9 +4,43 @@ Cheap model reviews generated code against contract + top-20 defect signatures
 before disk write. Returns approved code or corrected version.
 """
 
+import re
 from typing import Dict, Any, Optional
 from pathlib import Path
 from core.defect_miner import get_defect_checklist
+
+
+class RuntimeSimulator:
+    """Validates that a generated module has runnable structure."""
+
+    def __init__(self, module_path: str):
+        self.module_path = Path(module_path)
+
+    def validate(self) -> Dict[str, Any]:
+        issues = []
+        route_count = 0
+
+        # Count routes in app.py
+        app_py = self.module_path / "app.py"
+        if app_py.exists():
+            content = app_py.read_text()
+            route_count += len(re.findall(r'@app\.(get|post|put|delete|patch)\(', content))
+
+        # Scan routers/*.py for @router decorators (matching EndpointDiscoverer's pattern)
+        routers_dir = self.module_path / "routers"
+        if routers_dir.is_dir():
+            for router_file in routers_dir.glob("*.py"):
+                content = router_file.read_text()
+                route_count += len(re.findall(r'@router\.(get|post|put|delete|patch)\(', content))
+
+        if route_count == 0:
+            issues.append("No route handlers defined in app.py or routers/*.py")
+
+        return {
+            "valid": len(issues) == 0,
+            "issues": issues,
+            "route_count": route_count,
+        }
 
 
 class SelfReviewer:
@@ -84,7 +118,7 @@ class SelfReviewer:
                 prompt=prompt,
                 system_instruction=system_instruction,
                 persona_name="SelfReviewer",
-                max_tokens=4096
+                max_tokens=150000
             )
             
             review_text = result.get("response", "")

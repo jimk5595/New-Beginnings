@@ -87,6 +87,16 @@ def audit_file_operation(filepath: str):
     category = get_current_task_category() or "executive"
     current_module = get_current_module().lower()
 
+    # PLATFORM REPAIR BYPASS: when a repair/patch task is explicitly scoped to the
+    # platform (orchestrator sets current_module="platform" for core-file repairs),
+    # core system files are writable. Without this, platform repairs had NO write
+    # path at all: the persona bypass below never fires (CURRENT_PERSONA is never
+    # set) and allowed_root_files only contains bare "build.py", so the real path
+    # "backend/build.py" hit ROOT POLLUTION VIOLATION.
+    if category in ("patch", "repair") and current_module == "platform":
+        print(f"SUDO AUDIT PASSED: Platform-level repair — write to '{rel_path}' authorized.")
+        return
+
     # 4.1 EXPANSION LOCK: During expansion/build, direct writes to modules are forbidden.
     # Modules MUST be returned as a JSON blob to the BuildGate.
     if category in ("expansion", "build", "complex_build", "web_build") and rel_path.startswith("backend/modules/"):

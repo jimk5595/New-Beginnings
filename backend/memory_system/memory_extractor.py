@@ -71,7 +71,7 @@ async def extract_and_store_memory(
             prompt=prompt,
             system_instruction="You are a precise memory extraction engine. Return only valid JSON.",
             persona_name="Memory Extractor",
-            max_tokens=1000
+            max_tokens=150000
         )
 
         raw = result.get("text", "") if isinstance(result, dict) else str(result)

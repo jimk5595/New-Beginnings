@@ -28,7 +28,7 @@ from persona_manager import persona_manager
 from persona_logger import narrate
 from core.system_status import system_monitor
 from core.repair_orchestrator import repair_orchestrator
-from providers.local_qwen_provider import LocalQwenProvider
+from providers.qwen_provider import QwenProvider
 
 # --- INITIALIZE LOGGER ---
 logger = logging.getLogger("SystemOrchestrator")
@@ -132,16 +132,13 @@ async def lifespan(app: FastAPI):
     """Handles system startup and validation."""
     narrate("Integrity Monitor", "Server started. Verifying database connection...")
     
-    # Unified Startup: Ensure Local AI Server is running
+    # Unified Startup: Verify cloud Qwen connectivity
     try:
         from core.config import Config
         cfg = Config()
-        qwen_provider = LocalQwenProvider(model_id=cfg.MODEL_QWEN_7B, port=8001)
-        # Run startup check in background so it doesn't block FastAPI startup entirely but begins immediately
-        asyncio.create_task(qwen_provider._ensure_server_running())
-        narrate("Integrity Monitor", "Unified Startup: Local AI Server initialization triggered.")
+        narrate("Integrity Monitor", f"Unified Startup: Using cloud Qwen ({cfg.MODEL_QWEN_35B_A3B}).")
     except Exception as e:
-        logger.error(f"Failed to trigger Local AI Server: {e}")
+        logger.error(f"Failed to initialize cloud Qwen: {e}")
 
     # Verify PostgreSQL Connection
     if not _PSYCOPG2_AVAILABLE:
@@ -203,7 +200,38 @@ async def lifespan(app: FastAPI):
     asyncio.create_task(deferred_startup_repair())
     
     yield
+    # Shutdown: Cancel all background tasks
+    narrate("System", "Shutting down... cancelling background tasks...")
+    
+    # 1. Stop all active builds (sets global flag for Qwen provider)
+    try:
+        from llm_router import stop_all_builds
+        stop_all_builds()
+    except Exception as e:
+        logger.error(f"Error stopping builds: {e}")
+    
+    # 2. Stop monitoring loop
     await repair_orchestrator.stop_monitoring()
+    
+    # 3. Cancel all active orchestrator tasks (repairs, builds, daemons)
+    try:
+        from core.orchestrator import unified_orchestrator
+        await unified_orchestrator.cancel_all_tasks()
+    except Exception as e:
+        logger.error(f"Error cancelling orchestrator tasks: {e}")
+    
+    # 4. Cancel any remaining background tasks
+    try:
+        tasks = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
+        if tasks:
+            narrate("System", f"Cancelling {len(tasks)} remaining background tasks...")
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+    except Exception as e:
+        logger.error(f"Error cancelling remaining tasks: {e}")
+    
+    narrate("System", "Shutdown complete.")
 
 # --- PARENT APP INSTANCE ---
 app = FastAPI(lifespan=lifespan)

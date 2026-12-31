@@ -100,14 +100,27 @@ class DelegationEngine:
                 "rules": {
                     "must_use_modules_root": False,  # Platform repairs can modify core files
                     "strict_prefix": "",  # No prefix restriction for platform repairs
-                    "mandatory_contract": True
+                    "mandatory_contract": True,
+                    "targeted_only": True  # CRITICAL: This is a repair, NOT a build
                 },
                 "instructions": (
-                    "Perform a targeted repair. For platform-level repairs (files in backend/core/, backend/tools/, backend/build.py, etc.), "
-                    "you have FULL ACCESS to modify core infrastructure files. For module-level repairs, restrict changes to backend/modules/<module_name>/. "
-                    "Analyze the failure and fix the root cause. Do NOT overwrite unrelated logic. Maintain high-fidelity standards."
+                    "REPAIR WORKFLOW: This is a TARGETED REPAIR of existing broken functionality, NOT a new module build.\n\n"
+                    "TEAM WORKFLOW:\n"
+                    "1. ROWAN HALE: Creates a detailed repair plan identifying what's broken and the minimal fix\n"
+                    "2. MARCUS HALE: Validates the plan — ensures it's surgical (no new modules, no rewrites)\n"
+                    "3. ELIZA: Executes the repair — targeted file edits only, NO new module creation\n"
+                    "4. MIRA KESSLER: Validates the repair worked and didn't break anything else\n\n"
+                    "HARD PROHIBITIONS — this is a REPAIR, not a build:\n"
+                    "- DO NOT create new modules, folders, or files outside the repair scope\n"
+                    "- DO NOT invoke RUN_EXPANSION_TASK or sequential module construction\n"
+                    "- DO NOT rewrite entire files — only change the specific broken lines\n"
+                    "- DO NOT overwrite working logic that isn't part of the reported failure\n\n"
+                    "For platform-level repairs (backend/core/, backend/tools/, backend/build.py), "
+                    "you have FULL ACCESS to modify core infrastructure. For module-level repairs, "
+                    "restrict changes to backend/modules/<module_name>/. "
+                    "Use FS_READ_FILE to inspect, FS_WRITE_FILE to patch the minimum fix."
                 ),
-                "delegate_to": "eliza"
+                "delegate_to": "rowan_hale"
             }
 
         # BUILD & EXPANSION TASK HANDLER (Delegated to specialized Sequential Build Engine in llm_router.py)

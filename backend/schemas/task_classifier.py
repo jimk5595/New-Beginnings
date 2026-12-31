@@ -83,7 +83,42 @@ class TaskClassifier:
         if any(task_lower.startswith(prefix) for prefix in _stop_prefixes):
             return "conversational"
 
-        # 0. CONVERSATIONAL FAST-PATH — only scan the first 300 chars so long build
+        # 0. REPAIR INTENT CHECK — must run BEFORE conversational fast-path.
+        # Fixes the bug where "Can you fix the weather module?" gets classified as
+        # conversational because of the "?" and never reaches the repair handler.
+        # Matches: "fix the X", "repair the Y", "can you fix Z", "please fix W",
+        #          "the X is broken", "X isn't working", "X won't load",
+        #          "make repairs", "start repairing", "continue repairs"
+        # Excludes: questions about HOW to fix (informational, not actionable)
+        _is_how_to_fix = bool(re.search(
+            r'\bhow\s+(?:do|i|to)\s+.*?\b(fix|repair)\b',
+            task_lower[:200]
+        ))
+        if not _is_how_to_fix:
+            # Pattern A: explicit fix/repair verb with a target
+            _has_fix_verb = bool(re.search(
+                r'\b(?:can\s+you\s+)?(?:please\s+)?(?:try\s+to\s+)?(?:fix|repair)(?:ing)?\s+(?:the|this|that|my|our|your|a|an)\s+\w',
+                task_lower[:200]
+            ))
+            # Pattern B: broken/not-working state description of a named thing
+            _has_broken_state = bool(re.search(
+                r'\b(?:the|my|our)\s+\w[\w\s]{0,40}\b(?:is\s+broken|is\s+not\s+working|isn\'?t\s+working|doesn\'?t\s+work|does\s+not\s+work|won\'?t\s+load|will\s+not\s+load|is\s+blank|is\s+empty|not\s+loading|not\s+rendering|not\s+displaying|not\s+showing|stuck\s+on|frozen\s+on|keeps\s+breaking|shows\s+nothing|shows\s+blank)\b',
+                task_lower[:200]
+            ))
+            # Pattern C: explicit repair substrings (catches natural phrasing that regex misses)
+            _repair_substrings = [
+                "make repairs", "do repairs", "start repairing", "continue repairs",
+                "repairs only", "improvements only", "repair/improvements",
+                "make some more repairs", "make more repairs", "do some repairs",
+                "let's start by", "lets start by", "start by repairing",
+                "start by fixing", "continue with repairs", "continue with fixes",
+            ]
+            _has_repair_substring = any(sub in task_lower for sub in _repair_substrings)
+            
+            if _has_fix_verb or _has_broken_state or _has_repair_substring:
+                return "repair"
+
+        # 1. CONVERSATIONAL FAST-PATH — only scan the first 300 chars so long build
         #    prompts with embedded words like "explain" don't get misclassified.
         task_head = task_lower[:300]
         

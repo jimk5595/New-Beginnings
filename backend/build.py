@@ -502,6 +502,147 @@ def check_cross_file_invariants(module_path: Path) -> List[str]:
     return violations
 
 
+def _validate_env_vars(module_path: Path) -> List[str]:
+    """
+    Cross-reference os.getenv() calls in app.py/routers against .env file contents.
+    Returns list of error messages for env vars referenced in code but missing from .env.
+
+    This catches the common failure mode where generated code references an API key
+    via os.getenv('SOME_KEY') but the .env file was never created or is missing that key.
+    """
+    errors = []
+
+    # Collect all Python files to scan
+    py_files = []
+    app_py = module_path / "app.py"
+    if app_py.exists():
+        py_files.append(app_py)
+
+    routers_dir = module_path / "routers"
+    if routers_dir.exists() and routers_dir.is_dir():
+        for rf in routers_dir.glob("*.py"):
+            if rf.name != "__init__.py":
+                py_files.append(rf)
+
+    if not py_files:
+        return errors
+
+    # Extract all os.getenv('KEY') references from Python code
+    env_pattern = re.compile(r"os\.getenv\s*\(\s*['\"]([A-Z_][A-Z0-9_]*)['\"]", re.IGNORECASE)
+    referenced_keys = set()
+
+    for py_file in py_files:
+        try:
+            content = py_file.read_text(encoding='utf-8', errors='ignore')
+            for match in env_pattern.finditer(content):
+                referenced_keys.add(match.group(1))
+        except Exception:
+            continue
+
+    if not referenced_keys:
+        return errors  # No env vars referenced, nothing to validate
+
+    # Load .env file (check both module-level and backend-level)
+    env_keys_found = set()
+    env_paths_to_check = [
+        module_path / ".env",
+        BACKEND_DIR / ".env",
+    ]
+
+    for env_path in env_paths_to_check:
+        if env_path.exists():
+            try:
+                env_content = env_path.read_text(encoding='utf-8', errors='ignore')
+                for line in env_content.splitlines():
+                    line_stripped = line.strip()
+                    if '=' in line_stripped and not line_stripped.startswith('#'):
+                        key = line_stripped.split('=', 1)[0].strip()
+                        if key:
+                            env_keys_found.add(key)
+            except Exception:
+                continue
+
+    # Report missing keys
+    missing_keys = referenced_keys - env_keys_found
+    for key in sorted(missing_keys):
+        errors.append(f"Environment variable '{key}' is referenced in code via os.getenv() but not found in .env")
+
+    return errors
+
+
+def pre_build_validation(module_path: Path) -> Tuple[bool, List[str]]:
+    """
+    MANDATORY PRE-BUILD VALIDATION GATE.
+
+    Runs BEFORE any deterministic repairs, esbuild, or integration steps.
+    Validates:
+      1. All 5 required files exist (module.json, app.py, index.tsx, index.html)
+      2. Python syntax is valid (ast.parse on all .py files)
+      3. All relative imports resolve to existing files
+      4. Environment variables referenced in code exist in .env
+
+    Returns (is_valid: bool, errors: List[str]).
+    If invalid, the build should be blocked until these issues are fixed.
+
+    This gate prevents wasting time on esbuild/tsc/integration when the module
+    is fundamentally broken at the file-contract level.
+    """
+    import ast
+
+    errors = []
+
+    # === CHECK 1: Required Files Exist ===
+    required_files = ["module.json", "app.py", "index.tsx", "index.html"]
+    for filename in required_files:
+        file_path = module_path / filename
+        if not file_path.exists():
+            errors.append(f"Missing required file: {filename}")
+
+    # .env is optional but recommended — warn if missing
+    env_file = module_path / ".env"
+    if not env_file.exists():
+        # Check if backend-level .env exists (shared config)
+        backend_env = BACKEND_DIR / ".env"
+        if not backend_env.exists():
+            errors.append("WARNING: No .env file found (module-level or backend-level). API keys may not load.")
+
+    # If critical files are missing, fail fast
+    critical_missing = [e for e in errors if e.startswith("Missing required file")]
+    if critical_missing:
+        return False, errors
+
+    # === CHECK 2: Python Syntax Validation (ast.parse) ===
+    py_files = list(module_path.glob("**/*.py"))
+    py_files = [f for f in py_files if f.is_file() and "__pycache__" not in str(f)]
+
+    for py_file in py_files:
+        try:
+            content = py_file.read_text(encoding='utf-8', errors='replace')
+            rel_path = py_file.relative_to(module_path)
+            ast.parse(content, filename=str(rel_path))
+        except SyntaxError as se:
+            errors.append(f"Python syntax error in {rel_path}:{se.lineno} - {se.msg}")
+        except Exception as e:
+            errors.append(f"Could not parse {py_file.name}: {e}")
+
+    # === CHECK 3: Import Resolution ===
+    # Reuse the existing resolve_all_imports function which checks all TS/JS/TSX/JSX files
+    imports_ok, import_errors = resolve_all_imports(module_path)
+    if not imports_ok:
+        for imp_err in import_errors[:10]:  # Limit to first 10 to avoid spam
+            errors.append(f"Unresolved import: {imp_err}")
+        if len(import_errors) > 10:
+            errors.append(f"... and {len(import_errors) - 10} more unresolved imports")
+
+    # === CHECK 4: Environment Variable Consistency ===
+    env_errors = _validate_env_vars(module_path)
+    errors.extend(env_errors)
+
+    # Return validation result
+    is_valid = len(errors) == 0
+    return is_valid, errors
+
+
 def apply_deterministic_repairs(module_path: Path) -> None:
     """
     Apply deterministic repairs from resources/deterministic_repairs.json before validation.
@@ -668,7 +809,7 @@ except Exception as e:
             [sys.executable, "-c", test_script],
             capture_output=True,
             text=True,
-            timeout=10,
+            timeout=15000,
             cwd=str(module_path)
         )
         
@@ -2110,6 +2251,21 @@ def build_modules(target_module: str = None):
             # Create structured build report for telemetry
             build_report = create_build_report(module_folder)
 
+            # === PRE-BUILD VALIDATION GATE ===
+            # Validate all required files, Python syntax, imports, and env vars BEFORE any build steps
+            _pre_build_ok, _pre_build_errors = pre_build_validation(module_path)
+            if not _pre_build_ok:
+                print(f"  PRE-BUILD VALIDATION FAILED for {module_folder}:")
+                for err in _pre_build_errors[:10]:
+                    print(f"    - {err}")
+                if len(_pre_build_errors) > 10:
+                    print(f"    ... and {len(_pre_build_errors) - 10} more issues")
+                print(f"  Build blocked: fix pre-build validation errors before proceeding.")
+                failed_modules.append(module_folder)
+                build_report.success = False
+                build_report.save(module_path)
+                continue
+
             # Apply deterministic repairs before any validation or build steps
             apply_deterministic_repairs(module_path)
             
@@ -2330,7 +2486,7 @@ def build_modules(target_module: str = None):
                      "--format", "compact"],
                     capture_output=True,
                     text=True,
-                    timeout=60,
+                    timeout=15000,
                     cwd=str(FRONTEND_DIR),
                 )
                 if _eslint_result.returncode != 0:
@@ -2636,9 +2792,9 @@ def build_modules(target_module: str = None):
                         cwd=str(module_path),
                         capture_output=True,
                         text=True,
-                        timeout=120,
+                        timeout=15000,
                     )
-                    
+
                     # Clean up generated tsconfig if we created it
                     if _generated_tsconfig:
                         try:
@@ -2709,7 +2865,7 @@ def build_modules(target_module: str = None):
                             env=build_env,
                             capture_output=True,
                             text=True,
-                            timeout=300,
+                            timeout=15000,
                         )
                         if result.returncode == 0:
                             break

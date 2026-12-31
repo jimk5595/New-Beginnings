@@ -55,6 +55,30 @@ def validate_module(module_name: str, metadata: Dict[str, Any] = None, check_liv
         narrate("Dr. Mira Kessler", f"FAILED Structural Integrity: {'; '.join(errors)}")
         return False
 
+    # Scan app.py and routers/*.py for route handlers (matching EndpointDiscoverer's pattern)
+    route_count = 0
+    app_py_path = os.path.join(module_path, "app.py")
+    if os.path.exists(app_py_path):
+        try:
+            with open(app_py_path, "r", encoding="utf-8", errors="ignore") as f:
+                route_count += sum(1 for line in f if "@app." in line or "@router." in line)
+        except Exception:
+            pass
+
+    routers_dir = os.path.join(module_path, "routers")
+    if os.path.isdir(routers_dir):
+        for fname in os.listdir(routers_dir):
+            if fname.endswith(".py"):
+                try:
+                    with open(os.path.join(routers_dir, fname), "r", encoding="utf-8", errors="ignore") as f:
+                        route_count += sum(1 for line in f if "@router." in line)
+                except Exception:
+                    pass
+
+    if route_count == 0:
+        narrate("Dr. Mira Kessler", f"FAILED: No route handlers defined in app.py or routers/*.py for '{module_name}'.")
+        return False
+
     # Optional metadata-driven check (e.g. if IntegrationEngine already loaded a router)
     if metadata and "router" not in metadata and "app" not in metadata:
          narrate("Dr. Mira Kessler", f"WARNING: Module '{module_name}' metadata missing router/app object.")

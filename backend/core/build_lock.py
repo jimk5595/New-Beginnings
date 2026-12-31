@@ -47,17 +47,28 @@ def _pid_is_alive(pid: int) -> bool:
             return False
 
 
-def write_build_lock(lock_path: str) -> Dict[str, Any]:
-    """Write a build lock with PID and timestamp."""
+def write_build_lock(lock_path: str) -> Optional[Dict[str, Any]]:
+    """Atomically create a build lock with PID and timestamp.
+    Returns lock_data on success, None if lock already exists (another process won the race).
+    Uses O_CREAT|O_EXCL for atomic creation — no TOCTOU window.
+    """
     lock_data = {
         "pid": os.getpid(),
         "timestamp": time.time(),
         "heartbeat": time.time(),
     }
     os.makedirs(os.path.dirname(lock_path), exist_ok=True)
-    with open(lock_path, "w", encoding="utf-8") as f:
-        json.dump(lock_data, f)
-    return lock_data
+    try:
+        fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(lock_data, f)
+        except Exception:
+            os.close(fd)
+            raise
+        return lock_data
+    except FileExistsError:
+        return None
 
 
 def read_build_lock(lock_path: str) -> Optional[Dict[str, Any]]:

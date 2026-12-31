@@ -42,6 +42,20 @@ def RUN_REPAIR_TASK(task_text: str, project_map: ProjectMap = None, module_dir: 
                         narrate("Eliza", f"SCOPE GUARD: Skipping out-of-module file: {f}")
                         continue
                     target_files.append(f)
+
+    # 2b. SCAN ROUTERS — match EndpointDiscoverer pattern so route counting includes routers/*.py
+    _router_dir = module_path / "routers"
+    if _router_dir.exists():
+        for router_file in sorted(_router_dir.glob("*.py")):
+            try:
+                with open(router_file, "r", encoding="utf-8", errors="ignore") as rf:
+                    content = rf.read()
+                if re.search(r'@\w+\.(get|post|put|delete|patch)\s*\(', content):
+                    rel = str(router_file.relative_to(root_dir)).replace("\\", "/")
+                    if rel not in target_files:
+                        target_files.append(rel)
+            except Exception:
+                continue
     
     # 2. SCAN FOR MOCKS — scoped to module_dir only to prevent cross-module contamination.
     # NOTE: "fix" was previously in this trigger list, but virtually EVERY repair task

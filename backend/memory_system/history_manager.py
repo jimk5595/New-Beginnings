@@ -3,7 +3,7 @@ import logging
 import asyncio
 from typing import List, Dict, Any
 from core.config import Config
-from providers.local_qwen_provider import LocalQwenProvider
+from providers.qwen_provider import QwenProvider
 
 logger = logging.getLogger("HistoryManager")
 config = Config()
@@ -20,7 +20,7 @@ class HistoryManager:
         self.history = []
         self.state_object = {}
         self._compacting = False
-        self.local_model = LocalQwenProvider(model_id=config.MODEL_QWEN_14B, port=8001)
+        self.local_model = QwenProvider(default_model=config.MODEL_QWEN_35B_A3B)
 
     def add_message(self, role: str, content: str, thought_signature: str = None):
         """Tier 3: Mirroring protocol stores thought_signature alongside message text."""

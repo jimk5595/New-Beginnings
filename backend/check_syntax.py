@@ -2,6 +2,7 @@ import ast
 import sys
 
 files = [
+    'core/validation/systems.py',
     'core/deterministic_repair.py',
     'core/repair_orchestrator.py'
 ]
