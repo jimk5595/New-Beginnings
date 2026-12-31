@@ -287,37 +287,6 @@ async def call_llm_async(model_name: str, prompt: str, system_instruction: str =
                 narrate(persona_name, "Build stopped — aborting Qwen response")
                 return {"text": "ERROR: Build stopped by user", "thought_signature": None}
 
-            # TOOL EXECUTION LOOP: Parse and execute tool calls from model output
-            from core.tool_executor import tool_executor
-            _tool_history = history.copy() if history else []
-            _tool_history.append({"role": "user", "content": prompt})
-            _tool_history.append({"role": "assistant", "content": _qw_text})
-
-            for _tool_iter in range(400):
-                _tool_calls = tool_executor.parse_tool_calls(_qw_text)
-                if not _tool_calls:
-                    break
-
-                narrate(persona_name, f"Executing {len(_tool_calls)} tool call(s)...")
-                _tool_results = []
-                for _tc in _tool_calls:
-                    _result = tool_executor.execute_tool(_tc["name"], _tc["args"])
-                    _tool_results.append(f"Tool {_tc['name']} returned: {_result[:2000]}")
-
-                _tool_feedback = "\n\n".join(_tool_results)
-                _tool_history.append({"role": "user", "content": f"Tool execution results:\n{_tool_feedback}\n\nContinue with your task."})
-
-                _qw_text = await asyncio.wait_for(
-                    _qw.generate(
-                        system_prompt=_qw_system,
-                        user_prompt=_tool_feedback,
-                        history=_tool_history,
-                    ),
-                    timeout=_QW_MAX_CALL_SECONDS,
-                )
-                _tool_history.append({"role": "assistant", "content": _qw_text})
-                narrate(persona_name, f"Tool loop iteration {_tool_iter + 1}: received {len(_qw_text)} chars")
-
             _elapsed = _time.time() - _start_time
             narrate(persona_name, f"Cloud Qwen response received ({len(_qw_text)} chars) in {_elapsed:.1f}s.")
 

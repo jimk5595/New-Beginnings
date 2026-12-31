@@ -55,6 +55,20 @@ def stop_all_builds():
     _ACTIVE_LLM_TASKS.clear()
 
 
+def _cleanup_lock(module_name: str) -> None:
+    """Remove the .building lock for a module (used when a build is stopped)."""
+    lock_path = os.path.join(os.path.dirname(__file__), "modules", module_name, ".building")
+    try:
+        from core.build_lock import remove_build_lock
+        remove_build_lock(lock_path)
+    except Exception:
+        try:
+            if os.path.exists(lock_path):
+                os.remove(lock_path)
+        except Exception:
+            pass
+
+
 def _notify_build_failed(module_name: str, error: str) -> None:
     try:
         from core.repair_orchestrator import repair_orchestrator as _ro
