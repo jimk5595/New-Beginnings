@@ -589,8 +589,12 @@ class UnifiedOrchestrator:
                 narrate("Eliza", f"Patch/Repair scope locked to module: '{mod_name}' — writes outside backend/modules/{mod_name}/ are blocked.")
                 return mod_name
             elif mod_name == "platform":
-                # Platform-level repair — NO module restriction, full access to core files
-                task_scope.set_task_scope(category, "")
+                # Platform-level repair — NO module restriction, full access to core files.
+                # MUST be set to "platform" (not ""): eliza_file_guard.py's platform bypass
+                # keys on current_module == "platform"; an empty value fell through to the
+                # ROOT POLLUTION check and blocked every core-file write, so platform
+                # repairs silently degenerated into report-only runs.
+                task_scope.set_task_scope(category, "platform")
                 narrate("Eliza", f"Platform-level repair detected — full access to core files granted.")
                 return ""
             else:
@@ -1245,13 +1249,13 @@ class UnifiedOrchestrator:
         # writes to core system files (backend/build.py, backend/core/*.py, etc.)
         self._set_task_scope("repair", text)
 
-        # If the task text doesn't mention a platform file by name (e.g. the user
-        # just says "repair the system"), still grant platform scope — this pipeline
-        # only runs for repairs, and unscoped repairs get the SURGICAL protocol that
-        # forbids core-file writes, turning the stage into a report.
-        if self._extract_module_name(text) == "":
-            task_scope.set_task_scope("repair", "platform")
-            narrate("Eliza", "No module detected in repair task — treating as platform-level repair.")
+        # Always grant platform scope in Stage 3: this pipeline only runs for repairs,
+        # and any module-locked or unscoped repair falls through to the SURGICAL
+        # protocol that forbids core-file writes, turning the stage into a report.
+        # (Previously only fired when no module was detected, so repairs that named
+        # a module still got blocked from writing the core files being repaired.)
+        task_scope.set_task_scope("repair", "platform")
+        narrate("Eliza", "Stage 3 platform repair scope — core file writes authorized.")
 
         try:
             eliza_sys_instr = self._build_pipeline_persona_instruction("eliza", "Eliza", "Executive Orchestrator", text, user_name=user_name)
@@ -1328,23 +1332,38 @@ class UnifiedOrchestrator:
         or on this injected evidence — never from memory or imagination.
         """
         # ── DETERMINISTIC PRE-SCAN: gather verified evidence before the LLM runs ──
+        # Reset the read tracker so this run's grounding gate reflects ONLY what
+        # THIS diagnostic session actually read (stale reads from a previous
+        # session would otherwise let fabricated claims pass the gate).
+        try:
+            from core.read_tracker import reset_session
+            reset_session("diagnostic_analysis")
+        except Exception:
+            pass
         prescan_evidence = ""
         try:
             from core.toolset import SCAN_MODULE, FS_LIST_DIR
             scan_result = SCAN_MODULE()
             module_listing = FS_LIST_DIR("backend/modules")
             core_listing = FS_LIST_DIR("backend/core")
+            _pattern_evidence = self._scan_pattern_evidence()
             prescan_evidence = (
                 "\n\n=== VERIFIED SYSTEM EVIDENCE (deterministic scan — ground truth) ===\n"
                 f"SCAN_MODULE output:\n{scan_result}\n\n"
                 f"backend/modules/ contents: {module_listing}\n"
-                f"backend/core/ contents: {core_listing}\n"
+                f"backend/core/ contents: {core_listing}\n\n"
+                f"{_pattern_evidence}"
                 "=== END VERIFIED EVIDENCE ===\n\n"
                 "GROUNDING RULE: Every file path and line number you report MUST come from "
                 "content you actually read with FS_READ_FILE / FS_SEARCH_IN_FILE / FS_GREP, "
                 "or from the verified evidence above. NEVER cite a file:line you have not "
                 "read in this session. If you cannot verify a claim by reading the file, "
-                "do NOT report it. An unverified bug report is worse than no report.\n"
+                "do NOT report it. An unverified bug report is worse than no report.\n\n"
+                "EVIDENCE RULE: Every bug claim MUST include an EVIDENCE line quoting the "
+                "EXACT code text from the file (verbatim, as you read it). Claims without a "
+                "quoted evidence snippet will be rejected by the verification gate. Do NOT "
+                "count or estimate line numbers — copy them from FS_GREP/FS_READ_FILE_LINES "
+                "output or from the verified evidence scan above.\n"
             )
             narrate("Eliza", "Deterministic pre-scan complete — evidence injected into diagnostic prompt.")
         except Exception as _prescan_e:
@@ -1405,30 +1424,103 @@ class UnifiedOrchestrator:
             is_technical=True, attachments=attachments, session_id="diagnostic_analysis"
         )
 
-        # ── VERIFICATION GATE: reject reports citing files/lines that don't exist ──
+        # ── VERIFICATION GATE: reject reports citing files/lines that don't exist,
+        # lines never read this session, or evidence snippets not found in the file ──
         try:
             report_text = result.get("response", {}).get("text", "")
             if report_text:
                 _verified, _unverified = self._verify_bug_report_claims(report_text, session_id="diagnostic_analysis")
+                _total_claims = _verified + len(_unverified)
+                _accuracy = round(100 * _verified / _total_claims) if _total_claims else 100
                 if _unverified:
                     _unverified_block = "\n".join(f"- {_u}" for _u in _unverified[:15])
                     result["response"]["text"] = (
                         f"{report_text}\n\n"
-                        "=== UNVERIFIED CLAIMS (file or line does not exist on disk) ===\n"
+                        f"=== GROUNDING VERIFICATION: {_verified}/{_total_claims} claims verified ({_accuracy}% accurate) ===\n"
+                        f"=== REJECTED CLAIMS ({len(_unverified)}) ===\n"
                         f"{_unverified_block}\n"
                         "These claims were rejected by the verification gate because the cited "
-                        "file/line could not be confirmed. Do not act on them.\n"
+                        "file/line could not be confirmed, the line was never read this session, "
+                        "or the quoted evidence snippet does not exist in the file. Do not act on them.\n"
                     )
-                    narrate("Dr. Mira Kessler", f"Verification gate: {len(_unverified)} unverified claim(s) flagged in diagnostic report.")
+                    narrate("Dr. Mira Kessler", f"Verification gate: {_verified}/{_total_claims} claims verified, {len(_unverified)} rejected in diagnostic report.")
+                else:
+                    narrate("Dr. Mira Kessler", f"Verification gate: all {_verified} claim(s) verified ({_accuracy}% accurate).")
         except Exception as _vg_e:
             logger.warning(f"Diagnostic verification gate failed: {_vg_e}")
 
         return result
 
+    def _scan_pattern_evidence(self) -> str:
+        """Runs deterministic pattern scans over backend core files and returns a
+        verified evidence block with EXACT line numbers. Injected into the
+        diagnostic prompt so the model reports from ground-truth line lists
+        instead of counting lines itself (the source of fabricated line numbers).
+        Returns "" on failure — the prompt then relies on tool reads only."""
+        import os
+        from pathlib import Path as _Path
+        try:
+            project_root = str(self.config.PROJECT_ROOT)
+            scan_dirs = [
+                os.path.join(project_root, "backend", "core"),
+                os.path.join(project_root, "backend", "tools"),
+                os.path.join(project_root, "backend"),
+            ]
+            skip_dirs = {"__pycache__", "venv", "node_modules", ".git", "build", "modules", "static", "frontend", "eliza"}
+            files = []
+            for d in scan_dirs:
+                if not os.path.isdir(d):
+                    continue
+                for entry in sorted(os.listdir(d)):
+                    full = os.path.join(d, entry)
+                    if os.path.isfile(full) and entry.endswith(".py") and entry not in ("build.py",):
+                        files.append(full)
+                    elif os.path.isfile(full) and entry == "build.py" and d.endswith("backend"):
+                        files.append(full)
+            # Deterministic pattern set — each emits exact file:line hits
+            patterns = [
+                ("SILENT_EXCEPT (except Exception: pass/continue)",
+                 re.compile(r'except[^\n]*:\s*\n\s*(pass|continue)\b')),
+                ("TODO/FIXME/HACK markers",
+                 re.compile(r'#\s*(TODO|FIXME|HACK|XXX)\b')),
+                ("Hardcoded coordinates (lat/lon literals)",
+                 re.compile(r'\b(39\.8283|-98\.5795)\b')),
+                ("Bare except with no handler",
+                 re.compile(r'except\s*:\s*\n\s*pass\b')),
+            ]
+            max_hits_per_pattern = 40
+            out = ["--- DETERMINISTIC PATTERN SCAN (exact line numbers — copy from here, do not count) ---"]
+            for label, rx in patterns:
+                hits = []
+                for f in files:
+                    try:
+                        with open(f, "r", encoding="utf-8", errors="ignore") as fh:
+                            content = fh.read()
+                        for m in rx.finditer(content):
+                            line_no = content.count("\n", 0, m.start()) + 1
+                            rel = os.path.relpath(f, project_root).replace("\\", "/")
+                            hits.append(f"{rel}:{line_no}")
+                            if len(hits) >= max_hits_per_pattern:
+                                break
+                        if len(hits) >= max_hits_per_pattern:
+                            break
+                    except Exception:
+                        continue
+                out.append(f"[{label}] {len(hits)} hit(s):")
+                for h in hits:
+                    out.append(f"  {h}")
+                out.append("")
+            out.append("--- END PATTERN SCAN ---")
+            return "\n".join(out) + "\n\n"
+        except Exception as _pe:
+            logger.warning(f"Pattern evidence scan failed: {_pe}")
+            return ""
+
     def _verify_bug_report_claims(self, report_text: str, session_id: str = None) -> tuple:
-        """Checks every 'file.py:LINE' or 'file.py' claim in a bug report against disk
-        AND against the read history (what the model actually read via tools this session).
-        Returns (verified_count, unverified_list)."""
+        """Checks every 'file.py:LINE' or 'file.py' claim in a bug report against disk,
+        the read history (what the model actually read via tools this session), AND
+        the quoted evidence snippet (SNIPPET GATE — the code text the claim cites must
+        actually exist near the cited line). Returns (verified_count, unverified_list)."""
         import os
         from pathlib import Path as _Path
         project_root = str(self.config.PROJECT_ROOT)
@@ -1436,6 +1528,23 @@ class UnifiedOrchestrator:
         unverified = []
         # Match patterns like backend/llm_router.py:18506 or backend/core/llm_client.py
         claim_pattern = re.compile(r'((?:backend|frontend)[\w/\\.-]*\.(?:py|tsx|ts|js|jsx|json|html|md|css))(?::(\d+))?')
+        # Evidence block pattern: an EVIDENCE: line quoting the exact code the claim cites
+        evidence_pattern = re.compile(r'EVIDENCE\s*:\s*(.+)', re.IGNORECASE)
+        # Build a map of file -> list of (line_no, evidence_snippet) quoted in the report
+        file_evidence = {}
+        for em in evidence_pattern.finditer(report_text):
+            # Find the nearest preceding file claim to associate this evidence with it
+            preceding = None
+            for cm in claim_pattern.finditer(report_text):
+                if cm.start() < em.start():
+                    preceding = cm
+                else:
+                    break
+            if preceding:
+                rel_path = preceding.group(1).replace('\\', '/')
+                snippet = em.group(1).strip().strip('`"\'')
+                if len(snippet) >= 8:
+                    file_evidence.setdefault(rel_path, []).append(snippet)
         seen = set()
         for m in claim_pattern.finditer(report_text):
             rel_path = m.group(1).replace('\\', '/')
@@ -1451,10 +1560,34 @@ class UnifiedOrchestrator:
             if line_no:
                 try:
                     with open(full_path, "r", encoding="utf-8", errors="ignore") as f:
-                        total_lines = sum(1 for _ in f)
+                        file_lines = f.readlines()
+                    total_lines = len(file_lines)
                     if int(line_no) > total_lines:
                         unverified.append(f"{rel_path}:{line_no} — line exceeds file length ({total_lines} lines)")
                         continue
+                    # SNIPPET GATE: if the report quotes evidence for this file, the
+                    # snippet must actually appear in the file (within a window around
+                    # the cited line, or anywhere in the file if no line is cited).
+                    # A snippet that doesn't exist = fabricated evidence = reject.
+                    snippets = file_evidence.get(rel_path, [])
+                    if snippets:
+                        claimed_line = int(line_no)
+                        window = 15  # lines of tolerance around the cited line
+                        snippet_found = False
+                        for snip in snippets:
+                            for idx, content_line in enumerate(file_lines):
+                                if snip.strip() and snip.strip() in content_line:
+                                    if line_no is None or abs(idx + 1 - claimed_line) <= window:
+                                        snippet_found = True
+                                        break
+                            if snippet_found:
+                                break
+                        if not snippet_found:
+                            unverified.append(
+                                f"{rel_path}:{line_no} — quoted evidence snippet not found in file "
+                                f"(fabricated or wrong line): {snippets[0][:60]!r}"
+                            )
+                            continue
                 except Exception:
                     pass
                 # READ-BEFORE-CLAIM GATE: if we have a session read history, require

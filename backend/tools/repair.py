@@ -44,7 +44,10 @@ def RUN_REPAIR_TASK(task_text: str, project_map: ProjectMap = None, module_dir: 
                     target_files.append(f)
 
     # 2b. SCAN ROUTERS — match EndpointDiscoverer pattern so route counting includes routers/*.py
-    _router_dir = module_path / "routers"
+    if module_dir:
+        _router_dir = Path(module_dir) / "routers"
+    else:
+        _router_dir = root_dir / "backend" / "modules" / "unknown" / "routers"
     if _router_dir.exists():
         for router_file in sorted(_router_dir.glob("*.py")):
             try:
