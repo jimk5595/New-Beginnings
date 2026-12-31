@@ -688,7 +688,8 @@ class UnifiedOrchestrator:
                             persona_name=assigned_to,
                             clear_history=(i == 1),
                             attachments=attachments if i == 1 else None,
-                            history=session_history
+                            history=session_history,
+                            session_id=session_id
                         )
                         return result.get("text", "")
                     
@@ -716,7 +717,8 @@ class UnifiedOrchestrator:
                             persona_name=assigned_to,
                             clear_history=True,
                             attachments=attachments,
-                            history=session_history
+                            history=session_history,
+                            session_id=session_id
                         )
                     else:
                         result_dict = await call_gemini_with_tools(
@@ -726,7 +728,8 @@ class UnifiedOrchestrator:
                             persona_name=assigned_to,
                             clear_history=True,
                             attachments=attachments,
-                            history=session_history
+                            history=session_history,
+                            session_id=session_id
                         )
             except asyncio.CancelledError:
                 # CancelledError is a BaseException and bypasses `except Exception` below.
@@ -779,7 +782,8 @@ class UnifiedOrchestrator:
             persona_name=assigned_to,
             clear_history=True,
             attachments=attachments,
-            history=session_history
+            history=session_history,
+            session_id=session_id
         )
         _user_hist_msg = text.rsplit("CURRENT_USER_INPUT:", 1)[-1].strip() if "CURRENT_USER_INPUT:" in text else text
         history_mgr.add_message("user", _user_hist_msg)
@@ -1083,14 +1087,17 @@ class UnifiedOrchestrator:
             try:
                 # Call Rowan Hale using the planning model (Qwen Max for architecture/planning)
                 # Use 16k token limit per chunk to avoid truncation on complex repair plans
+                from core.toolset import AVAILABLE_TOOLS
                 result = await call_llm_async(
                     model_name=self.config.MODEL_QWEN_MAX,
                     prompt=rowan_prompt,
                     system_instruction=rowan_system,
                     persona_name="Rowan Hale",
                     history=None,
-                    max_tokens=150000,
-                    disable_search=True
+                    max_tokens=65536,
+                    disable_search=True,
+                    tools=AVAILABLE_TOOLS,
+                    session_id="rowan_repair_planning"
                 )
 
                 repair_plan = result.get("text", "").strip()
@@ -1206,7 +1213,8 @@ class UnifiedOrchestrator:
             persona_name="Rowan Hale",
             clear_history=True,
             attachments=attachments,
-            history=session_history
+            history=session_history,
+            session_id=session_id
         )
         plan_text = rowan_plan.get("text", "")
 
@@ -1220,7 +1228,8 @@ class UnifiedOrchestrator:
             category="repair",
             persona_name="Marcus Hale",
             clear_history=False,
-            history=session_history
+            history=session_history,
+            session_id=session_id
         )
         validation_text = marcus_validation.get("text", "")
 
@@ -1268,7 +1277,8 @@ class UnifiedOrchestrator:
                 category="repair",
                 persona_name="Eliza",
                 clear_history=False,
-                history=session_history
+                history=session_history,
+                session_id=session_id
             )
         finally:
             self._clear_task_scope()
@@ -1284,7 +1294,8 @@ class UnifiedOrchestrator:
             category="repair",
             persona_name="Dr. Mira Kessler",
             clear_history=False,
-            history=session_history
+            history=session_history,
+            session_id=session_id
         )
         final_validation = mira_validation.get("text", "")
 
@@ -1310,22 +1321,52 @@ class UnifiedOrchestrator:
         """
         Runs diagnostic analysis — identifies bugs with file/line numbers and reports back.
         Read-only analysis, no modifications.
+
+        GROUNDING: A deterministic pre-scan (SCAN_MODULE + file inventory) is run
+        BEFORE the LLM call and injected into the prompt as verified evidence. The
+        model must base every file:line claim on content it actually read via tools
+        or on this injected evidence — never from memory or imagination.
         """
+        # ── DETERMINISTIC PRE-SCAN: gather verified evidence before the LLM runs ──
+        prescan_evidence = ""
+        try:
+            from core.toolset import SCAN_MODULE, FS_LIST_DIR
+            scan_result = SCAN_MODULE()
+            module_listing = FS_LIST_DIR("backend/modules")
+            core_listing = FS_LIST_DIR("backend/core")
+            prescan_evidence = (
+                "\n\n=== VERIFIED SYSTEM EVIDENCE (deterministic scan — ground truth) ===\n"
+                f"SCAN_MODULE output:\n{scan_result}\n\n"
+                f"backend/modules/ contents: {module_listing}\n"
+                f"backend/core/ contents: {core_listing}\n"
+                "=== END VERIFIED EVIDENCE ===\n\n"
+                "GROUNDING RULE: Every file path and line number you report MUST come from "
+                "content you actually read with FS_READ_FILE / FS_SEARCH_IN_FILE / FS_GREP, "
+                "or from the verified evidence above. NEVER cite a file:line you have not "
+                "read in this session. If you cannot verify a claim by reading the file, "
+                "do NOT report it. An unverified bug report is worse than no report.\n"
+            )
+            narrate("Eliza", "Deterministic pre-scan complete — evidence injected into diagnostic prompt.")
+        except Exception as _prescan_e:
+            logger.warning(f"Pre-scan failed ({_prescan_e}) — diagnostic will rely on LLM tool use only.")
+
         analysis_prompt = (
             f"DIAGNOSTIC ANALYSIS REQUEST — READ-ONLY REPORT:\n\n"
             f"USER TASK: {task}\n\n"
             "ANALYSIS PROTOCOL — MANDATORY OUTPUT FORMAT:\n"
             "You are performing a READ-ONLY diagnostic analysis. DO NOT modify any files.\n\n"
-            "1. SCAN THE SYSTEM:\n"
+            "1. SCAN THE SYSTEM (MANDATORY — you must actually read files):\n"
+            "   - Use SCAN_MODULE to get a deterministic defect scan of all modules\n"
             "   - Use FS_LIST_DIR to explore backend/, modules/, and relevant directories\n"
-            "   - Use FS_READ_FILE to read files that may contain bugs\n"
+            "   - Use FS_READ_FILE / FS_READ_FILE_LINES to read files that may contain bugs\n"
+            "   - Use FS_GREP to trace where functions/variables/endpoints are defined and used\n"
             "   - Look for: syntax errors, logic bugs, missing imports, broken references, type mismatches\n\n"
             "2. IDENTIFY BUGS WITH PRECISION:\n"
             "   For each bug found, report:\n"
             "   - **File**: Full path (e.g., backend/llm_router.py)\n"
-            "   - **Line**: Exact line number\n"
+            "   - **Line**: Exact line number (only if you READ that line)\n"
             "   - **Bug Type**: Syntax error, logic error, missing import, broken reference, etc.\n"
-            "   - **Description**: What's broken and why\n"
+            "   - **Description**: What's broken and why (quote the actual code you read)\n"
             "   - **Severity**: Critical / High / Medium / Low\n"
             "   - **Suggested Fix**: How to fix it (but DO NOT apply the fix)\n\n"
             "3. OUTPUT FORMAT:\n"
@@ -1333,34 +1374,102 @@ class UnifiedOrchestrator:
             "   BUG REPORT:\n"
             "   ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
             "   Bug #1:\n"
-            "   File: backend/llm_router.py:18506\n"
-            "   Type: UnboundLocalError\n"
-            "   Description: Variable 'shutil' referenced before assignment...\n"
-            "   Severity: Critical\n"
-            "   Suggested Fix: Remove local 'import shutil' at line 2651...\n"
+            "   File: backend/llm_router.py:<line>\n"
+            "   Type: <bug type>\n"
+            "   Description: <what's broken, quoting the code you read>\n"
+            "   Severity: Critical / High / Medium / Low\n"
+            "   Suggested Fix: <how to fix>\n"
             "   ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-            "   Bug #2:\n"
-            "   ...\n"
             "   ```\n\n"
             "4. SCOPE:\n"
             "   - If the user mentions a specific module, focus on that module\n"
             "   - If the user says 'system' or 'all', scan backend core files\n"
             "   - Prioritize Critical and High severity bugs\n"
             "   - If no bugs found, report: 'No bugs detected in the specified scope.'\n"
+            "   - NEVER invent file paths, line numbers, or function names you have not read\n"
         )
-        
+
+        if prescan_evidence:
+            analysis_prompt += prescan_evidence
+
         orch_data = self._get_orchestration_data(analysis_prompt, "system")
         persona = orch_data["persona_details"]
         assigned_to = orch_data["assigned_to"]
-        
+
         sys_instr = self._build_system_instruction(persona, "system", is_technical=True)
-        
+
         narrate("Eliza", f"Running diagnostic analysis via {assigned_to} (read-only)")
-        
-        return await self._execute_task_direct(
+
+        result = await self._execute_task_direct(
             analysis_prompt, sys_instr, "system", assigned_to, orch_data,
             is_technical=True, attachments=attachments, session_id="diagnostic_analysis"
         )
+
+        # ── VERIFICATION GATE: reject reports citing files/lines that don't exist ──
+        try:
+            report_text = result.get("response", {}).get("text", "")
+            if report_text:
+                _verified, _unverified = self._verify_bug_report_claims(report_text, session_id="diagnostic_analysis")
+                if _unverified:
+                    _unverified_block = "\n".join(f"- {_u}" for _u in _unverified[:15])
+                    result["response"]["text"] = (
+                        f"{report_text}\n\n"
+                        "=== UNVERIFIED CLAIMS (file or line does not exist on disk) ===\n"
+                        f"{_unverified_block}\n"
+                        "These claims were rejected by the verification gate because the cited "
+                        "file/line could not be confirmed. Do not act on them.\n"
+                    )
+                    narrate("Dr. Mira Kessler", f"Verification gate: {len(_unverified)} unverified claim(s) flagged in diagnostic report.")
+        except Exception as _vg_e:
+            logger.warning(f"Diagnostic verification gate failed: {_vg_e}")
+
+        return result
+
+    def _verify_bug_report_claims(self, report_text: str, session_id: str = None) -> tuple:
+        """Checks every 'file.py:LINE' or 'file.py' claim in a bug report against disk
+        AND against the read history (what the model actually read via tools this session).
+        Returns (verified_count, unverified_list)."""
+        import os
+        from pathlib import Path as _Path
+        project_root = str(self.config.PROJECT_ROOT)
+        verified = 0
+        unverified = []
+        # Match patterns like backend/llm_router.py:18506 or backend/core/llm_client.py
+        claim_pattern = re.compile(r'((?:backend|frontend)[\w/\\.-]*\.(?:py|tsx|ts|js|jsx|json|html|md|css))(?::(\d+))?')
+        seen = set()
+        for m in claim_pattern.finditer(report_text):
+            rel_path = m.group(1).replace('\\', '/')
+            line_no = m.group(2)
+            key = (rel_path, line_no)
+            if key in seen:
+                continue
+            seen.add(key)
+            full_path = os.path.join(project_root, rel_path)
+            if not os.path.exists(full_path):
+                unverified.append(f"{rel_path} — file does not exist")
+                continue
+            if line_no:
+                try:
+                    with open(full_path, "r", encoding="utf-8", errors="ignore") as f:
+                        total_lines = sum(1 for _ in f)
+                    if int(line_no) > total_lines:
+                        unverified.append(f"{rel_path}:{line_no} — line exceeds file length ({total_lines} lines)")
+                        continue
+                except Exception:
+                    pass
+                # READ-BEFORE-CLAIM GATE: if we have a session read history, require
+                # that the model actually read the cited line (or the whole file)
+                # before citing it. A claim about an unread line is ungrounded.
+                if session_id:
+                    try:
+                        from core.read_tracker import cover_range
+                        if not cover_range(session_id, rel_path, int(line_no)):
+                            unverified.append(f"{rel_path}:{line_no} — cited but never read in this session (ungrounded)")
+                            continue
+                    except Exception:
+                        pass
+            verified += 1
+        return verified, unverified
 
     def _get_orchestration_data(self, task: str, category: str) -> Dict[str, Any]:
         """Maps a category to persona details and instructions (Logic from TaskOrchestrator)."""
@@ -1486,6 +1595,11 @@ class UnifiedOrchestrator:
         # Inject full persona profile (contracts, domain expertise, creativity rules)
         # Persona.to_dict() uses 'system_prompt'; raw markdown registry uses 'full_content' — check both.
         persona_profile = persona.get("full_content", "") or persona.get("system_prompt", "")
+        # Token optimization: routine (non-technical) calls get a condensed persona
+        # profile instead of the full multi-KB contract. Technical builds keep the
+        # full profile because contracts matter there.
+        if persona_profile and not is_technical and len(persona_profile) > 3000:
+            persona_profile = persona_profile[:3000] + "\n...(condensed for routine call)"
         persona_section = f"\n\n### YOUR PERSONA PROFILE ###\n{persona_profile}\n" if persona_profile else ""
 
         # Persona.to_dict() stores tone/style in 'style'; raw markdown registry stores it in 'personality'.

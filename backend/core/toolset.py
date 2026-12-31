@@ -448,10 +448,113 @@ def RUN_AB_TEST(module_name: str, variant_index_tsx: str) -> str:
         return json.dumps({"module": module_name, "error": str(e)})
 
 
+def SCAN_MODULE(module_name: str = None) -> str:
+    """Static analysis scan (no build, no browser). For a single module (module_name set) runs: pre-build validation (file contract, Python AST syntax, import resolution, env var consistency), comprehensive error detection (typos, missing imports, unbalanced braces/parens, invalid JSON), and frontend/backend endpoint mismatch detection. With no module_name, scans ALL modules under backend/modules/. Returns a JSON report with file, line, type, message, and severity for every finding. Use this FIRST when diagnosing or planning surgical repairs — it finds defects with exact file/line locations before you read or patch anything."""
+    try:
+        from pathlib import Path as _Path
+        project_root = str(ProjectMap().root_dir)
+        modules_dir = _Path(project_root) / "backend" / "modules"
+
+        if module_name:
+            module_dirs = [modules_dir / module_name]
+        else:
+            module_dirs = [d for d in modules_dir.iterdir() if d.is_dir()] if modules_dir.exists() else []
+
+        if not module_dirs:
+            return json.dumps({"error": "No modules found under backend/modules/"})
+
+        import sys as _sys
+        backend_dir = _Path(project_root) / "backend"
+        if str(backend_dir) not in _sys.path:
+            _sys.path.insert(0, str(backend_dir))
+
+        from build import pre_build_validation
+        from core.repair_orchestrator import repair_orchestrator
+
+        report = {"scanned": [], "total_findings": 0}
+        for module_dir in module_dirs:
+            if not module_dir.exists():
+                report["scanned"].append({"module": module_dir.name, "error": "module directory not found"})
+                continue
+            entry = {"module": module_dir.name}
+            try:
+                ok, errors = pre_build_validation(module_dir)
+                entry["validation_passed"] = ok
+                entry["validation_issues"] = errors
+            except Exception as e:
+                entry["validation_issues"] = [f"validation error: {e}"]
+            try:
+                entry["comprehensive_errors"] = repair_orchestrator._detect_comprehensive_errors(module_dir)
+            except Exception as e:
+                entry["comprehensive_errors"] = [f"error detection failed: {e}"]
+            try:
+                entry["endpoint_mismatches"] = repair_orchestrator._detect_endpoint_mismatches(module_dir)
+            except Exception as e:
+                entry["endpoint_mismatches"] = [f"endpoint detection failed: {e}"]
+            n = len(entry.get("validation_issues", [])) + len(entry.get("comprehensive_errors", [])) + len(entry.get("endpoint_mismatches", []))
+            entry["findings"] = n
+            report["total_findings"] += n
+            report["scanned"].append(entry)
+        return json.dumps(report, indent=2)
+    except Exception as e:
+        return json.dumps({"error": str(e)})
+
+
+def FS_GREP(path: str, pattern: str, file_glob: str = None, context_lines: int = 0, max_results: int = 50) -> str:
+    """Search a regex pattern across all files under a path (recursive). Optional file_glob filter (e.g. '*.py', '*.tsx'). Returns matching lines with file:line locations and optional context. Use this to find where a function, variable, endpoint, or pattern is DEFINED and USED across the whole codebase — essential for tracing cross-file references before surgical repairs."""
+    try:
+        import re as _re
+        import fnmatch as _fnmatch
+        project_root = str(ProjectMap().root_dir).replace('\\', '/')
+        full_path = os.path.join(project_root, path).replace('\\', '/')
+        if not os.path.exists(full_path):
+            return f"Error: Path {path} does not exist."
+        SKIP_DIRS = {"node_modules", "venv", ".git", "__pycache__", "dist", "build", ".next"}
+        rx = _re.compile(pattern)
+        results = []
+        for root, dirs, files in os.walk(full_path):
+            dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
+            for fname in files:
+                if file_glob and not _fnmatch.fnmatch(fname, file_glob):
+                    continue
+                fpath = os.path.join(root, fname)
+                rel = os.path.relpath(fpath, project_root).replace('\\', '/')
+                try:
+                    with open(fpath, "r", encoding="utf-8", errors="ignore") as f:
+                        lines = f.readlines()
+                except Exception:
+                    continue
+                for i, line in enumerate(lines):
+                    if rx.search(line):
+                        block = []
+                        if context_lines > 0:
+                            start = max(0, i - context_lines)
+                            end = min(len(lines), i + context_lines + 1)
+                            for j in range(start, end):
+                                prefix = ">>> " if j == i else "    "
+                                block.append(f"{prefix}L{j+1}: {lines[j].rstrip()}")
+                        else:
+                            block.append(f"L{i+1}: {line.rstrip()}")
+                        results.append(f"{rel}:\n" + "\n".join(block))
+                        if len(results) >= max_results:
+                            break
+                if len(results) >= max_results:
+                    break
+            if len(results) >= max_results:
+                break
+        if not results:
+            return f"No matches for pattern '{pattern}' under {path}."
+        truncated = len(results) >= max_results
+        header = f"Found {len(results)} match(es)" + (" (truncated)" if truncated else "") + f" for '{pattern}' under {path}:"
+        return header + "\n\n" + "\n\n".join(results)
+    except Exception as e:
+        return f"Error: {str(e)}"
+
+
 AVAILABLE_TOOLS = [
     tool_run_expansion, tool_run_repair, tool_run_integration,
     tool_run_health_check, FS_LIST_DIR, FS_READ_FILE, FS_WRITE_FILE, FS_APPEND_FILE,
     LOAD_PERSONA, postgres_execute, RUN_BUILD_SCRIPT, FS_GET_PROJECT_MAP,
     FS_SEARCH_IN_FILE, FS_READ_FILE_LINES, RUN_RENDER_CHECK_DIAGNOSTIC,
-    RUN_MODULE_DIAGNOSTIC, RUN_AB_TEST,
+    RUN_MODULE_DIAGNOSTIC, RUN_AB_TEST, SCAN_MODULE, FS_GREP,
 ]

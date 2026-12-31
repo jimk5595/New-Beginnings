@@ -2086,7 +2086,7 @@ Generate the view-specific analysis now:"""
                     prompt=part_a_prompt,
                     system_instruction="You are Rowan Hale, System Architect. Output ONLY valid JSON.",
                     persona_name="Rowan Hale",
-                    max_tokens=150000
+                    max_tokens=65536
                 ),
                 timeout=180.0
             )
@@ -2100,7 +2100,7 @@ Generate the view-specific analysis now:"""
                         prompt=view_prompt,
                         system_instruction="You are Rowan Hale, System Architect. Output ONLY valid JSON.",
                         persona_name="Rowan Hale",
-                        max_tokens=150000
+                        max_tokens=65536
                     ),
                     timeout=120.0
                 )

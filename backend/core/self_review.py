@@ -118,7 +118,7 @@ class SelfReviewer:
                 prompt=prompt,
                 system_instruction=system_instruction,
                 persona_name="SelfReviewer",
-                max_tokens=150000
+                max_tokens=65536
             )
             
             review_text = result.get("response", "")

@@ -25,7 +25,7 @@ CORE SYSTEM INSTRUCTIONS:
 
 CORE RUNTIME CONSTANTS:
 - Workspace: {config.PROJECT_ROOT}
-- Stack: FastAPI, React/Vite, PostgreSQL, Local Qwen 14B
+- Stack: FastAPI, React/Vite, PostgreSQL, Cloud Qwen
 - Deployment: Local Execution Environment
 </cache-tier-1-immutable>
 """
@@ -189,7 +189,7 @@ def _check_for_raw_keys(text: str) -> list:
     
     return warnings
 
-async def call_llm_async(model_name: str, prompt: str, system_instruction: str = "", tools: list = None, max_tokens: int = 150000, persona_name: str = "Integrity Monitor", history: list = None, attachments: list = None, blocked_models: list = None, thinking_level: str = None, disable_search: bool = False) -> dict:
+async def call_llm_async(model_name: str, prompt: str, system_instruction: str = "", tools: list = None, max_tokens: int = 65536, persona_name: str = "Integrity Monitor", history: list = None, attachments: list = None, blocked_models: list = None, thinking_level: str = None, disable_search: bool = False, session_id: str = None, task_complexity: str = "medium") -> dict:
     """Unified LLM entry point with version-aware routing, Tier-1 caching, and Thought Signature persistence."""
     if tools is not None and not isinstance(tools, list):
         logger.error(
@@ -201,6 +201,19 @@ async def call_llm_async(model_name: str, prompt: str, system_instruction: str =
         )
         tools = None
     current_date = datetime.now().strftime("%B %d, %Y")
+
+    # Task-type-aware output budget: simple queries don't need 65K output capacity.
+    # Explicit max_tokens from the caller always wins unless the complexity preset is
+    # LOWER than what was requested (defensive cap against runaway defaults).
+    _COMPLEXITY_TOKEN_BUDGETS = {"simple": 4096, "medium": 32768, "complex": 65536}
+    _budget = _COMPLEXITY_TOKEN_BUDGETS.get(task_complexity)
+    if _budget is not None:
+        max_tokens = min(max_tokens, _budget)
+
+    # History pruning: cap the conversation window so long sessions don't bloat the
+    # context window and push the completion budget out. Keep the most recent turns.
+    if history and len(history) > 12:
+        history = history[-12:]
     
     # FIX 8b: Scrub API keys from prompt and system instruction before sending to LLM
     prompt = _scrub_api_keys(prompt)
@@ -244,7 +257,7 @@ async def call_llm_async(model_name: str, prompt: str, system_instruction: str =
             _qw = QwenProvider(default_model=model_name)
             _qw_system = f"Date: {current_date}\n\n{system_instruction}".strip()
 
-            _QW_MAX_CALL_SECONDS = 600
+            _QW_MAX_CALL_SECONDS = 1200
             _start_time = _time.time()
             _hb_stop = asyncio.Event()
 
@@ -270,6 +283,7 @@ async def call_llm_async(model_name: str, prompt: str, system_instruction: str =
                         max_tokens=max_tokens,
                         model=model_name,
                         tools=tools,
+                        session_id=session_id,
                     ),
                     timeout=_QW_MAX_CALL_SECONDS,
                 )
@@ -310,7 +324,7 @@ async def call_llm_async(model_name: str, prompt: str, system_instruction: str =
         disable_search=disable_search,
     )
 
-def call_llm(model_name: str, prompt: str, system_instruction: str = "", persona_name: str = "Integrity Monitor", history: list = None, attachments: list = None, blocked_models: list = None, max_tokens: int = 150000) -> dict:
+def call_llm(model_name: str, prompt: str, system_instruction: str = "", persona_name: str = "Integrity Monitor", history: list = None, attachments: list = None, blocked_models: list = None, max_tokens: int = 65536) -> dict:
     """Consolidated LLM entry point (blocking wrapper).
 
     Safe to call from:

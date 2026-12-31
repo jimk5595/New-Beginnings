@@ -46,13 +46,13 @@ def _fn_to_openai_tool(fn) -> dict:
 
 
 _DEFAULT_API_BASE = "https://ws-ghu2x5pzia8itwe4.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1"
-_DEFAULT_MAX_TOKENS = int(os.getenv("QWEN_MAX_TOKENS", "150000"))
+_DEFAULT_MAX_TOKENS = int(os.getenv("QWEN_MAX_TOKENS", "65536"))
 # qwen4-max supports up to 131072 output tokens in non-thinking mode (262144 in thinking mode).
 # This is the real model ceiling — callers may request up to this amount via max_tokens.
 # Previously this file clamped EVERY call down to _DEFAULT_MAX_TOKENS (16384) regardless of
 # what the caller asked for, silently truncating large file generations (index.tsx, app.py, etc.)
 # that explicitly requested 32768/65536 tokens.
-_HARD_MAX_TOKENS = int(os.getenv("QWEN_HARD_MAX_TOKENS", "150000"))
+_HARD_MAX_TOKENS = int(os.getenv("QWEN_HARD_MAX_TOKENS", "131072"))
 
 _CONCURRENCY_LIMIT = int(os.getenv("QWEN_CONCURRENCY", "20"))
 _qwen_semaphores: dict = {}
@@ -75,7 +75,7 @@ class QwenProvider(BaseProvider):
         self.api_url = f"{self.api_base.rstrip('/')}/chat/completions"
         self.default_model = default_model or os.getenv("QWEN_MAX_MODEL", "qwen3:30b-a3b")
 
-    async def generate(self, system_prompt: str, user_prompt: str, max_tokens: int = _DEFAULT_MAX_TOKENS, model: str = None, tools: list = None, max_tool_rounds: int = 400) -> str:
+    async def generate(self, system_prompt: str, user_prompt: str, max_tokens: int = _DEFAULT_MAX_TOKENS, model: str = None, tools: list = None, max_tool_rounds: int = 200, session_id: str = None) -> str:
         if not self.api_key:
             raise ValueError("ALIBABA_API_KEY not set")
 
@@ -92,7 +92,7 @@ class QwenProvider(BaseProvider):
             "Content-Type": "application/json",
         }
 
-        timeout = httpx.Timeout(connect=30.0, read=300.0, write=30.0, pool=30.0)
+        timeout = httpx.Timeout(connect=30.0, read=1200.0, write=30.0, pool=30.0)
         max_retries = 4
         backoff = 5
 
@@ -148,7 +148,14 @@ class QwenProvider(BaseProvider):
                                     fn_args = json.loads(tc["function"].get("arguments") or "{}")
                                 except json.JSONDecodeError:
                                     fn_args = {}
+                                if session_id:
+                                    try:
+                                        from core.read_tracker import record_tool_call
+                                        record_tool_call(session_id, fn_name, fn_args)
+                                    except Exception:
+                                        pass
                                 fn = tool_map.get(fn_name)
+                                _tool_start = _time.time()
                                 if fn:
                                     try:
                                         tool_result = await loop.run_in_executor(
@@ -158,7 +165,14 @@ class QwenProvider(BaseProvider):
                                         tool_result = f"Error calling {fn_name}: {_te}"
                                 else:
                                     tool_result = f"Error: Unknown tool '{fn_name}'"
-                                logger.info(f"Qwen tool call: {fn_name}({fn_args}) -> {str(tool_result)[:120]}")
+                                _tool_elapsed = _time.time() - _tool_start
+                                _result_preview = str(tool_result)[:120]
+                                logger.info(f"Qwen tool call: {fn_name}({fn_args}) -> {_result_preview}")
+                                try:
+                                    from persona_logger import narrate
+                                    narrate("Tool Audit", f"{fn_name}({json.dumps(fn_args, default=str)[:200]}) [{_tool_elapsed:.2f}s] -> {_result_preview}")
+                                except Exception:
+                                    pass
                                 messages.append({
                                     "role": "tool",
                                     "tool_call_id": tc["id"],

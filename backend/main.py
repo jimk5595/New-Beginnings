@@ -39,9 +39,21 @@ if not logger.handlers:
     handler.setFormatter(formatter)
     logger.addHandler(handler)
 
+# --- SERVER LOG FILE (captures tool calls + core activity) ---
+backend_dir = os.path.dirname(os.path.abspath(__file__))
+_LOG_DIR = os.path.join(backend_dir, "logs")
+os.makedirs(_LOG_DIR, exist_ok=True)
+_server_log_handler = logging.FileHandler(
+    os.path.join(_LOG_DIR, "server.log"), encoding="utf-8"
+)
+_server_log_handler.setFormatter(
+    logging.Formatter("[%(asctime)s] [%(name)s] %(levelname)s: %(message)s")
+)
+logging.getLogger().addHandler(_server_log_handler)
+logging.getLogger().setLevel(logging.INFO)
+
 # --- GLOBAL STATE ---
 MOUNTED_MODULES = set()
-backend_dir = os.path.dirname(os.path.abspath(__file__))
 
 # --- SYSTEM HANDLERS ---
 async def refresh_system():

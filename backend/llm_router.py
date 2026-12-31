@@ -2595,7 +2595,7 @@ def _extract_views_from_plan(plan_text: str, prompt_text: str = "") -> list:
     return cleaned
 
 
-async def call_gemini_with_tools(prompt: str, system_instruction: str, category: str = None, persona_name: str = "Eliza", clear_history: bool = False, retry_count: int = 0, history: list = None, attachments: list = None) -> dict:
+async def call_gemini_with_tools(prompt: str, system_instruction: str, category: str = None, persona_name: str = "Eliza", clear_history: bool = False, retry_count: int = 0, history: list = None, attachments: list = None, session_id: str = None) -> dict:
     """Sequential High-Fidelity module build engine with Tier 2 RAG Layer and Tier 3 Thought Signature persistence."""
     global _BUILD_STOPPED
     _BUILD_STOPPED = False
@@ -3058,8 +3058,8 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                     _cleanup_lock(module_name)
                     return {"success": False, "error": "Build stopped by user", "module": module_name}
                 _views_res = await asyncio.wait_for(
-                    call_llm_async(config.MODEL_QWEN_MAX, _views_extract_prompt, system_instruction="You are Rowan Hale, System Architect. You produce plans, not code. Output ONLY valid JSON.", max_tokens=150000, persona_name="Rowan Hale", history=None, blocked_models=BUILD_BLOCKED_MODELS, disable_search=True),
-                    timeout=15000.0
+                    call_llm_async(config.MODEL_QWEN_MAX, _views_extract_prompt, system_instruction="You are Rowan Hale, System Architect. You produce plans, not code. Output ONLY valid JSON.", max_tokens=65536, persona_name="Rowan Hale", history=None, blocked_models=BUILD_BLOCKED_MODELS, disable_search=True),
+                    timeout=1200.0
                 )
                 _views_text = _views_res.get("text", "")
                 _views_text = re.sub(r'^```(?:json)?\s*', '', _views_text.strip())
@@ -3140,16 +3140,16 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                 # Build all parallel tasks: Part A + per-view routes
                 _parallel_tasks = [
                     asyncio.wait_for(
-                        call_llm_async(config.MODEL_QWEN_MAX, _rowan_partA_prompt, system_instruction="You are Rowan Hale, System Architect. You produce plans, not code. Output ONLY valid JSON.", max_tokens=150000, persona_name="Rowan Hale", history=None, blocked_models=BUILD_BLOCKED_MODELS, disable_search=True),
-                        timeout=15000.0
+                        call_llm_async(config.MODEL_QWEN_MAX, _rowan_partA_prompt, system_instruction="You are Rowan Hale, System Architect. You produce plans, not code. Output ONLY valid JSON.", max_tokens=65536, persona_name="Rowan Hale", history=None, blocked_models=BUILD_BLOCKED_MODELS, disable_search=True),
+                        timeout=1200.0
                     )
                 ]
                 
                 for _view_name, _route_prompt in _route_tasks:
                     _parallel_tasks.append(
                         asyncio.wait_for(
-                            call_llm_async(config.MODEL_QWEN_MAX, _route_prompt, system_instruction="You are Rowan Hale, System Architect. You produce plans, not code. Output ONLY valid JSON.", max_tokens=150000, persona_name="Rowan Hale", history=None, blocked_models=BUILD_BLOCKED_MODELS, disable_search=True),
-                            timeout=15000.0
+                            call_llm_async(config.MODEL_QWEN_MAX, _route_prompt, system_instruction="You are Rowan Hale, System Architect. You produce plans, not code. Output ONLY valid JSON.", max_tokens=65536, persona_name="Rowan Hale", history=None, blocked_models=BUILD_BLOCKED_MODELS, disable_search=True),
+                            timeout=1200.0
                         )
                     )
                 
@@ -3223,8 +3223,8 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
             
             try:
                 structure_res = await asyncio.wait_for(
-                    call_llm_async(config.MODEL_QWEN_MAX, structure_prompt, system_instruction=marcus_system_instruction, max_tokens=150000, persona_name="Marcus Hale", history=None, blocked_models=BUILD_BLOCKED_MODELS, disable_search=True),
-                    timeout=15000.0
+                    call_llm_async(config.MODEL_QWEN_MAX, structure_prompt, system_instruction=marcus_system_instruction, max_tokens=65536, persona_name="Marcus Hale", history=None, blocked_models=BUILD_BLOCKED_MODELS, disable_search=True),
+                    timeout=1200.0
                 )
             except asyncio.TimeoutError:
                 narrate("Marcus Hale", "Structure identification TIMEOUT after 60s — aborting build")
@@ -3304,8 +3304,8 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                     
                     try:
                         res = await asyncio.wait_for(
-                            call_llm_async(config.MODEL_QWEN_MAX, patterns_prompt, system_instruction=marcus_system_instruction, max_tokens=150000, persona_name="Elliot Shea", history=None, blocked_models=BUILD_BLOCKED_MODELS, disable_search=True),
-                            timeout=15000.0
+                            call_llm_async(config.MODEL_QWEN_MAX, patterns_prompt, system_instruction=marcus_system_instruction, max_tokens=65536, persona_name="Elliot Shea", history=None, blocked_models=BUILD_BLOCKED_MODELS, disable_search=True),
+                            timeout=1200.0
                         )
                         patterns_text = res.get("text", "")
                         patterns_text = re.sub(r'^```(?:json)?\s*', '', patterns_text.strip())
@@ -3322,10 +3322,10 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                         # Retry once with even higher max_tokens if it was a truncation error
                         if "truncated" in str(e).lower() or "finish_reason='length'" in str(e):
                             try:
-                                narrate("Marcus Hale", f"Retrying patterns for '{view_name}' with max_tokens=150000...")
+                                narrate("Marcus Hale", f"Retrying patterns for '{view_name}' with max_tokens=65536...")
                                 res = await asyncio.wait_for(
-                                    call_llm_async(config.MODEL_QWEN_MAX, patterns_prompt, system_instruction=marcus_system_instruction, max_tokens=150000, persona_name="Marcus Hale", history=None, blocked_models=BUILD_BLOCKED_MODELS, disable_search=True),
-                                    timeout=15000.0
+                                    call_llm_async(config.MODEL_QWEN_MAX, patterns_prompt, system_instruction=marcus_system_instruction, max_tokens=65536, persona_name="Marcus Hale", history=None, blocked_models=BUILD_BLOCKED_MODELS, disable_search=True),
+                                    timeout=1200.0
                                 )
                                 patterns_text = res.get("text", "")
                                 patterns_text = re.sub(r'^```(?:json)?\s*', '', patterns_text.strip())
@@ -4003,7 +4003,7 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                 try:
                     content_res = await asyncio.wait_for(
                         call_llm_async(_file_model, file_prompt, system_instruction=_specialist_instruction, max_tokens=max_tok, persona_name=persona, history=None, blocked_models=_file_blocked, disable_search=True),
-                        timeout=15000.0
+                        timeout=1200.0
                     )
                 except asyncio.TimeoutError:
                     narrate(persona, f"Stage 2 file generation TIMEOUT after 180s for {filename} — aborting")
@@ -4039,7 +4039,7 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                         json.loads(content)
                     except Exception:
                         narrate(persona, f"WARNING: {filename} is invalid JSON after stripping. Retrying generation...")
-                        retry_res = await call_llm_async(_file_model, file_prompt, system_instruction=marcus_system_instruction, max_tokens=150000, persona_name=persona, history=None, blocked_models=_file_blocked, disable_search=True)
+                        retry_res = await call_llm_async(_file_model, file_prompt, system_instruction=marcus_system_instruction, max_tokens=65536, persona_name=persona, history=None, blocked_models=_file_blocked, disable_search=True)
                         retry_content = retry_res.get("text", "").strip()
                         if retry_content.startswith("```"):
                             retry_content = re.sub(r'^```(?:[\w]*)?\n?', '', retry_content)
@@ -4710,8 +4710,8 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                         
                         try:
                             _retry_res = await asyncio.wait_for(
-                                call_llm_async(BUILD_MODEL, _retry_prompt, system_instruction=marcus_system_instruction, max_tokens=150000, persona_name=persona, history=None, blocked_models=BUILD_BLOCKED_MODELS, disable_search=True),
-                                timeout=15000.0
+                                call_llm_async(BUILD_MODEL, _retry_prompt, system_instruction=marcus_system_instruction, max_tokens=65536, persona_name=persona, history=None, blocked_models=BUILD_BLOCKED_MODELS, disable_search=True),
+                                timeout=1200.0
                             )
                             _retry_content = _retry_res.get("text", "").strip()
                             _retry_content = re.sub(r'^```[\w]*\r?\n?', '', _retry_content)
@@ -4926,14 +4926,14 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                                 REPAIR_MODEL,
                                 _s2_regen_prompt,
                                 system_instruction="",
-                                max_tokens=150000,
+                                max_tokens=65536,
                                 persona_name="Isaac Moreno",
                                 history=None,
                                 blocked_models=BUILD_BLOCKED_MODELS,
                                 disable_search=True,
                                 thinking_level="none"
                             ),
-                            timeout=15000.0
+                            timeout=1200.0
                         )
                         _s2_regen_text = _s2_regen_result.get("text", "").strip()
                         if _s2_regen_text:
@@ -5015,14 +5015,14 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                                         REPAIR_MODEL,
                                         _s2_html_prompt,
                                         system_instruction="",
-                                        max_tokens=150000,
+                                        max_tokens=65536,
                                         persona_name="Juniper Lin",
                                         history=None,
                                         blocked_models=BUILD_BLOCKED_MODELS,
                                         disable_search=True,
                                         thinking_level="none"
                                     ),
-                                    timeout=15000.0
+                                    timeout=1200.0
                                 )
                                 _s2_html_text = _s2_html_result.get("text", "").strip()
                                 if _s2_html_text and len(_s2_html_text) >= 2000:
@@ -5067,14 +5067,14 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                                             REPAIR_MODEL,
                                             _s2_density_prompt,
                                             system_instruction="",
-                                            max_tokens=150000,
+                                            max_tokens=65536,
                                             persona_name="Isaac Moreno",
                                             history=None,
                                             blocked_models=BUILD_BLOCKED_MODELS,
                                             disable_search=True,
                                             thinking_level="none"
                                         ),
-                                        timeout=15000.0
+                                        timeout=1200.0
                                     )
                                     _s2_density_text = _s2_density_result.get("text", "").strip()
                                     if _s2_density_text and len(_s2_density_text) >= 5000:
@@ -5257,11 +5257,11 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                                             call_llm_async(
                                                 BUILD_MODEL, _repair_prompt,
                                                 system_instruction="You are Isaac Moreno, Senior Backend Engineer. Fix validation rule violations in FastAPI route handlers. Output ONLY the fixed route code.",
-                                                max_tokens=150000, persona_name="Isaac Moreno",
+                                                max_tokens=65536, persona_name="Isaac Moreno",
                                                 history=None, blocked_models=BUILD_BLOCKED_MODELS,
                                                 disable_search=True
                                             ),
-                                            timeout=15000.0
+                                            timeout=1200.0
                                         )
                                         _repaired_text = _repair_res.get("text", "").strip()
                                         
@@ -5366,11 +5366,11 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                                                             call_llm_async(
                                                                 BUILD_MODEL, _retry_prompt,
                                                                 system_instruction="You are Isaac Moreno. Fix validation errors while maintaining valid Python syntax. Output ONLY the fixed route code.",
-                                                                max_tokens=150000, persona_name="Isaac Moreno",
+                                                                max_tokens=65536, persona_name="Isaac Moreno",
                                                                 history=None, blocked_models=BUILD_BLOCKED_MODELS,
                                                                 disable_search=True
                                                             ),
-                                                            timeout=15000.0
+                                                            timeout=1200.0
                                                         )
                                                         _retry_text = _retry_res.get("text", "").strip()
                                                         
@@ -5487,11 +5487,11 @@ async def call_gemini_with_tools(prompt: str, system_instruction: str, category:
                                     call_llm_async(
                                         BUILD_MODEL, _repair_prompt,
                                         system_instruction="You are Juniper Ryle, Senior Frontend Engineer. Fix validation rule violations in React TypeScript code. Output ONLY the complete fixed code.",
-                                        max_tokens=150000, persona_name="Juniper Ryle",
+                                        max_tokens=65536, persona_name="Juniper Ryle",
                                         history=None, blocked_models=BUILD_BLOCKED_MODELS,
                                         disable_search=True
                                     ),
-                                    timeout=15000.0
+                                    timeout=1200.0
                                 )
                                 _repaired_code = _repair_res.get("text", "").strip()
                                 if _repaired_code:
@@ -6369,10 +6369,10 @@ DO NOT rewrite the entire component. Be precise and minimal."""
                                 model_name=_repair_cfg.MODEL_QWEN_BUILDER,
                                 prompt=_diagnostic_prompt,
                                 system_instruction="You are Marcus Hale, a surgical code repair specialist. Analyze the error and provide a minimal fix.",
-                                max_tokens=150000,
+                                max_tokens=65536,
                                 temperature=0.3
                             ),
-                            timeout=15000.0
+                            timeout=1200.0
                         )
                         
                         _marcus_analysis = _result.get('text', '').strip()
@@ -6498,7 +6498,7 @@ FIXED LINES:"""
                                 model_name=_repair_cfg.MODEL_QWEN_BUILDER,
                                 prompt=repair_prompt,
                                 system_instruction="You are Marcus Hale, a surgical code repair specialist. Provide a minimal, precise fix.",
-                                max_tokens=150000,
+                                max_tokens=65536,
                                 temperature=0.2
                             )
                         
@@ -6913,7 +6913,7 @@ FIXED LINES:"""
                             call_llm_async(
                                 BUILD_MODEL, routes_prompt,
                                 system_instruction=marcus_system_instruction,
-                                max_tokens=150000, persona_name="Isaac Moreno",
+                                max_tokens=65536, persona_name="Isaac Moreno",
                                 history=None, blocked_models=BUILD_BLOCKED_MODELS,
                                 disable_search=True
                             ),
@@ -6986,7 +6986,7 @@ FIXED LINES:"""
                             _rr_res = await call_llm_async(
                                 BUILD_MODEL, _retry_routes_prompt,
                                 system_instruction=marcus_system_instruction,
-                                max_tokens=150000, persona_name="Isaac Moreno",
+                                max_tokens=65536, persona_name="Isaac Moreno",
                                 history=None, blocked_models=BUILD_BLOCKED_MODELS,
                                 disable_search=True
                             )
@@ -7118,7 +7118,7 @@ FIXED LINES:"""
                                     f"DOMAIN [{v_idx+1}/{len(extracted_views)}] SUB-SECTION [{_sec_idx+1}/{len(_subsections)}]",
                                     BUILD_MODEL, _sub_prompt,
                                     system_instruction=marcus_system_instruction,
-                                    max_tokens=150000, persona_name="Isaac Moreno",
+                                    max_tokens=65536, persona_name="Isaac Moreno",
                                     history=None, blocked_models=BUILD_BLOCKED_MODELS,
                                     disable_search=True
                                 ),
@@ -7177,7 +7177,7 @@ FIXED LINES:"""
                                                     f"DOMAIN [{v_idx+1}/{len(extracted_views)}] SUB-SECTION [{_sec_idx+1}/{len(_subsections)}] RETRY",
                                                     BUILD_MODEL, _retry_prompt,
                                                     system_instruction=marcus_system_instruction,
-                                                    max_tokens=150000, persona_name="Isaac Moreno",
+                                                    max_tokens=65536, persona_name="Isaac Moreno",
                                                     history=None, blocked_models=BUILD_BLOCKED_MODELS,
                                                     disable_search=True
                                                 ),
@@ -7359,7 +7359,7 @@ FIXED LINES:"""
                                             _repair_res = await asyncio.wait_for(
                                                 call_llm_async(BUILD_MODEL, _repair_prompt,
                                                               system_instruction=marcus_system_instruction,
-                                                              max_tokens=150000, persona_name="Juniper Ryle",
+                                                              max_tokens=65536, persona_name="Juniper Ryle",
                                                               history=None, blocked_models=BUILD_BLOCKED_MODELS,
                                                               disable_search=True),
                                                 timeout=120.0
@@ -7507,7 +7507,7 @@ FIXED LINES:"""
                         _layout_res = await asyncio.wait_for(
                             call_llm_async(BUILD_MODEL, _layout_prompt,
                                           system_instruction=marcus_system_instruction,
-                                          max_tokens=150000, persona_name="Juniper Ryle",
+                                          max_tokens=65536, persona_name="Juniper Ryle",
                                           history=None, blocked_models=BUILD_BLOCKED_MODELS,
                                           disable_search=True),
                             timeout=120.0
@@ -7575,7 +7575,7 @@ FIXED LINES:"""
                             _nav_res = await asyncio.wait_for(
                                 call_llm_async(BUILD_MODEL, _nav_prompt,
                                               system_instruction=marcus_system_instruction,
-                                              max_tokens=150000, persona_name="Juniper Ryle",
+                                              max_tokens=65536, persona_name="Juniper Ryle",
                                               history=None, blocked_models=BUILD_BLOCKED_MODELS,
                                               disable_search=True),
                                 timeout=120.0
@@ -7689,7 +7689,7 @@ FIXED LINES:"""
                             _feat_res = await asyncio.wait_for(
                                 call_llm_async(BUILD_MODEL, _feat_prompt,
                                               system_instruction=marcus_system_instruction,
-                                              max_tokens=150000, persona_name="Juniper Ryle",
+                                              max_tokens=65536, persona_name="Juniper Ryle",
                                               history=None, blocked_models=BUILD_BLOCKED_MODELS,
                                               disable_search=True),
                                 timeout=180.0
@@ -7849,7 +7849,7 @@ FIXED LINES:"""
                             call_llm_async(
                                 BUILD_MODEL, comp_prompt,
                                 system_instruction=marcus_system_instruction,
-                                max_tokens=150000, persona_name="Juniper Ryle",
+                                max_tokens=65536, persona_name="Juniper Ryle",
                                 history=None, blocked_models=BUILD_BLOCKED_MODELS,
                                 disable_search=True
                             ),
@@ -8004,7 +8004,7 @@ FIXED LINES:"""
                                     call_llm_async(
                                         BUILD_MODEL, _retry_comp_prompt,
                                         system_instruction=marcus_system_instruction,
-                                        max_tokens=150000, persona_name="Juniper Ryle",
+                                        max_tokens=65536, persona_name="Juniper Ryle",
                                         history=None, blocked_models=BUILD_BLOCKED_MODELS,
                                         disable_search=True
                                     ),
@@ -8773,7 +8773,7 @@ router = APIRouter()
                                             call_llm_async(
                                                 BUILD_MODEL, _prm_repair_prompt,
                                                 system_instruction="You are Isaac Moreno, Senior Backend Engineer. Fix validation rule violations in FastAPI route handlers. Output ONLY the fixed route code.",
-                                                max_tokens=150000, persona_name="Isaac Moreno",
+                                                max_tokens=65536, persona_name="Isaac Moreno",
                                                 history=None, blocked_models=BUILD_BLOCKED_MODELS,
                                                 disable_search=True
                                             ),
@@ -8862,7 +8862,7 @@ router = APIRouter()
                                                             call_llm_async(
                                                                 BUILD_MODEL, _prm_retry_prompt,
                                                                 system_instruction="You are Isaac Moreno. Fix validation errors while maintaining valid Python syntax. Output ONLY the fixed route code.",
-                                                                max_tokens=150000, persona_name="Isaac Moreno",
+                                                                max_tokens=65536, persona_name="Isaac Moreno",
                                                                 history=None, blocked_models=BUILD_BLOCKED_MODELS,
                                                                 disable_search=True
                                                             ),
@@ -9055,7 +9055,7 @@ router = APIRouter()
                             call_llm_async(
                                 BUILD_MODEL, _app_shell_mandate,
                                 system_instruction=marcus_system_instruction,
-                                max_tokens=150000, persona_name="Juniper Ryle",
+                                max_tokens=65536, persona_name="Juniper Ryle",
                                 history=None, blocked_models=BUILD_BLOCKED_MODELS,
                                 disable_search=True
                             ),
@@ -9264,7 +9264,7 @@ router = APIRouter()
                             call_llm_async(
                                 BUILD_MODEL, _shared_prompt,
                                 system_instruction=marcus_system_instruction,
-                                max_tokens=150000, persona_name="Isaac Moreno",
+                                max_tokens=65536, persona_name="Isaac Moreno",
                                 history=None, blocked_models=BUILD_BLOCKED_MODELS,
                                 disable_search=True
                             ),
@@ -10804,7 +10804,7 @@ root.render(<App />);
                 _da_sres = await call_llm_async(
                     REPAIR_MODEL, _da_styles_prompt,
                     system_instruction=marcus_system_instruction,
-                    max_tokens=150000, persona_name="Juniper Ryle",
+                    max_tokens=65536, persona_name="Juniper Ryle",
                     history=None, blocked_models=BUILD_BLOCKED_MODELS,
                     disable_search=True
                 )
@@ -11481,7 +11481,7 @@ root.render(<App />);
                                 REPAIR_MODEL,
                                 _regen_prompt,
                                 system_instruction="You are a React expert. Generate complete, production-ready index.tsx with all views fully implemented.",
-                                max_tokens=150000,
+                                max_tokens=65536,
                                 persona_name="Juniper Lin",
                                 history=None,
                                 blocked_models=BUILD_BLOCKED_MODELS,
@@ -11831,7 +11831,7 @@ root.render(<App />);
                                                     _per_file_repair_res = await call_llm_async(
                                                         REPAIR_MODEL, _per_file_repair_prompt,
                                                         system_instruction="You are a code repair specialist. Return ONLY the corrected code section. No explanations.",
-                                                        max_tokens=150000, persona_name="Dr. Mira Kessler",
+                                                        max_tokens=65536, persona_name="Dr. Mira Kessler",
                                                         history=None, blocked_models=BUILD_BLOCKED_MODELS,
                                                         disable_search=True
                                                     )
@@ -11990,7 +11990,7 @@ root.render(<App />);
                         _review_res = await call_llm_async(
                             REPAIR_MODEL, _review_prompt,
                             system_instruction="You are a code patch specialist. Return ONLY patches in the specified format. No explanations.",
-                            max_tokens=150000, persona_name="Dr. Mira Kessler",
+                            max_tokens=65536, persona_name="Dr. Mira Kessler",
                             history=None, blocked_models=BUILD_BLOCKED_MODELS,
                             disable_search=True
                         )
@@ -12093,7 +12093,7 @@ root.render(<App />);
                         _review_res = await call_llm_async(
                             REPAIR_MODEL, _review_prompt,
                             system_instruction="You are a code repair specialist. Return ONLY the fixed source code. No markdown fences. No explanations.",
-                            max_tokens=150000, persona_name="Dr. Mira Kessler",
+                            max_tokens=65536, persona_name="Dr. Mira Kessler",
                             history=None, blocked_models=BUILD_BLOCKED_MODELS,
                             disable_search=True,
                             thinking_level="none"
@@ -12381,7 +12381,7 @@ root.render(<App />);
                                 _fb_res = await call_llm_async(
                                     REPAIR_MODEL, _fb_prompt,
                                     system_instruction="You are a code patch specialist. Return ONLY patches. No explanations.",
-                                    max_tokens=150000, persona_name="Dr. Mira Kessler",
+                                    max_tokens=65536, persona_name="Dr. Mira Kessler",
                                     history=None, blocked_models=BUILD_BLOCKED_MODELS,
                                     disable_search=True
                                 )
@@ -15209,7 +15209,7 @@ root.render(<App />);
                                     _rc_view_repair_res = await call_llm_async(
                                         REPAIR_MODEL, _rc_view_repair_prompt,
                                         system_instruction=marcus_system_instruction,
-                                        max_tokens=150000, persona_name="Juniper Ryle",
+                                        max_tokens=65536, persona_name="Juniper Ryle",
                                         history=None, blocked_models=BUILD_BLOCKED_MODELS,
                                         disable_search=True,
                                         thinking_level="none"
@@ -15816,7 +15816,7 @@ root.render(<App />);
                         _rc_404_res = await call_llm_async(
                             REPAIR_MODEL, _rc_404_prompt,
                             system_instruction=marcus_system_instruction,
-                            max_tokens=150000, persona_name="Isaac Moreno",
+                            max_tokens=65536, persona_name="Isaac Moreno",
                             history=None, blocked_models=BUILD_BLOCKED_MODELS,
                             disable_search=True,
                             thinking_level="none"
@@ -15942,7 +15942,7 @@ root.render(<App />);
                         _rc_500_res = await call_llm_async(
                             REPAIR_MODEL, _rc_500_prompt,
                             system_instruction=marcus_system_instruction,
-                            max_tokens=150000, persona_name="Isaac Moreno",
+                            max_tokens=65536, persona_name="Isaac Moreno",
                             history=None, blocked_models=BUILD_BLOCKED_MODELS,
                             disable_search=True,
                             thinking_level="none"
@@ -16062,7 +16062,7 @@ root.render(<App />);
                         _rc_422_res = await call_llm_async(
                             REPAIR_MODEL, _rc_422_prompt,
                             system_instruction=marcus_system_instruction,
-                            max_tokens=150000, persona_name="Juniper Ryle",
+                            max_tokens=65536, persona_name="Juniper Ryle",
                             history=None, blocked_models=BUILD_BLOCKED_MODELS,
                             disable_search=True,
                             thinking_level="none"
@@ -16158,7 +16158,7 @@ root.render(<App />);
                         _rc_visual_res = await call_llm_async(
                             REPAIR_MODEL, _rc_visual_prompt,
                             system_instruction=marcus_system_instruction,
-                            max_tokens=150000, persona_name="Juniper Ryle",
+                            max_tokens=65536, persona_name="Juniper Ryle",
                             history=None, blocked_models=BUILD_BLOCKED_MODELS,
                             disable_search=True,
                             thinking_level="none"
@@ -16823,7 +16823,7 @@ root.render(<App />);
                         _rc_res = await call_llm_async(
                             REPAIR_MODEL, _rc_repair_prompt,
                             system_instruction="You are a code patch specialist. Return ONLY patches in ===PATCH=== format. No explanations.",
-                            max_tokens=150000, persona_name="Dr. Mira Kessler",
+                            max_tokens=65536, persona_name="Dr. Mira Kessler",
                             history=None, blocked_models=BUILD_BLOCKED_MODELS,
                             disable_search=True
                         )
@@ -16941,7 +16941,7 @@ root.render(<App />);
                         _rc_res = await call_llm_async(
                             REPAIR_MODEL, _rc_repair_prompt,
                             system_instruction="You are a code repair specialist. Return ONLY the fixed source code. No markdown fences. No explanations.",
-                            max_tokens=150000, persona_name="Dr. Mira Kessler",
+                            max_tokens=65536, persona_name="Dr. Mira Kessler",
                             history=None, blocked_models=BUILD_BLOCKED_MODELS,
                             disable_search=True,
                             thinking_level="none"
@@ -18643,7 +18643,7 @@ root.render(<App />);
                         _ui_repair_res = await call_llm_async(
                             REPAIR_MODEL, _ui_repair_prompt,
                             system_instruction=marcus_system_instruction,
-                            max_tokens=150000,
+                            max_tokens=65536,
                             persona_name="Juniper Ryle", history=None,
                             blocked_models=BUILD_BLOCKED_MODELS,
                             disable_search=True,
@@ -18769,7 +18769,7 @@ root.render(<App />);
                             _mr_res = await call_llm_async(
                                 REPAIR_MODEL, _mr_prompt,
                                 system_instruction=marcus_system_instruction,
-                                max_tokens=150000,
+                                max_tokens=65536,
                                 persona_name="Isaac Moreno", history=None,
                                 blocked_models=BUILD_BLOCKED_MODELS,
                                 disable_search=True,
@@ -20750,7 +20750,7 @@ async def get_precursor_analysis():
                             _be_res = await call_llm_async(
                                 REPAIR_MODEL, _be_prompt,
                                 system_instruction=marcus_system_instruction,
-                                max_tokens=150000,
+                                max_tokens=65536,
                                 persona_name="Isaac Moreno", history=None,
                                 blocked_models=BUILD_BLOCKED_MODELS,
                                 disable_search=True,
@@ -20781,7 +20781,7 @@ async def get_precursor_analysis():
                                         _s_res = await call_llm_async(
                                             REPAIR_MODEL, _s_prompt,
                                             system_instruction=marcus_system_instruction,
-                                            max_tokens=150000,
+                                            max_tokens=65536,
                                             persona_name="Isaac Moreno", history=None,
                                             blocked_models=BUILD_BLOCKED_MODELS,
                                             disable_search=True,
@@ -20868,7 +20868,7 @@ async def get_precursor_analysis():
                                     _vf_res = await call_llm_async(
                                         REPAIR_MODEL, _vf_prompt,
                                         system_instruction=marcus_system_instruction,
-                                        max_tokens=150000,
+                                        max_tokens=65536,
                                         persona_name="Juniper Ryle", history=None,
                                         blocked_models=BUILD_BLOCKED_MODELS,
                                         disable_search=True,
@@ -20912,7 +20912,7 @@ async def get_precursor_analysis():
                                 _fe_res = await call_llm_async(
                                     REPAIR_MODEL, _fe_prompt,
                                     system_instruction=marcus_system_instruction,
-                                    max_tokens=150000,
+                                    max_tokens=65536,
                                     persona_name="Juniper Ryle", history=None,
                                     blocked_models=BUILD_BLOCKED_MODELS,
                                     disable_search=True,
@@ -21256,7 +21256,7 @@ async def get_precursor_analysis():
                                     _sp_mr_res = await call_llm_async(
                                         REPAIR_MODEL, _sp_mr_prompt,
                                         system_instruction=marcus_system_instruction,
-                                        max_tokens=150000,
+                                        max_tokens=65536,
                                         persona_name="Isaac Moreno", history=None,
                                         blocked_models=BUILD_BLOCKED_MODELS,
                                         disable_search=True,
@@ -21983,4 +21983,4 @@ async def get_precursor_analysis():
 
 
     # Default Interaction using task-aware target_model
-    return await call_llm_async(target_model, prompt, system_instruction=system_instruction, tools=AVAILABLE_TOOLS, persona_name=persona_name, history=history, attachments=attachments, blocked_models=BUILD_BLOCKED_MODELS)
+    return await call_llm_async(target_model, prompt, system_instruction=system_instruction, tools=AVAILABLE_TOOLS, persona_name=persona_name, history=history, attachments=attachments, blocked_models=BUILD_BLOCKED_MODELS, session_id=session_id or f"persona:{persona_name}")
